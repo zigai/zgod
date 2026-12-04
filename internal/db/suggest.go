@@ -75,6 +75,15 @@ func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]strin
 		return nil, err
 	}
 
+	matched, err := r.anyCommandMayMatchPrefix(ctx, opts.Prefix)
+	if err != nil {
+		return nil, err
+	}
+
+	if !matched {
+		return nil, nil
+	}
+
 	collector := &suggestCollector{
 		opts:          opts,
 		excludeGlobal: excludeGlobal,
@@ -99,6 +108,37 @@ func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]strin
 	}
 
 	return collector.results, nil
+}
+
+func (r *HistoryRepo) anyCommandMayMatchPrefix(ctx context.Context, prefix string) (bool, error) {
+	if prefix == "" {
+		return true, nil
+	}
+
+	upper, ok := utf8PrefixUpperBound(prefix)
+	if !ok {
+		return true, nil
+	}
+
+	var found int
+
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT 1 FROM latest_command WHERE command >= ? AND command < ? LIMIT 1`,
+		prefix,
+		upper,
+	).Scan(&found)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case isMissingTableError(err, "latest_command"):
+		return true, nil
+	default:
+		return false, fmt.Errorf("checking suggestion prefix: %w", err)
+	}
 }
 
 func (r *HistoryRepo) maybeCollectSessionLastFailure(

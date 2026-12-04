@@ -50,7 +50,8 @@ func Open(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("opening sqlite database %q: %w", dbPath, err)
 	}
 
-	if _, err = validateSupportedSchemaVersion(context.Background(), db); err != nil {
+	version, err := validateSupportedSchemaVersion(context.Background(), db)
+	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("validating database schema version: %w", err)
 	}
@@ -60,7 +61,7 @@ func Open(dbPath string) (*sql.DB, error) {
 		return nil, err
 	}
 
-	if err = ensureSchema(db); err != nil {
+	if err = ensureSchema(db, version); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ensuring database schema: %w", err)
 	}
@@ -156,7 +157,6 @@ func sqliteDSN(dbPath string, opts sqliteDSNOptions) (string, error) {
 	}
 
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS))
-	query.Add("_pragma", "foreign_keys(ON)")
 
 	if opts.synchronous != "" {
 		query.Add("_pragma", fmt.Sprintf("synchronous(%s)", opts.synchronous))

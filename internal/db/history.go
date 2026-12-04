@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
+
+const maxCandidatePrealloc = 10000
 
 type HistoryEntry struct {
 	ID          int64
@@ -20,12 +23,6 @@ type HistoryEntry struct {
 
 type HistoryRepo struct {
 	db *sql.DB
-}
-
-type candidateQuerySpec struct {
-	query    string
-	args     []any
-	fallback bool
 }
 
 func NewHistoryRepo(db *sql.DB) *HistoryRepo {
@@ -241,20 +238,66 @@ func (r *HistoryRepo) FetchCandidatesInDir(
 	failFilter FailFilterMode,
 	dir string,
 ) ([]HistoryEntry, error) {
-	rows, err := r.queryCandidates(limit, dedupe, failFilter, dir)
+	ctx := context.Background()
+
+	if dedupe && failFilter == FailFilterInclude && dir == "" {
+		entries, err := r.fetchLatestCommandCandidates(ctx, limit)
+		if !isMissingTableError(err, "latest_command") {
+			return entries, err
+		}
+	}
+
+	query, args := candidateQuery(failFilter, dir)
+
+	query += " ORDER BY ts_ms DESC, id DESC"
+	// Deduplication skips rows in Go, so SQL cannot know how many rows reach the limit.
+	if !dedupe && limit > 0 {
+		query += " LIMIT ?"
+
+		args = append(args, limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying history candidates: %w", err)
 	}
 
 	defer func() { _ = rows.Close() }()
 
-	entries, err := scanCandidateEntries(rows)
+	entries, err := scanCandidateEntries(rows, limit, dedupe)
 	if err != nil {
 		return nil, fmt.Errorf("scanning history candidates: %w", err)
 	}
 
-	if dedupe {
-		entries = dedupeEntries(entries)
+	return entries, nil
+}
+
+func (r *HistoryRepo) fetchLatestCommandCandidates(
+	ctx context.Context,
+	limit int,
+) ([]HistoryEntry, error) {
+	query := `SELECT history_id, ts_ms, duration, exit_code, command, directory
+		 FROM latest_command
+		 ORDER BY ts_ms DESC, history_id DESC`
+
+	var args []any
+
+	if limit > 0 {
+		query += " LIMIT ?"
+
+		args = append(args, limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying latest command candidates: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	entries, err := scanCandidateEntries(rows, limit, false)
+	if err != nil {
+		return nil, fmt.Errorf("scanning latest command candidates: %w", err)
 	}
 
 	return entries, nil
@@ -318,71 +361,6 @@ func (r *HistoryRepo) insert(entry HistoryEntry, pendingName string) (int64, err
 	return id, nil
 }
 
-func (r *HistoryRepo) queryCandidates(
-	limit int,
-	dedupe bool,
-	failFilter FailFilterMode,
-	dir string,
-) (*sql.Rows, error) {
-	specs := candidateQuerySpecs(dedupe, failFilter, dir)
-	for _, spec := range specs {
-		query, args := spec.withLimit(limit)
-
-		rows, err := r.db.QueryContext(context.Background(), query, args...)
-		if err == nil {
-			return rows, nil
-		}
-
-		if !spec.fallback {
-			return nil, fmt.Errorf("querying history candidates: %w", err)
-		}
-	}
-
-	query, args := candidateQuery(failFilter, dir)
-	query, args = appendCandidateLimit(query, args, limit)
-
-	rows, err := r.db.QueryContext(context.Background(), query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("querying fallback history candidates: %w", err)
-	}
-
-	return rows, nil
-}
-
-func (s candidateQuerySpec) withLimit(limit int) (string, []any) {
-	return appendCandidateLimit(s.query, s.args, limit)
-}
-
-func candidateQuerySpecs(dedupe bool, failFilter FailFilterMode, dir string) []candidateQuerySpec {
-	query, args := candidateQuery(failFilter, dir)
-	specs := []candidateQuerySpec{{query: query, args: args, fallback: false}}
-
-	if !dedupe {
-		return specs
-	}
-
-	query, args = dedupedRawCandidateQuery(failFilter, dir)
-	specs[0] = candidateQuerySpec{query: query, args: args, fallback: true}
-
-	if failFilter == FailFilterInclude && dir == "" {
-		query, args = dedupedCandidateQuery()
-		specs = append([]candidateQuerySpec{{query: query, args: args, fallback: true}}, specs...)
-	}
-
-	return specs
-}
-
-func appendCandidateLimit(query string, args []any, limit int) (string, []any) {
-	query += " ORDER BY ts_ms DESC, id DESC"
-	if limit <= 0 {
-		return query, args
-	}
-
-	args = append(args, limit)
-
-	return query + " LIMIT ?", args
-}
-
 func candidateQuery(failFilter FailFilterMode, dir string) (string, []any) {
 	baseQuery := `SELECT id, ts_ms, duration, exit_code, command, directory
 		 FROM history`
@@ -390,26 +368,6 @@ func candidateQuery(failFilter FailFilterMode, dir string) (string, []any) {
 	where, args := candidateWhere(failFilter, dir)
 
 	return baseQuery + where, args
-}
-
-func dedupedCandidateQuery() (string, []any) {
-	baseQuery := `SELECT history_id AS id, ts_ms, duration, exit_code, command, directory
-		 FROM latest_command`
-
-	return baseQuery, nil
-}
-
-func dedupedRawCandidateQuery(failFilter FailFilterMode, dir string) (string, []any) {
-	where, args := candidateWhere(failFilter, dir)
-	query := `SELECT id, ts_ms, duration, exit_code, command, directory
-		 FROM (
-		   SELECT id, ts_ms, duration, exit_code, command, directory,
-		          ROW_NUMBER() OVER (PARTITION BY command ORDER BY ts_ms DESC, id DESC) AS rn
-		   FROM history` + where + `
-		 )
-		 WHERE rn = 1`
-
-	return query, args
 }
 
 func candidateWhere(failFilter FailFilterMode, dir string) (string, []any) {
@@ -484,24 +442,19 @@ func rebuildLatestCommandTx(ctx context.Context, tx *sql.Tx, command string) err
 	return nil
 }
 
-func dedupeEntries(entries []HistoryEntry) []HistoryEntry {
-	seen := make(map[string]struct{}, len(entries))
+func scanCandidateEntries(rows *sql.Rows, limit int, dedupe bool) ([]HistoryEntry, error) {
+	var (
+		entries []HistoryEntry
+		seen    map[string]struct{}
+	)
 
-	result := make([]HistoryEntry, 0, len(entries))
-	for _, e := range entries {
-		if _, ok := seen[e.Command]; ok {
-			continue
-		}
-
-		seen[e.Command] = struct{}{}
-		result = append(result, e)
+	if limit > 0 {
+		entries = make([]HistoryEntry, 0, min(limit, maxCandidatePrealloc))
 	}
 
-	return result
-}
-
-func scanCandidateEntries(rows *sql.Rows) ([]HistoryEntry, error) {
-	var entries []HistoryEntry
+	if dedupe {
+		seen = make(map[string]struct{}, cap(entries))
+	}
 
 	for rows.Next() {
 		var e HistoryEntry
@@ -518,7 +471,18 @@ func scanCandidateEntries(rows *sql.Rows) ([]HistoryEntry, error) {
 			return nil, fmt.Errorf("scanning history candidate row: %w", err)
 		}
 
+		if dedupe {
+			if _, ok := seen[e.Command]; ok {
+				continue
+			}
+
+			seen[e.Command] = struct{}{}
+		}
+
 		entries = append(entries, e)
+		if limit > 0 && len(entries) >= limit {
+			break
+		}
 	}
 
 	err := rows.Err()
@@ -550,4 +514,8 @@ func scanEntries(rows *sql.Rows) ([]HistoryEntry, error) {
 	}
 
 	return entries, nil
+}
+
+func isMissingTableError(err error, table string) bool {
+	return err != nil && strings.Contains(err.Error(), "no such table: "+table)
 }

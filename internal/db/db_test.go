@@ -374,6 +374,71 @@ func TestFetchCandidatesInDir(t *testing.T) {
 	}
 }
 
+func TestFetchCandidatesInDirMatchesModel(t *testing.T) {
+	fixture := []HistoryEntry{
+		{TimestampMS: 1000, ExitCode: 0, Command: "make", Directory: "/dir"},
+		{TimestampMS: 2000, ExitCode: 1, Command: "make", Directory: "/dir"},
+		{TimestampMS: 3000, ExitCode: 0, Command: "ls", Directory: "/other"},
+		{TimestampMS: 3000, ExitCode: 2, Command: "ls", Directory: "/dir"},
+		{TimestampMS: 4000, ExitCode: 0, Command: "git status", Directory: "/dir"},
+		{TimestampMS: 5000, ExitCode: 0, Command: "make", Directory: "/other"},
+		{TimestampMS: 6000, ExitCode: 1, Command: "go test", Directory: "/dir"},
+		{TimestampMS: 7000, ExitCode: 0, Command: "go test", Directory: "/dir"},
+		{TimestampMS: 8000, ExitCode: 3, Command: "git status", Directory: "/other"},
+		{TimestampMS: 9000, ExitCode: 0, Command: "go test", Directory: "/dir"},
+	}
+
+	for _, withoutLatestCommand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("without_latest_command=%t", withoutLatestCommand), func(t *testing.T) {
+			database, err := Open(filepath.Join(t.TempDir(), "history.db"))
+			if err != nil {
+				t.Fatalf("Open() error: %v", err)
+			}
+
+			defer func() { _ = database.Close() }()
+
+			repo := NewHistoryRepo(database)
+			model := slices.Clone(fixture)
+
+			for i := range model {
+				if model[i].ID, err = repo.Insert(model[i]); err != nil {
+					t.Fatalf("Insert(%q) error: %v", model[i].Command, err)
+				}
+			}
+
+			if withoutLatestCommand {
+				if _, err = database.ExecContext(
+					t.Context(),
+					`DROP TABLE latest_command`,
+				); err != nil {
+					t.Fatalf("dropping latest_command: %v", err)
+				}
+			}
+
+			for _, mode := range []FailFilterMode{FailFilterInclude, FailFilterExclude, FailFilterOnly} {
+				for _, dedupe := range []bool{false, true} {
+					for _, dir := range []string{"", "/dir"} {
+						for _, limit := range []int{0, 2, 100} {
+							want := expectedHistoryCandidates(model, limit, dedupe, mode, dir)
+
+							got, err := repo.FetchCandidatesInDir(limit, dedupe, mode, dir)
+							if err != nil {
+								t.Fatalf("FetchCandidatesInDir(%d, %t, %v, %q) error: %v",
+									limit, dedupe, mode, dir, err)
+							}
+
+							if !slices.Equal(got, want) {
+								t.Fatalf("FetchCandidatesInDir(%d, %t, %v, %q) = %+v, want %+v",
+									limit, dedupe, mode, dir, got, want)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestOpenReadOnlyMissingFile(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), "missing.db")
 
@@ -538,7 +603,6 @@ func TestSQLiteDSNsApplyConnectionPragmas(t *testing.T) {
 	writablePragmas := writableQuery["_pragma"]
 	for _, want := range []string{
 		"busy_timeout(2000)",
-		"foreign_keys(ON)",
 		"synchronous(NORMAL)",
 	} {
 		if !slices.Contains(writablePragmas, want) {
@@ -564,7 +628,6 @@ func TestSQLiteDSNsApplyConnectionPragmas(t *testing.T) {
 	readOnlyPragmas := readOnlyQuery["_pragma"]
 	for _, want := range []string{
 		"busy_timeout(2000)",
-		"foreign_keys(ON)",
 		"query_only(ON)",
 	} {
 		if !slices.Contains(readOnlyPragmas, want) {
@@ -733,6 +796,177 @@ func TestOpenFailedSchemaLeavesNoPartialSchema(t *testing.T) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("partial schema table %q remains, error: %v", tableName, err)
 	}
+}
+
+func TestOpenUpgradesV2SchemaAndDropsUnusedObjects(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	ctx := t.Context()
+
+	database, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	repo := NewHistoryRepo(database)
+	for _, entry := range []HistoryEntry{
+		{TimestampMS: 1000, ExitCode: 0, Command: "make", Directory: "/dir"},
+		{TimestampMS: 2000, ExitCode: 1, Command: "make", Directory: "/dir"},
+		{TimestampMS: 3000, ExitCode: 0, Command: "ls", Directory: "/other"},
+	} {
+		if _, err = repo.Insert(entry); err != nil {
+			t.Fatalf("Insert(%q) error: %v", entry.Command, err)
+		}
+	}
+
+	if _, err = database.ExecContext(ctx, `
+		CREATE VIRTUAL TABLE history_fts USING fts5(command, content='history', content_rowid='id');
+		CREATE TRIGGER history_ai AFTER INSERT ON history BEGIN
+		  INSERT INTO history_fts(rowid, command) VALUES (new.id, new.command);
+		END;
+		CREATE TRIGGER history_ad AFTER DELETE ON history BEGIN
+		  INSERT INTO history_fts(history_fts, rowid, command) VALUES ('delete', old.id, old.command);
+		END;
+		CREATE TRIGGER history_au AFTER UPDATE ON history BEGIN
+		  INSERT INTO history_fts(history_fts, rowid, command) VALUES ('delete', old.id, old.command);
+		  INSERT INTO history_fts(rowid, command) VALUES (new.id, new.command);
+		END;
+		ALTER TABLE history ADD COLUMN deleted_at_ms INTEGER;
+		CREATE INDEX idx_history_deleted_at_ms ON history(deleted_at_ms);
+		CREATE INDEX idx_history_ts_ms ON history(ts_ms);
+		CREATE INDEX idx_history_directory ON history(directory);
+		CREATE INDEX idx_history_exit_ts_id ON history(exit_code, ts_ms DESC, id DESC);
+		CREATE INDEX idx_latest_command_dir_ts_id
+		  ON latest_command(directory, ts_ms DESC, history_id DESC);
+		PRAGMA user_version = 2;
+	`); err != nil {
+		t.Fatalf("seeding v2 schema objects: %v", err)
+	}
+
+	historyBefore, err := repo.ListAll()
+	if err != nil {
+		t.Fatalf("ListAll() before upgrade error: %v", err)
+	}
+
+	latestBefore := readLatestCommandRows(t, database)
+
+	if err = database.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+
+	database, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(v2) error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	version, err := readSQLiteUserVersion(ctx, database)
+	if err != nil || version != currentSchemaVersion {
+		t.Fatalf("user_version = %d, error: %v; want %d", version, err, currentSchemaVersion)
+	}
+
+	objects := readSchemaObjectNames(t, database)
+
+	for _, dropped := range []string{
+		"history_fts",
+		"history_ai",
+		"history_ad",
+		"history_au",
+		"idx_history_deleted_at_ms",
+		"idx_history_ts_ms",
+		"idx_history_directory",
+		"idx_history_exit_ts_id",
+		"idx_latest_command_dir_ts_id",
+	} {
+		if objects[dropped] {
+			t.Errorf("schema object %q survived the upgrade", dropped)
+		}
+	}
+
+	for _, kept := range []string{
+		"idx_history_command",
+		"idx_history_session_id",
+		"idx_history_ts_id",
+		"idx_history_dir_ts_id",
+		"idx_history_dir_exit_ts_id",
+		"idx_history_success_ts_id",
+		"idx_history_failure_ts_id",
+		"idx_latest_command_ts_id",
+	} {
+		if !objects[kept] {
+			t.Errorf("schema object %q missing after upgrade", kept)
+		}
+	}
+
+	repo = NewHistoryRepo(database)
+
+	historyAfter, err := repo.ListAll()
+	if err != nil || !slices.Equal(historyAfter, historyBefore) {
+		t.Fatalf(
+			"history after upgrade = %+v, error: %v; want %+v",
+			historyAfter,
+			err,
+			historyBefore,
+		)
+	}
+
+	if latestAfter := readLatestCommandRows(t, database); !slices.Equal(latestAfter, latestBefore) {
+		t.Fatalf("latest_command after upgrade = %+v, want %+v", latestAfter, latestBefore)
+	}
+
+	if _, err = repo.Insert(HistoryEntry{TimestampMS: 4000, Command: "make"}); err != nil {
+		t.Fatalf("Insert() after upgrade error: %v", err)
+	}
+}
+
+func readSchemaObjectNames(t *testing.T, database *sql.DB) map[string]bool {
+	t.Helper()
+
+	rows, err := database.QueryContext(t.Context(), `SELECT name FROM sqlite_master`)
+	if err != nil {
+		t.Fatalf("listing schema objects: %v", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	names := map[string]bool{}
+
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			t.Fatalf("scanning schema object: %v", err)
+		}
+
+		names[name] = true
+	}
+
+	if err = rows.Err(); err != nil {
+		t.Fatalf("iterating schema objects: %v", err)
+	}
+
+	return names
+}
+
+func readLatestCommandRows(t *testing.T, database *sql.DB) []HistoryEntry {
+	t.Helper()
+
+	rows, err := database.QueryContext(
+		t.Context(),
+		`SELECT history_id, ts_ms, duration, exit_code, command, directory
+		 FROM latest_command ORDER BY command`,
+	)
+	if err != nil {
+		t.Fatalf("querying latest_command: %v", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	entries, err := scanCandidateEntries(rows, 0, false)
+	if err != nil {
+		t.Fatalf("scanning latest_command: %v", err)
+	}
+
+	return entries
 }
 
 func TestValidateHistorySchemaMissingColumns(t *testing.T) {

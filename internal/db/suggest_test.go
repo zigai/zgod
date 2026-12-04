@@ -3,6 +3,7 @@ package db
 import (
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -229,5 +230,87 @@ func TestHistoryRepoSuggestFiltersSkipExactMultilineMaxLengthAndExcludeGlobal(t 
 
 	if len(gotGit) != 0 {
 		t.Fatalf("Suggest(git) = %v, want empty", gotGit)
+	}
+}
+
+func TestHistoryRepoSuggestPrefixMatchingNoCommand(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, ExitCode: 0, Command: "make build", Directory: "/repo/pkg"},
+		{TimestampMS: 200, ExitCode: 1, Command: "make build", Directory: "/repo/pkg"},
+		{TimestampMS: 300, ExitCode: 0, Command: "make test", Directory: "/repo"},
+		{TimestampMS: 400, ExitCode: 0, Command: "make lint", Directory: "/elsewhere"},
+		{TimestampMS: 500, ExitCode: 0, Command: "makefile-gen", Directory: "/elsewhere"},
+	})
+
+	tests := []struct {
+		name   string
+		prefix string
+		want   []string
+	}{
+		{name: "unmatched", prefix: "zzz", want: nil},
+		{name: "unmatched sibling range", prefix: "make c", want: nil},
+		{name: "longer than every command", prefix: "make build --all", want: nil},
+		{
+			name:   "matched across tiers",
+			prefix: "make ",
+			want:   []string{"make build", "make test", "make lint"},
+		},
+		{name: "latest run failed", prefix: "make b", want: []string{"make build"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := repo.Suggest(t.Context(), SuggestOptions{
+				CWD:             "/repo/pkg",
+				RepoRoot:        "/repo",
+				Prefix:          tc.prefix,
+				SessionID:       "",
+				Limit:           10,
+				IncludeLastFail: false,
+				SkipExact:       false,
+				SingleLine:      false,
+				MaxLength:       0,
+				ExcludeGlobal:   nil,
+			})
+			if err != nil {
+				t.Fatalf("Suggest(%q) error: %v", tc.prefix, err)
+			}
+
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("Suggest(%q) = %v, want %v", tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHistoryRepoSuggestWithoutLatestCommandUsesHistoryTiers(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, ExitCode: 0, Command: "make build", Directory: "/repo"},
+	})
+
+	if _, err := repo.db.ExecContext(t.Context(), `DROP TABLE latest_command`); err != nil {
+		t.Fatalf("dropping latest_command: %v", err)
+	}
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:             "/repo",
+		RepoRoot:        "",
+		Prefix:          "make",
+		SessionID:       "",
+		Limit:           1,
+		IncludeLastFail: false,
+		SkipExact:       false,
+		SingleLine:      false,
+		MaxLength:       0,
+		ExcludeGlobal:   nil,
+	})
+	if err != nil {
+		t.Fatalf("Suggest() error: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, []string{"make build"}) {
+		t.Fatalf("Suggest() = %v, want [make build]", got)
 	}
 }

@@ -21,13 +21,10 @@ CREATE TABLE IF NOT EXISTS history (
     hostname      TEXT    NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_history_ts_ms         ON history(ts_ms);
-CREATE INDEX IF NOT EXISTS idx_history_directory      ON history(directory);
 CREATE INDEX IF NOT EXISTS idx_history_session_id     ON history(session_id);
 CREATE INDEX IF NOT EXISTS idx_history_command        ON history(command);
 CREATE INDEX IF NOT EXISTS idx_history_ts_id          ON history(ts_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_dir_ts_id      ON history(directory, ts_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_history_exit_ts_id     ON history(exit_code, ts_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_dir_exit_ts_id ON history(directory, exit_code, ts_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_success_ts_id  ON history(ts_ms DESC, id DESC) WHERE exit_code = 0;
 CREATE INDEX IF NOT EXISTS idx_history_failure_ts_id  ON history(ts_ms DESC, id DESC) WHERE exit_code != 0;
@@ -41,8 +38,7 @@ CREATE TABLE IF NOT EXISTS latest_command (
     directory  TEXT    NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_latest_command_ts_id     ON latest_command(ts_ms DESC, history_id DESC);
-CREATE INDEX IF NOT EXISTS idx_latest_command_dir_ts_id ON latest_command(directory, ts_ms DESC, history_id DESC);
+CREATE INDEX IF NOT EXISTS idx_latest_command_ts_id ON latest_command(ts_ms DESC, history_id DESC);
 
 INSERT OR IGNORE INTO latest_command (command, history_id, ts_ms, duration, exit_code, directory)
 SELECT h.command, h.id, h.ts_ms, h.duration, h.exit_code, h.directory
@@ -65,7 +61,30 @@ CREATE TABLE IF NOT EXISTS pending_record (
 PRAGMA user_version = 2;
 `
 
-const currentSchemaVersion = 2
+const dropUnusedObjectsSchema = `
+DROP TRIGGER IF EXISTS history_ai;
+DROP TRIGGER IF EXISTS history_ad;
+DROP TRIGGER IF EXISTS history_au;
+DROP TABLE IF EXISTS history_fts;
+DROP INDEX IF EXISTS idx_history_deleted_at_ms;
+DROP INDEX IF EXISTS idx_history_ts_ms;
+DROP INDEX IF EXISTS idx_history_directory;
+DROP INDEX IF EXISTS idx_history_exit_ts_id;
+DROP INDEX IF EXISTS idx_latest_command_dir_ts_id;
+
+PRAGMA user_version = 3;
+`
+
+const currentSchemaVersion = len(schemaMigrations)
+
+var schemaMigrations = [...]struct {
+	ddl  string
+	name string
+}{
+	{ddl: schema, name: "schema"},
+	{ddl: pendingRecordSchema, name: "pending record schema"},
+	{ddl: dropUnusedObjectsSchema, name: "unused object cleanup"},
+}
 
 var (
 	errHistoryTableMissing    = errors.New("history table is missing")
@@ -142,13 +161,8 @@ func ValidateSupportedSchemaVersion(db *sql.DB) error {
 	return err
 }
 
-func ensureSchema(db *sql.DB) error {
+func ensureSchema(db *sql.DB, version int) error {
 	ctx := context.Background()
-
-	version, err := validateSupportedSchemaVersion(ctx, db)
-	if err != nil {
-		return err
-	}
 
 	if version == currentSchemaVersion {
 		return nil
@@ -195,14 +209,10 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 		return nil
 	}
 
-	if version < 1 {
-		if _, err = conn.ExecContext(ctx, schema); err != nil {
-			return fmt.Errorf("applying schema: %w", err)
+	for _, migration := range schemaMigrations[version:] {
+		if _, err = conn.ExecContext(ctx, migration.ddl); err != nil {
+			return fmt.Errorf("applying %s: %w", migration.name, err)
 		}
-	}
-
-	if _, err = conn.ExecContext(ctx, pendingRecordSchema); err != nil {
-		return fmt.Errorf("applying pending record schema: %w", err)
 	}
 
 	return nil
