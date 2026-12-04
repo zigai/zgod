@@ -148,17 +148,21 @@ func insertRecordWithRetry(dbPath string, entry db.HistoryEntry) error {
 	defer cancel()
 
 	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
-		drainErr := drainPendingRecordsLocked(dbPath)
-		if isRecordWriterContention(drainErr) {
-			return drainErr
-		}
+		pendingPaths, listErr := pendingRecordPaths(dbPath)
 
-		// A stuck pending file must not cost the current command; search reports drain failures.
-		if err := insertRecordWithRetryLocked(dbPath, entry, ""); err != nil {
-			return errors.Join(err, drainErr)
-		}
+		return withRecordDatabase(dbPath, func(database *sql.DB) error {
+			drainErr := errors.Join(listErr, drainPendingRecordsLocked(database, pendingPaths))
+			if isRecordWriterContention(drainErr) {
+				return drainErr
+			}
 
-		return nil
+			// A stuck pending file must not cost the current command; search reports drain failures.
+			if err := insertRecordLocked(database, entry, ""); err != nil {
+				return errors.Join(err, drainErr)
+			}
+
+			return nil
+		})
 	})
 	if isRecordWriterContention(err) {
 		if err := queuePendingRecord(dbPath, entry); err != nil {
@@ -179,10 +183,10 @@ func isRecordWriterContention(err error) bool {
 	return db.IsBusyError(err) || errors.Is(err, db.ErrDatabaseWriteLockTimeout)
 }
 
-func insertRecordWithRetryLocked(dbPath string, entry db.HistoryEntry, pendingName string) error {
-	return withRecordDatabaseRetry(dbPath, func(database *sql.DB) error {
-		repo := db.NewHistoryRepo(database)
+func insertRecordLocked(database *sql.DB, entry db.HistoryEntry, pendingName string) error {
+	repo := db.NewHistoryRepo(database)
 
+	return retryRecordOnBusy(func() error {
 		var err error
 		if pendingName == "" {
 			_, err = repo.Insert(entry)
@@ -198,44 +202,45 @@ func insertRecordWithRetryLocked(dbPath string, entry db.HistoryEntry, pendingNa
 	})
 }
 
-func withRecordDatabaseRetry(dbPath string, write func(database *sql.DB) error) error {
-	var lastBusyErr error
+func withRecordDatabase(dbPath string, write func(database *sql.DB) error) error {
+	var database *sql.DB
+
+	err := retryRecordOnBusy(func() error {
+		var openErr error
+
+		database, openErr = db.Open(dbPath)
+		if openErr != nil {
+			return fmt.Errorf("opening database: %w", openErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	err = write(database)
+
+	closeErr := database.Close()
+	if err == nil && closeErr != nil {
+		return fmt.Errorf("closing database: %w", closeErr)
+	}
+
+	return err
+}
+
+func retryRecordOnBusy(operation func() error) error {
+	var err error
 
 	for attempt := 0; attempt <= recordBusyRetryAttempts; attempt++ {
-		database, err := db.Open(dbPath)
-		if err != nil {
-			if db.IsBusyError(err) {
-				lastBusyErr = err
-
-				sleepBeforeRecordRetry(attempt)
-
-				continue
-			}
-
-			return fmt.Errorf("opening database: %w", err)
-		}
-
-		err = write(database)
-
-		closeErr := database.Close()
-		if err == nil {
-			if closeErr != nil {
-				return fmt.Errorf("closing database: %w", closeErr)
-			}
-
-			return nil
-		}
-
-		if !db.IsBusyError(err) {
+		if err = operation(); !db.IsBusyError(err) {
 			return err
 		}
-
-		lastBusyErr = err
 
 		sleepBeforeRecordRetry(attempt)
 	}
 
-	return lastBusyErr
+	return err
 }
 
 func pendingRecordsDir(dbPath string) string {
@@ -349,19 +354,19 @@ func writePendingRecordFile(path string, data []byte) error {
 	return nil
 }
 
-func drainPendingRecordsLocked(dbPath string) error {
+func pendingRecordPaths(dbPath string) ([]string, error) {
 	dir := pendingRecordsDir(dbPath)
 
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 
 	if err != nil {
-		return fmt.Errorf("reading pending history directory %q: %w", dir, err)
+		return nil, fmt.Errorf("reading pending history directory %q: %w", dir, err)
 	}
 
-	var failures []error
+	paths := make([]string, 0, len(entries))
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -371,7 +376,17 @@ func drainPendingRecordsLocked(dbPath string) error {
 			continue
 		}
 
-		err = flushPendingRecordLocked(dbPath, filepath.Join(dir, name))
+		paths = append(paths, filepath.Join(dir, name))
+	}
+
+	return paths, nil
+}
+
+func drainPendingRecordsLocked(database *sql.DB, paths []string) error {
+	var failures []error
+
+	for _, path := range paths {
+		err := flushPendingRecordLocked(database, path)
 		if err == nil || errors.Is(err, errPendingRecordUnreadable) {
 			continue
 		}
@@ -386,7 +401,7 @@ func drainPendingRecordsLocked(dbPath string) error {
 	return errors.Join(failures...)
 }
 
-func flushPendingRecordLocked(dbPath string, path string) error {
+func flushPendingRecordLocked(database *sql.DB, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("%w: reading %q: %w", errPendingRecordUnreadable, path, err)
@@ -397,8 +412,8 @@ func flushPendingRecordLocked(dbPath string, path string) error {
 		return fmt.Errorf("%w: decoding %q: %w", errPendingRecordUnreadable, path, err)
 	}
 
-	if err = insertRecordWithRetryLocked(
-		dbPath,
+	if err = insertRecordLocked(
+		database,
 		pending.historyEntry(),
 		filepath.Base(path),
 	); err != nil {
@@ -408,7 +423,7 @@ func flushPendingRecordLocked(dbPath string, path string) error {
 	// The receipt outlives the file so a failed removal never replays the record.
 	removed := false
 
-	return withRecordDatabaseRetry(dbPath, func(database *sql.DB) error {
+	return retryRecordOnBusy(func() error {
 		if !removed {
 			if err := os.Remove(path); err != nil {
 				return fmt.Errorf("removing pending history record %q: %w", path, err)

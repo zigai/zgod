@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,5 +84,119 @@ func TestSuggestCommandRejectsInvalidLimit(t *testing.T) {
 	)
 	if code != 2 {
 		t.Fatalf("execute(suggest --limit 0) code = %d, want 2 (stderr=%s)", code, stderr.String())
+	}
+}
+
+func TestSuggestCommandHandlesMissingAndInvalidDatabases(t *testing.T) {
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, dbPath string)
+		wantCode int
+	}{
+		{name: "missing", prepare: func(*testing.T, string) {}, wantCode: 0},
+		{
+			name: "empty",
+			prepare: func(t *testing.T, dbPath string) {
+				t.Helper()
+
+				if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 1,
+		},
+		{
+			name: "corrupt",
+			prepare: func(t *testing.T, dbPath string) {
+				t.Helper()
+
+				if err := os.WriteFile(dbPath, []byte("not a sqlite database"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 1,
+		},
+		{
+			name: "wrong schema",
+			prepare: func(t *testing.T, dbPath string) {
+				t.Helper()
+				execSuggestTestSQL(
+					t,
+					dbPath,
+					`CREATE TABLE history (id INTEGER PRIMARY KEY, command TEXT)`,
+				)
+			},
+			wantCode: 1,
+		},
+		{
+			name: "newer schema version",
+			prepare: func(t *testing.T, dbPath string) {
+				t.Helper()
+
+				database, err := db.Open(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				_ = database.Close()
+
+				execSuggestTestSQL(t, dbPath, `PRAGMA user_version = 99`)
+			},
+			wantCode: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "history.db")
+			tc.prepare(t, dbPath)
+
+			var stdout, stderr bytes.Buffer
+
+			code := execute(
+				[]string{
+					"suggest",
+					"--no-config",
+					"--set", "db.path=" + `"` + filepath.ToSlash(dbPath) + `"`,
+					"--prefix", "git ",
+				},
+				strings.NewReader(""),
+				&stdout,
+				&stderr,
+			)
+			if code != tc.wantCode {
+				t.Fatalf(
+					"execute(suggest) code = %d, want %d (stderr=%s)",
+					code,
+					tc.wantCode,
+					stderr.String(),
+				)
+			}
+
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+
+			if tc.wantCode == 0 {
+				if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("suggest created the missing database: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func execSuggestTestSQL(t *testing.T, dbPath string, statement string) {
+	t.Helper()
+
+	database, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	if _, err = database.ExecContext(t.Context(), statement); err != nil {
+		t.Fatal(err)
 	}
 }

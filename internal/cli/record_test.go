@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -206,26 +207,28 @@ func TestPendingRecordErrorsDoNotBlockRecordingOrSearch(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			queued := db.HistoryEntry{
-				TimestampMS: 1,
-				Command:     "queued",
-				DurationMS:  3,
-				Directory:   "/work",
-				SessionID:   "session",
-				Hostname:    "host",
+			queued := []db.HistoryEntry{
+				{
+					TimestampMS: 1,
+					Command:     "queued",
+					DurationMS:  3,
+					Directory:   "/work",
+					SessionID:   "session",
+					Hostname:    "host",
+				},
+				{TimestampMS: 2, Command: "queued again", ExitCode: 1},
+				{TimestampMS: 3, Command: "queued last", Directory: "/other"},
 			}
-			current := db.HistoryEntry{TimestampMS: 2, Command: "current", ExitCode: 7}
+			current := db.HistoryEntry{TimestampMS: 4, Command: "current", ExitCode: 7}
 
-			if err := queuePendingRecord(dbPath, queued); err != nil {
-				t.Fatal(err)
+			for _, entry := range queued {
+				if err := queuePendingRecord(dbPath, entry); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			if err := insertRecordWithRetry(dbPath, current); err != nil {
 				t.Fatalf("recording behind a %s file: %v", kind, err)
-			}
-
-			if err := drainPendingRecordsForSearch(dbPath); err != nil {
-				t.Fatalf("search behind a %s file: %v", kind, err)
 			}
 
 			entries := readPropertyHistory(t, openPropertyHistory(t, dbPath))
@@ -233,12 +236,18 @@ func TestPendingRecordErrorsDoNotBlockRecordingOrSearch(t *testing.T) {
 				entries[index].ID = 0
 			}
 
-			if !reflect.DeepEqual(entries, []db.HistoryEntry{queued, current}) {
+			if !reflect.DeepEqual(entries, slices.Concat(queued, []db.HistoryEntry{current})) {
 				t.Fatalf("history = %#v, want queued and current records", entries)
 			}
 
 			if _, err := os.Lstat(badPath); err != nil {
 				t.Fatalf("unrecoverable pending file: %v", err)
+			}
+
+			assertPendingRecordCount(t, dbPath, 1)
+
+			if err := drainPendingRecordsForSearch(dbPath); err != nil {
+				t.Fatalf("search behind a %s file: %v", kind, err)
 			}
 		})
 	}
@@ -277,7 +286,10 @@ func TestPendingRecordRemovalFailureDoesNotReplay(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
-	if err = flushPendingRecordLocked(dbPath, filepath.Join(dir, files[0].Name())); err == nil {
+	err = withRecordDatabase(dbPath, func(database *sql.DB) error {
+		return flushPendingRecordLocked(database, filepath.Join(dir, files[0].Name()))
+	})
+	if err == nil {
 		t.Fatal("expected removal failure")
 	}
 

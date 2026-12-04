@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,11 +68,11 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 
-	database, err := openSearchDatabase(dbPath)
+	database, err := openSuggestDatabase(dbPath)
 	if err != nil {
 		return err
 	}
@@ -83,6 +85,22 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 	}
 
 	return writeSuggestions(cmd, results, flagBool(cmd, "null"))
+}
+
+// openSuggestDatabase skips the history column check that search does: suggest runs on
+// every keystroke, and a missing or malformed history table fails its query loudly.
+func openSuggestDatabase(dbPath string) (*sql.DB, error) {
+	database, err := db.OpenReadOnly(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("opening suggest database read-only %q: %w", dbPath, err)
+	}
+
+	if err = db.ValidateSupportedSchemaVersion(database); err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("validating history schema version: %w", err)
+	}
+
+	return database, nil
 }
 
 func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) {

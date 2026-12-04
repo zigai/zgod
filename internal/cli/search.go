@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -189,9 +188,11 @@ func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext,
 		return searchContext{}, fmt.Errorf("opening TTY: %w", err)
 	}
 
-	profile := detectColorProfile(cmd, ttyOut)
+	// A preset profile stops NewOutput from probing the terminal before detectColorProfile does.
+	output := termenv.NewOutput(ttyOut, termenv.WithProfile(termenv.Ascii))
+	output.Profile = detectColorProfile(cmd, output)
+	profile := output.Profile
 
-	output := termenv.NewOutput(ttyOut, termenv.WithProfile(profile))
 	termenv.SetDefaultOutput(output)
 
 	lipgloss.SetColorProfile(profile)
@@ -235,7 +236,7 @@ func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext,
 	}, nil
 }
 
-func detectColorProfile(cmd *cobra.Command, ttyOut io.Writer) termenv.Profile {
+func detectColorProfile(cmd *cobra.Command, out *termenv.Output) termenv.Profile {
 	if flagBool(cmd, "no-color") {
 		return termenv.Ascii
 	}
@@ -243,8 +244,6 @@ func detectColorProfile(cmd *cobra.Command, ttyOut io.Writer) termenv.Profile {
 	if flagBool(cmd, "color") {
 		return termenv.TrueColor
 	}
-
-	out := termenv.NewOutput(ttyOut)
 
 	profile := out.ColorProfile()
 	if profile != termenv.Ascii {
@@ -280,7 +279,14 @@ func drainPendingRecordsForSearch(dbPath string) error {
 	defer cancel()
 
 	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
-		return drainPendingRecordsLocked(dbPath)
+		pendingPaths, err := pendingRecordPaths(dbPath)
+		if err != nil || len(pendingPaths) == 0 {
+			return err
+		}
+
+		return withRecordDatabase(dbPath, func(database *sql.DB) error {
+			return drainPendingRecordsLocked(database, pendingPaths)
+		})
 	})
 	if errors.Is(err, db.ErrDatabaseWriteLockTimeout) || db.IsBusyError(err) {
 		return nil
