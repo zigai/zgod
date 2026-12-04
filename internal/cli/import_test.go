@@ -689,3 +689,79 @@ func TestRunImportDoesNotCreateTargetForInvalidSource(t *testing.T) {
 		t.Fatalf("target database should not be created, stat err = %v", err)
 	}
 }
+
+func TestRunImportDrainsPendingRecordsBeforeImporting(t *testing.T) {
+	setCLITestHomes(t)
+
+	targetPath, err := resolveTargetImportPath(&cobra.Command{})
+	if err != nil {
+		t.Fatalf("resolveTargetImportPath() error: %v", err)
+	}
+
+	entry := db.HistoryEntry{
+		TimestampMS: 1000,
+		DurationMS:  5,
+		ExitCode:    0,
+		Command:     "echo queued",
+		Directory:   t.TempDir(),
+		SessionID:   "session-1",
+		Hostname:    "host-1",
+	}
+	if err = queuePendingRecord(targetPath, entry); err != nil {
+		t.Fatalf("queuePendingRecord() error: %v", err)
+	}
+
+	sourcePath := filepath.Join(t.TempDir(), "source.db")
+
+	sourceDB, err := db.Open(sourcePath)
+	if err != nil {
+		t.Fatalf("Open(source) error: %v", err)
+	}
+
+	if _, err = db.NewHistoryRepo(sourceDB).Insert(entry); err != nil {
+		_ = sourceDB.Close()
+
+		t.Fatalf("Insert(source) error: %v", err)
+	}
+
+	if err = sourceDB.Close(); err != nil {
+		t.Fatalf("Close(source) error: %v", err)
+	}
+
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("include-failed", false, "")
+	cmd.Flags().Bool("include-missing-paths", false, "")
+
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+
+	if err = runImport(cmd, []string{sourcePath}); err != nil {
+		t.Fatalf("runImport() error: %v", err)
+	}
+
+	assertPendingRecordCount(t, targetPath, 0)
+
+	if !strings.Contains(stderr.String(), "imported=0") ||
+		!strings.Contains(stderr.String(), "skipped_duplicates=1") {
+		t.Fatalf("runImport output = %q, want imported=0 and skipped_duplicates=1", stderr.String())
+	}
+
+	if err = drainPendingRecordsForSearch(targetPath); err != nil {
+		t.Fatalf("drainPendingRecordsForSearch() error: %v", err)
+	}
+
+	targetDB, err := db.OpenReadOnly(targetPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(target) error: %v", err)
+	}
+	defer func() { _ = targetDB.Close() }()
+
+	entries, err := db.NewHistoryRepo(targetDB).ListAll()
+	if err != nil {
+		t.Fatalf("ListAll() error: %v", err)
+	}
+
+	if len(entries) != 1 {
+		t.Fatalf("target history has %d rows, want 1: %+v", len(entries), entries)
+	}
+}

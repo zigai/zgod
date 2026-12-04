@@ -89,6 +89,11 @@ func validateSearch(cmd *cobra.Command) error {
 		)
 	}
 
+	// The UI accepts incomplete patterns so a seeded query can still be edited.
+	if searchIsInteractive(cmd) {
+		return nil
+	}
+
 	return validateQuery(flagString(cmd, "mode"), flagString(cmd, "query"))
 }
 

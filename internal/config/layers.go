@@ -22,14 +22,17 @@ const maxConfigBytes = 1 << 20
 var errInvalidSetting = errors.New("invalid configuration setting")
 
 type LoadOptions struct {
-	Path      string
-	NoConfig  bool
-	NoCreate  bool
-	Overrides []string
+	Path     string
+	NoConfig bool
+	//exhaustruct:optional
+	NoLocalConfig bool
+	NoCreate      bool
+	Overrides     []string
 }
 
 // LoadWithOptions resolves files, environment and explicit TOML assignments.
 // Explicit config paths replace file discovery; --no-config skips every file.
+// NoLocalConfig skips ./.zgod.toml discovery in the working directory.
 func LoadWithOptions(opts LoadOptions) (Config, error) {
 	cfg := Default()
 	if err := ValidateOverrides(opts.Overrides); err != nil {
@@ -69,7 +72,7 @@ func EnsureDefault(opts LoadOptions) error {
 		return nil
 	}
 
-	_, path, err := configSources(opts.Path)
+	_, path, err := configSources(opts)
 	if err != nil || path == "" {
 		return err
 	}
@@ -98,7 +101,7 @@ func mergeConfigSources(cfg *Config, opts LoadOptions) (string, error) {
 		return "", nil
 	}
 
-	files, createPath, err := configSources(opts.Path)
+	files, createPath, err := configSources(opts)
 	if err != nil {
 		return "", err
 	}
@@ -122,7 +125,8 @@ func mergeConfigSources(cfg *Config, opts LoadOptions) (string, error) {
 	return createPath, nil
 }
 
-func configSources(explicit string) ([]string, string, error) {
+func configSources(opts LoadOptions) ([]string, string, error) {
+	explicit := opts.Path
 	if explicit == "" {
 		explicit = os.Getenv("ZGOD_CONFIG")
 	}
@@ -149,7 +153,10 @@ func configSources(explicit string) ([]string, string, error) {
 		candidates = append(candidates, legacy)
 	}
 
-	candidates = append(candidates, userPath, ".zgod.toml")
+	candidates = append(candidates, userPath)
+	if !opts.NoLocalConfig {
+		candidates = append(candidates, ".zgod.toml")
+	}
 
 	files, err := existingConfigFiles(candidates)
 	if err != nil {

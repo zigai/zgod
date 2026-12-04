@@ -3,11 +3,15 @@ package cli
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 )
 
@@ -158,5 +162,103 @@ func TestDrainPendingRecordsForSearchFlushesQueuedRecords(t *testing.T) {
 
 	if got != queued {
 		t.Fatalf("flushed entry = %+v, want %+v", got, queued)
+	}
+}
+
+func TestOpenSearchDatabaseCreatesMissingDatabaseUnderWriteLock(t *testing.T) {
+	originalTimeout := recordWriteLockTimeout
+	recordWriteLockTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { recordWriteLockTimeout = originalTimeout })
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+
+	err := db.WithDatabaseWriteLock(context.Background(), dbPath, func() error {
+		database, err := openSearchDatabase(dbPath)
+		if err == nil {
+			_ = database.Close()
+		}
+
+		return err
+	})
+	if !errors.Is(err, db.ErrDatabaseWriteLockTimeout) {
+		t.Fatalf("openSearchDatabase() under a held write lock error = %v, want lock timeout", err)
+	}
+
+	if _, err = os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("database created without the write lock: %v", err)
+	}
+}
+
+func TestFetchSearchOutputDrainsRecordsQueuedBeforeDatabaseExists(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	queued := db.HistoryEntry{TimestampMS: 1, Command: "queued first"}
+
+	if err := queuePendingRecord(dbPath, queued); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.DB.Path = dbPath
+
+	entries, err := fetchSearchOutput(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("fetchSearchOutput() error: %v", err)
+	}
+
+	if len(entries) != 1 || entries[0].Command != queued.Command {
+		t.Fatalf("fetchSearchOutput() = %+v, want queued record", entries)
+	}
+}
+
+func TestFetchSearchOutputWithoutHistoryDoesNotCreateDatabase(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+
+	cfg := config.Default()
+	cfg.DB.Path = dbPath
+
+	entries, err := fetchSearchOutput(cfg, t.TempDir())
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("fetchSearchOutput() = %+v, error: %v", entries, err)
+	}
+
+	if _, err = os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("empty search created a database: %v", err)
+	}
+}
+
+func TestSearchConfigValidatesIncompleteQueriesOnlyForOutput(t *testing.T) {
+	for _, test := range []struct{ mode, query string }{
+		{"regex", "echo (foo"},
+		{"glob", "ls [a"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			for _, output := range []string{"--shell", "--json"} {
+				root := newRootCommand()
+
+				cmd, _, err := root.Find([]string{"search"})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if err = cmd.ParseFlags([]string{
+					"--no-config",
+					"--set", fmt.Sprintf("display.default_mode=%q", test.mode),
+					"--query", test.query,
+					output,
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err = searchConfig(cmd)
+				if output == "--shell" && err != nil {
+					t.Fatalf("interactive search rejected seed query %q: %v", test.query, err)
+				}
+
+				if output == "--json" && !errors.Is(err, errUsage) {
+					t.Fatalf("JSON search error = %v, want usage error", err)
+				}
+			}
+		})
 	}
 }

@@ -176,6 +176,12 @@ func runImport(cmd *cobra.Command, args []string) error {
 	var summary importSummary
 
 	err = db.WithDatabaseWriteLock(context.Background(), targetPath, func() error {
+		// Queued records must land first so the import's duplicate check sees them;
+		// draining them afterwards would insert rows the import already copied.
+		if err := drainPendingRecordsLocked(targetPath); err != nil {
+			return fmt.Errorf("draining pending history records: %w", err)
+		}
+
 		targetDB, err := openImportTargetDatabase(targetPath)
 		if err != nil {
 			return err

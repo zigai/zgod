@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"embed"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/zigai/zgod/internal/db"
+	"github.com/zigai/zgod/internal/paths"
 )
 
 func TestPublishPendingRecordDoesNotOverwriteExistingFile(t *testing.T) {
@@ -528,5 +531,137 @@ func assertPendingRecordCount(t *testing.T, dbPath string, want int) {
 
 	if got != want {
 		t.Fatalf("pending record count = %d, want %d", got, want)
+	}
+}
+
+func TestPendingRecordRemovalFailureDoesNotDropCurrentCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory permissions are required to deny removal")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	pending := db.HistoryEntry{TimestampMS: 1, Command: "pending"}
+	current := db.HistoryEntry{TimestampMS: 2, Command: "current"}
+
+	if err := queuePendingRecord(dbPath, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := pendingRecordsDir(dbPath)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err := insertRecordWithRetry(dbPath, current); err != nil {
+		t.Fatalf("recording behind a stuck pending file: %v", err)
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := drainPendingRecordsForSearch(dbPath); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := readPropertyHistory(t, openPropertyHistory(t, dbPath))
+	for index := range entries {
+		entries[index].ID = 0
+	}
+
+	if !reflect.DeepEqual(entries, []db.HistoryEntry{pending, current}) {
+		t.Fatalf("history = %#v, want pending and current records once", entries)
+	}
+
+	assertPendingRecordCount(t, dbPath, 0)
+}
+
+func TestRecordIgnoresWorkingDirectoryConfig(t *testing.T) {
+	base := setCLITestHomes(t)
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	userConfig, err := paths.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userDB := filepath.Join(base, "user.db")
+	localDB := filepath.Join(workDir, "local.db")
+	explicitDB := filepath.Join(base, "explicit.db")
+	explicitConfig := filepath.Join(base, "explicit.toml")
+
+	for path, dbPath := range map[string]string{userConfig: userDB, explicitConfig: explicitDB} {
+		if err = paths.EnsureParentDir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err = os.WriteFile(
+			path,
+			fmt.Appendf(nil, "[db]\npath = %q\n", dbPath),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	localConfigs := map[string]string{
+		"broken":      "invalid = [",
+		"redirecting": fmt.Sprintf("[db]\npath = %q\n[filters]\ncommand_glob = [\"*\"]\n", localDB),
+	}
+	for name, content := range localConfigs {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(
+				filepath.Join(workDir, ".zgod.toml"),
+				[]byte(content),
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			var out, diagnostics bytes.Buffer
+
+			executeSuccessfully(
+				t,
+				[]string{"record", "--command", name, "--directory", "/src"},
+				"",
+				&out,
+				&diagnostics,
+			)
+			executeSuccessfully(
+				t,
+				[]string{
+					"record",
+					"--config",
+					explicitConfig,
+					"--command",
+					name,
+					"--directory",
+					"/src",
+				},
+				"",
+				&out,
+				&diagnostics,
+			)
+		})
+	}
+
+	for _, dbPath := range []string{userDB, explicitDB} {
+		entries := readPropertyHistory(t, openPropertyHistory(t, dbPath))
+		if len(entries) != len(localConfigs) {
+			t.Fatalf(
+				"%s has %d records, want %d: %#v",
+				dbPath,
+				len(entries),
+				len(localConfigs),
+				entries,
+			)
+		}
+	}
+
+	if _, err = os.Stat(localDB); !os.IsNotExist(err) {
+		t.Fatalf("working directory config redirected history: %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +88,12 @@ func runRecord(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	cfg, err := loadConfig(cmd)
+	// Recording runs after the command, possibly in a cd destination or an
+	// untrusted directory, so ./.zgod.toml must not drop or redirect history.
+	opts := configOptions(cmd)
+	opts.NoLocalConfig = true
+
+	cfg, err := config.LoadWithOptions(opts)
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
@@ -142,11 +148,17 @@ func insertRecordWithRetry(dbPath string, entry db.HistoryEntry) error {
 	defer cancel()
 
 	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
-		if err := drainPendingRecordsLocked(dbPath); err != nil {
-			return err
+		drainErr := drainPendingRecordsLocked(dbPath)
+		if isRecordWriterContention(drainErr) {
+			return drainErr
 		}
 
-		return insertRecordWithRetryLocked(dbPath, entry, "")
+		// A stuck pending file must not cost the current command; search reports drain failures.
+		if err := insertRecordWithRetryLocked(dbPath, entry, ""); err != nil {
+			return errors.Join(err, drainErr)
+		}
+
+		return nil
 	})
 	if isRecordWriterContention(err) {
 		if err := queuePendingRecord(dbPath, entry); err != nil {
@@ -168,6 +180,25 @@ func isRecordWriterContention(err error) bool {
 }
 
 func insertRecordWithRetryLocked(dbPath string, entry db.HistoryEntry, pendingName string) error {
+	return withRecordDatabaseRetry(dbPath, func(database *sql.DB) error {
+		repo := db.NewHistoryRepo(database)
+
+		var err error
+		if pendingName == "" {
+			_, err = repo.Insert(entry)
+		} else {
+			err = repo.InsertPending(pendingName, entry)
+		}
+
+		if err != nil {
+			return fmt.Errorf("writing history record: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func withRecordDatabaseRetry(dbPath string, write func(database *sql.DB) error) error {
 	var lastBusyErr error
 
 	for attempt := 0; attempt <= recordBusyRetryAttempts; attempt++ {
@@ -184,12 +215,7 @@ func insertRecordWithRetryLocked(dbPath string, entry db.HistoryEntry, pendingNa
 			return fmt.Errorf("opening database: %w", err)
 		}
 
-		repo := db.NewHistoryRepo(database)
-		if pendingName == "" {
-			_, err = repo.Insert(entry)
-		} else {
-			err = repo.InsertPending(pendingName, entry)
-		}
+		err = write(database)
 
 		closeErr := database.Close()
 		if err == nil {
@@ -201,7 +227,7 @@ func insertRecordWithRetryLocked(dbPath string, entry db.HistoryEntry, pendingNa
 		}
 
 		if !db.IsBusyError(err) {
-			return fmt.Errorf("writing history record: %w", err)
+			return err
 		}
 
 		lastBusyErr = err
@@ -335,6 +361,8 @@ func drainPendingRecordsLocked(dbPath string) error {
 		return fmt.Errorf("reading pending history directory %q: %w", dir, err)
 	}
 
+	var failures []error
+
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() ||
@@ -343,16 +371,19 @@ func drainPendingRecordsLocked(dbPath string) error {
 			continue
 		}
 
-		if err = flushPendingRecordLocked(
-			dbPath,
-			filepath.Join(dir, name),
-		); err != nil &&
-			!errors.Is(err, errPendingRecordUnreadable) {
-			return err
+		err = flushPendingRecordLocked(dbPath, filepath.Join(dir, name))
+		if err == nil || errors.Is(err, errPendingRecordUnreadable) {
+			continue
 		}
+
+		if isRecordWriterContention(err) {
+			return errors.Join(append(failures, err)...)
+		}
+
+		failures = append(failures, err)
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 func flushPendingRecordLocked(dbPath string, path string) error {
@@ -374,21 +405,25 @@ func flushPendingRecordLocked(dbPath string, path string) error {
 		return fmt.Errorf("writing pending history record %q: %w", path, err)
 	}
 
-	database, err := db.Open(dbPath)
-	if err != nil {
-		return fmt.Errorf("opening database for pending history cleanup: %w", err)
-	}
-	defer func() { _ = database.Close() }()
+	// The receipt outlives the file so a failed removal never replays the record.
+	removed := false
 
-	if err = os.Remove(path); err != nil {
-		return fmt.Errorf("removing pending history record %q: %w", path, err)
-	}
+	return withRecordDatabaseRetry(dbPath, func(database *sql.DB) error {
+		if !removed {
+			if err := os.Remove(path); err != nil {
+				return fmt.Errorf("removing pending history record %q: %w", path, err)
+			}
 
-	if err := db.NewHistoryRepo(database).DeletePendingReceipt(filepath.Base(path)); err != nil {
-		return fmt.Errorf("cleaning up pending history receipt: %w", err)
-	}
+			removed = true
+		}
 
-	return nil
+		if err := db.NewHistoryRepo(database).
+			DeletePendingReceipt(filepath.Base(path)); err != nil {
+			return fmt.Errorf("cleaning up pending history receipt: %w", err)
+		}
+
+		return nil
+	})
 }
 
 func newPendingHistoryRecord(entry db.HistoryEntry) pendingHistoryRecord {

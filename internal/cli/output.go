@@ -81,12 +81,13 @@ func fetchSearchOutput(cfg config.Config, cwd string) ([]db.HistoryEntry, error)
 		return nil, fmt.Errorf("resolving database: %w", err)
 	}
 
-	if _, err = os.Stat(dbPath); os.IsNotExist(err) {
-		return nil, nil
-	}
-
+	// Records queued before the first database write must still be shown.
 	if err := drainPendingRecordsForSearch(dbPath); err != nil {
 		return nil, err
+	}
+
+	if _, err = os.Stat(dbPath); os.IsNotExist(err) {
+		return nil, nil
 	}
 
 	database, err := openSearchDatabase(dbPath)

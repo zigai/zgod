@@ -115,8 +115,10 @@ func searchConfig(cmd *cobra.Command) (config.Config, error) {
 		return cfg, fmt.Errorf("loading configuration: %w", err)
 	}
 
-	if err := validateQuery(cfg.Display.DefaultMode, flagString(cmd, "query")); err != nil {
-		return cfg, err
+	if !searchIsInteractive(cmd) {
+		if err := validateQuery(cfg.Display.DefaultMode, flagString(cmd, "query")); err != nil {
+			return cfg, err
+		}
 	}
 
 	if err = config.EnsureDefault(opts); err != nil {
@@ -292,16 +294,11 @@ func drainPendingRecordsForSearch(dbPath string) error {
 }
 
 func openSearchDatabase(dbPath string) (*sql.DB, error) {
-	if _, err := os.Stat(dbPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			database, err := db.Open(dbPath)
-			if err != nil {
-				return nil, fmt.Errorf("opening search database %q: %w", dbPath, err)
-			}
-
-			return database, nil
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		if err := createSearchDatabase(dbPath); err != nil {
+			return nil, err
 		}
-
+	} else if err != nil {
 		return nil, fmt.Errorf("stating database file %q: %w", dbPath, err)
 	}
 
@@ -321,6 +318,30 @@ func openSearchDatabase(dbPath string) (*sql.DB, error) {
 	}
 
 	return database, nil
+}
+
+func createSearchDatabase(dbPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), recordWriteLockTimeout)
+	defer cancel()
+
+	// Recorders create the database under this lock; racing them can expose a partial file.
+	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
+		database, err := db.Open(dbPath)
+		if err != nil {
+			return fmt.Errorf("opening database: %w", err)
+		}
+
+		if err = database.Close(); err != nil {
+			return fmt.Errorf("closing database: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("creating search database %q: %w", dbPath, err)
+	}
+
+	return nil
 }
 
 func resolveSearchResult(cmd *cobra.Command, cfg config.Config, finalModel tea.Model) (int, error) {

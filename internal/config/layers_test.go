@@ -137,6 +137,86 @@ func TestNoConfigSkipsInvalidFilesAndDoesNotCreateDefaults(t *testing.T) {
 	}
 }
 
+func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
+	dir := t.TempDir()
+	userPath := setTestHomes(t, dir)
+	t.Chdir(dir)
+
+	if err := os.WriteFile(
+		userPath,
+		[]byte("[db]\npath=\"/user/history.db\"\n[display]\ncwd_boost=10\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	localPath := filepath.Join(dir, ".zgod.toml")
+	opts := LoadOptions{
+		Path:          "",
+		NoConfig:      false,
+		NoLocalConfig: true,
+		NoCreate:      true,
+		Overrides:     nil,
+	}
+
+	for name, content := range map[string]string{
+		"broken":      "invalid = [",
+		"unknown key": "[display]\nunknown=true\n",
+		"redirecting": "[db]\npath=\"/local/history.db\"\n[filters]\ncommand_glob=[\"*\"]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(localPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("ZGOD_DISPLAY_CWD_BOOST", "")
+
+			_ = os.Unsetenv("ZGOD_DISPLAY_CWD_BOOST")
+
+			cfg := loadTestConfiguration(t, opts)
+			if cfg.DB.Path != "/user/history.db" || cfg.Display.CWDBoost != 10 ||
+				len(cfg.Filters.CommandGlob) != len(Default().Filters.CommandGlob) {
+				t.Fatalf("local config was applied: %+v", cfg)
+			}
+
+			t.Setenv("ZGOD_DISPLAY_CWD_BOOST", "30")
+
+			if cfg = loadTestConfiguration(t, opts); cfg.Display.CWDBoost != 30 {
+				t.Fatalf("environment ignored: %+v", cfg.Display)
+			}
+
+			explicitPath := filepath.Join(dir, "explicit.toml")
+			if err := os.WriteFile(
+				explicitPath,
+				[]byte("[db]\npath=\"/explicit/history.db\"\n"),
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			explicit := opts
+			explicit.Path = explicitPath
+
+			if cfg = loadTestConfiguration(t, explicit); cfg.DB.Path != "/explicit/history.db" {
+				t.Fatalf("explicit config ignored: %+v", cfg.DB)
+			}
+		})
+	}
+
+	if err := os.WriteFile(
+		localPath,
+		[]byte("[db]\npath=\"/local/history.db\"\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.NoLocalConfig = false
+	if cfg := loadTestConfiguration(t, opts); cfg.DB.Path != "/local/history.db" {
+		t.Fatalf("default discovery ignored ./.zgod.toml: %+v", cfg.DB)
+	}
+}
+
 func TestInvalidEnvironmentDoesNotCreateConfig(t *testing.T) {
 	path := setTestHomes(t, t.TempDir())
 	t.Setenv("ZGOD_DISPLAY_SHOW_HINTS", "not-a-boolean")
