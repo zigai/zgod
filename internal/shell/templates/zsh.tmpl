@@ -119,9 +119,115 @@ __zgod_search_widget() {
 
 zle -N __zgod_search_widget
 
+typeset -ga __zgod_hist_items=()
+typeset -g __zgod_hist_index=0
+typeset -g __zgod_hist_orig=""
+typeset -g __zgod_hist_prefix=""
+
+__zgod_up_widget() {
+    emulate -L zsh
+    if ! __zgod_has_command; then
+        zle up-line-or-history
+        return
+    fi
+
+    local continuing=0
+    if [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
+        continuing=1
+    fi
+
+    if (( ! continuing )) && [[ "$LBUFFER" == *$'\n'* ]]; then
+        zle up-line
+        return
+    fi
+
+    if (( ! continuing )); then
+        __zgod_init
+        __zgod_hist_orig="$BUFFER"
+        __zgod_hist_prefix="$BUFFER"
+        __zgod_hist_index=0
+        __zgod_hist_items=()
+
+        local -a args=(suggest --cwd "$PWD" --prefix "$__zgod_hist_prefix" --limit 100 --null)
+        if [[ -z "$__zgod_hist_prefix" ]]; then
+            args+=(--session "$__zgod_session_id" --include-last-fail)
+        fi
+
+        local item
+        while IFS= read -r -d '' item; do
+            __zgod_hist_items+=("$item")
+        done < <("$__zgod_bin" "${args[@]}" 2>/dev/null)
+    fi
+
+    if (( __zgod_hist_index < ${#__zgod_hist_items} )); then
+        (( __zgod_hist_index++ ))
+        BUFFER="${__zgod_hist_items[$__zgod_hist_index]}"
+        CURSOR=${#BUFFER}
+    fi
+}
+
+__zgod_down_widget() {
+    emulate -L zsh
+    local continuing=0
+    if [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
+        continuing=1
+    fi
+
+    if (( ! continuing )) && [[ "$RBUFFER" == *$'\n'* ]]; then
+        zle down-line
+        return
+    fi
+
+    if (( continuing )); then
+        if (( __zgod_hist_index > 1 )); then
+            (( __zgod_hist_index-- ))
+            BUFFER="${__zgod_hist_items[$__zgod_hist_index]}"
+            CURSOR=${#BUFFER}
+        elif (( __zgod_hist_index == 1 )); then
+            __zgod_hist_index=0
+            BUFFER="$__zgod_hist_orig"
+            CURSOR=${#BUFFER}
+        fi
+        return
+    fi
+
+    zle down-line-or-history
+}
+
+_zsh_autosuggest_strategy_zgod() {
+    emulate -L zsh
+    __zgod_has_command || return
+    local result
+    result=$("$__zgod_bin" suggest \
+        --cwd "$PWD" \
+        --prefix "$1" \
+        --limit 1 \
+        --skip-exact \
+        --single-line \
+        --exclude-global 2>/dev/null)
+    if [[ -n "$result" ]]; then
+        typeset -g suggestion="$result"
+    fi
+}
+
+zle -N __zgod_up_widget
+zle -N __zgod_down_widget
+
 # Hook arrays still run when a later plugin defines a scalar preexec or precmd.
 typeset -ga preexec_functions precmd_functions
 preexec_functions=(__zgod_preexec ${preexec_functions:#__zgod_preexec})
 precmd_functions=(__zgod_precmd ${precmd_functions:#__zgod_precmd})
 
 bindkey '^R' __zgod_search_widget
+{{if not .DisableUpArrow}}
+for _zgod_map in emacs viins; do
+    bindkey -M "$_zgod_map" '^[[A' __zgod_up_widget
+    bindkey -M "$_zgod_map" '^[OA' __zgod_up_widget
+    bindkey -M "$_zgod_map" '^[[B' __zgod_down_widget
+    bindkey -M "$_zgod_map" '^[OB' __zgod_down_widget
+done
+unset _zgod_map
+if (( ${+ZSH_AUTOSUGGEST_CLEAR_WIDGETS} )); then
+    ZSH_AUTOSUGGEST_CLEAR_WIDGETS+=(__zgod_up_widget __zgod_down_widget)
+fi
+{{end}}

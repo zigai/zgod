@@ -41,6 +41,13 @@ func (c Config) validateValues() error {
 		)
 	}
 
+	if c.Suggest.MaxLength < 0 {
+		return fmt.Errorf(
+			"%w: suggest.max_length must be nonnegative (0 disables the limit)",
+			errInvalidSetting,
+		)
+	}
+
 	return c.validateFilterPatterns()
 }
 

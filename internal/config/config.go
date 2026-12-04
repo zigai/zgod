@@ -25,6 +25,7 @@ type Config struct {
 	Theme   ThemeConfig   `json:"theme"   toml:"theme"`
 	Display DisplayConfig `json:"display" toml:"display"`
 	Keys    KeyConfig     `json:"keys"    toml:"keys"`
+	Suggest SuggestConfig `json:"suggest" toml:"suggest"`
 }
 
 type DBConfig struct {
@@ -58,6 +59,7 @@ func Default() Config {
 		Theme:   DefaultTheme(),
 		Display: DefaultDisplay(),
 		Keys:    DefaultKeys(),
+		Suggest: DefaultSuggest(),
 	}
 }
 

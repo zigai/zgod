@@ -21,6 +21,8 @@ var errAlreadyInstalled = errors.New("zgod is already installed")
 type InitOptions struct {
 	ConfigPath string
 	BinPath    string
+	//exhaustruct:optional
+	DisableUpArrow bool
 }
 
 func InitScript(s Shell, opts InitOptions) (string, error) {

@@ -139,6 +139,7 @@ func newRootCommand() *cobra.Command {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	})
 	registerSearchCommand(root)
+	registerSuggestCommand(root)
 	registerConfigCommand(root)
 	registerInitCommand(root)
 	registerRecordCommand(root)

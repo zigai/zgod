@@ -39,6 +39,8 @@ func validateCommand(cmd *cobra.Command) error {
 	switch cmd.Name() {
 	case "search":
 		return validateSearch(cmd)
+	case "suggest":
+		return validateSuggest(cmd)
 	case "record":
 		return validateRecord(cmd)
 	case "show", "edit":

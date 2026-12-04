@@ -5,6 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/shell"
 )
 
@@ -22,9 +23,18 @@ func registerInitCommand(root *cobra.Command) {
 				return fmt.Errorf("parsing shell %q: %w", args[0], err)
 			}
 
+			cfgOpts := configOptions(cmd)
+			cfgOpts.NoCreate = true
+
+			cfg, err := config.LoadWithOptions(cfgOpts)
+			if err != nil {
+				return fmt.Errorf("loading configuration: %w", err)
+			}
+
 			opts := shell.InitOptions{
-				ConfigPath: flagString(cmd, "config"),
-				BinPath:    shell.CurrentExecutablePath(),
+				ConfigPath:     flagString(cmd, "config"),
+				BinPath:        shell.CurrentExecutablePath(),
+				DisableUpArrow: !cfg.Suggest.EnableUpArrow,
 			}
 
 			script, err := shell.InitScript(s, opts)
