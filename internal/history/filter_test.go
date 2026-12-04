@@ -115,3 +115,39 @@ func TestFilterInvalidDirGlob(t *testing.T) {
 		t.Error("invalid directory glob should return error")
 	}
 }
+
+func TestFilterGlobMatchesMultilineCommands(t *testing.T) {
+	f, err := NewFilter(config.FilterConfig{CommandGlob: []string{"*secret*", "curl *", "a?b"}})
+	if err != nil {
+		t.Fatalf("NewFilter() error: %v", err)
+	}
+
+	for _, command := range []string{
+		"echo start\nexport TOKEN=secret\necho end",
+		"curl \\\n  -H 'Authorization: x' example.test",
+		"a\nb",
+	} {
+		if f.ShouldRecord(command, 0, "") {
+			t.Errorf("multiline command %q should be filtered", command)
+		}
+	}
+
+	if !f.ShouldRecord("echo one\necho two", 0, "") {
+		t.Error("unmatched multiline command should be recorded")
+	}
+}
+
+func TestFilterDirGlobMatchesWindowsDirectories(t *testing.T) {
+	f, err := NewFilter(config.FilterConfig{DirectoryGlob: []string{"C:/Users/*/secret/**"}})
+	if err != nil {
+		t.Fatalf("NewFilter() error: %v", err)
+	}
+
+	if f.ShouldRecord("dir", 0, `C:\Users\alice\secret\proj`) {
+		t.Error("command in a Windows secret directory should be filtered")
+	}
+
+	if !f.ShouldRecord("dir", 0, `C:\Users\alice\public\proj`) {
+		t.Error("command in another Windows directory should be recorded")
+	}
+}

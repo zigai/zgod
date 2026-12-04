@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -49,10 +50,14 @@ func NewFilter(cfg config.FilterConfig) (*Filter, error) {
 		cmdRegexps = append(cmdRegexps, re)
 	}
 
+	dirGlobs := make([]string, 0, len(cfg.DirectoryGlob))
 	for _, g := range cfg.DirectoryGlob {
-		if !doublestar.ValidatePattern(g) {
+		pattern := directoryGlobPattern(g)
+		if !doublestar.ValidatePattern(pattern) {
 			return nil, fmt.Errorf("%w: %s", errInvalidDirectoryGlobPattern, g)
 		}
+
+		dirGlobs = append(dirGlobs, pattern)
 	}
 
 	dirRegexps := make([]*regexp.Regexp, 0, len(cfg.DirectoryRegex))
@@ -70,7 +75,7 @@ func NewFilter(cfg config.FilterConfig) (*Filter, error) {
 		exitCode:         codes,
 		commandGlob:      cmdGlobs,
 		commandRegex:     cmdRegexps,
-		directoryGlob:    cfg.DirectoryGlob,
+		directoryGlob:    dirGlobs,
 		directoryRegex:   dirRegexps,
 		maxCommandLength: cfg.MaxCommandLength,
 	}, nil
@@ -121,8 +126,10 @@ func (f *Filter) matchesCommandFilters(command string) bool {
 }
 
 func (f *Filter) matchesDirectoryFilters(directory string) bool {
+	// Windows shells record backslash-separated directories, while globs match on "/".
+	slashDirectory := strings.ReplaceAll(directory, `\`, "/")
 	for _, g := range f.directoryGlob {
-		if matched, _ := doublestar.Match(g, directory); matched {
+		if matched, _ := doublestar.Match(g, slashDirectory); matched {
 			return true
 		}
 	}
@@ -136,9 +143,18 @@ func (f *Filter) matchesDirectoryFilters(directory string) bool {
 	return false
 }
 
+func directoryGlobPattern(glob string) string {
+	// Backslashes stay glob escapes on Unix but are path separators on Windows.
+	if runtime.GOOS == "windows" {
+		return strings.ReplaceAll(glob, `\`, "/")
+	}
+
+	return glob
+}
+
 func globToRegexp(glob string) (*regexp.Regexp, error) {
 	var b strings.Builder
-	b.WriteString("^")
+	b.WriteString("(?s)^")
 
 	for _, r := range glob {
 		switch r {
