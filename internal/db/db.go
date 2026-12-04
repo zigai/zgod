@@ -50,7 +50,7 @@ func Open(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("opening sqlite database %q: %w", dbPath, err)
 	}
 
-	if _, err = validateSupportedSchemaVersion(db); err != nil {
+	if _, err = validateSupportedSchemaVersion(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("validating database schema version: %w", err)
 	}

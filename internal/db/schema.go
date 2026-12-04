@@ -83,6 +83,10 @@ var (
 	}
 )
 
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func ValidateHistorySchema(db *sql.DB) error {
 	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(history)`)
 	if err != nil {
@@ -134,12 +138,55 @@ func ValidateHistorySchema(db *sql.DB) error {
 }
 
 func ValidateSupportedSchemaVersion(db *sql.DB) error {
-	_, err := validateSupportedSchemaVersion(db)
+	_, err := validateSupportedSchemaVersion(context.Background(), db)
 	return err
 }
 
 func ensureSchema(db *sql.DB) error {
-	version, err := validateSupportedSchemaVersion(db)
+	ctx := context.Background()
+
+	version, err := validateSupportedSchemaVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	if version == currentSchemaVersion {
+		return nil
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("reserving schema connection: %w", err)
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	// One immediate transaction keeps concurrent openers and crashes from seeing tables
+	// without their indexes, cache rows or user_version.
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("starting schema transaction: %w", err)
+	}
+
+	if err = applySchema(ctx, conn); err != nil {
+		_, rollbackErr := conn.ExecContext(ctx, "ROLLBACK")
+		if rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("rolling back schema transaction: %w", rollbackErr))
+		}
+
+		return err
+	}
+
+	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+
+		return fmt.Errorf("committing schema transaction: %w", err)
+	}
+
+	return nil
+}
+
+func applySchema(ctx context.Context, conn *sql.Conn) error {
+	version, err := validateSupportedSchemaVersion(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -149,20 +196,20 @@ func ensureSchema(db *sql.DB) error {
 	}
 
 	if version < 1 {
-		if _, err := db.ExecContext(context.Background(), schema); err != nil {
+		if _, err = conn.ExecContext(ctx, schema); err != nil {
 			return fmt.Errorf("applying schema: %w", err)
 		}
 	}
 
-	if _, err := db.ExecContext(context.Background(), pendingRecordSchema); err != nil {
+	if _, err = conn.ExecContext(ctx, pendingRecordSchema); err != nil {
 		return fmt.Errorf("applying pending record schema: %w", err)
 	}
 
 	return nil
 }
 
-func validateSupportedSchemaVersion(db *sql.DB) (int, error) {
-	version, err := readSQLiteUserVersion(db)
+func validateSupportedSchemaVersion(ctx context.Context, db rowQueryer) (int, error) {
+	version, err := readSQLiteUserVersion(ctx, db)
 	if err != nil {
 		return 0, fmt.Errorf("reading schema version: %w", err)
 	}
@@ -179,8 +226,8 @@ func validateSupportedSchemaVersion(db *sql.DB) (int, error) {
 	return version, nil
 }
 
-func readSQLiteUserVersion(db *sql.DB) (int, error) {
-	row := db.QueryRowContext(context.Background(), `PRAGMA user_version`)
+func readSQLiteUserVersion(ctx context.Context, db rowQueryer) (int, error) {
+	row := db.QueryRowContext(ctx, `PRAGMA user_version`)
 
 	var version int
 	if err := row.Scan(&version); err != nil {

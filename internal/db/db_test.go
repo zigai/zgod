@@ -631,7 +631,7 @@ func TestOpenRejectsUnsupportedSchemaWithoutDowngrading(t *testing.T) {
 
 	defer func() { _ = verifyDB.Close() }()
 
-	version, err := readSQLiteUserVersion(verifyDB)
+	version, err := readSQLiteUserVersion(t.Context(), verifyDB)
 	if err != nil {
 		t.Fatalf("readSQLiteUserVersion() error: %v", err)
 	}
@@ -685,6 +685,54 @@ func TestOpenCurrentSchemaDoesNotApplySchemaUnderWriteLock(t *testing.T) {
 	}
 
 	_ = opened.Close()
+}
+
+func TestOpenFailedSchemaLeavesNoPartialSchema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "partial-schema.db")
+	ctx := context.Background()
+
+	seedDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open(seed) error: %v", err)
+	}
+
+	// The schema keeps this existing table, then fails while indexing its missing columns.
+	if _, err = seedDB.ExecContext(ctx, `CREATE TABLE latest_command (command TEXT)`); err != nil {
+		t.Fatalf("seeding conflicting table: %v", err)
+	}
+
+	if err = seedDB.Close(); err != nil {
+		t.Fatalf("Close(seed) error: %v", err)
+	}
+
+	opened, err := Open(dbPath)
+	if err == nil {
+		_ = opened.Close()
+
+		t.Fatal("Open() should fail on a conflicting latest_command table")
+	}
+
+	verifyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open(verify) error: %v", err)
+	}
+
+	defer func() { _ = verifyDB.Close() }()
+
+	version, err := readSQLiteUserVersion(t.Context(), verifyDB)
+	if err != nil || version != 0 {
+		t.Fatalf("user_version = %d, error: %v; want 0", version, err)
+	}
+
+	var tableName string
+
+	err = verifyDB.QueryRowContext(
+		ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('history', 'pending_record')`,
+	).Scan(&tableName)
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("partial schema table %q remains, error: %v", tableName, err)
+	}
 }
 
 func TestValidateHistorySchemaMissingColumns(t *testing.T) {
