@@ -3,8 +3,10 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -15,6 +17,11 @@ const (
 	windowsDrivePrefixLength = 3
 	minSedScriptLength       = 4
 	shortOptionLength        = 2
+	optionValuePairLength    = 2
+	sedScriptDelimiters      = "/|#:,@!%+~"
+	backslashEscapeRunes     = `ntrsSdDwWbB0"'.()[]{}+*?|^$\;`
+	decimalDigits            = "0123456789"
+	redirectionRunes         = "<>&|"
 )
 
 const (
@@ -22,38 +29,158 @@ const (
 	pathMustExist
 )
 
+const (
+	optionValue optionKind = iota
+	optionValuePair
+	optionCode
+	optionProgramFile
+)
+
+const (
+	pendingNone pendingKind = iota
+	pendingSkip
+	pendingPath
+	pendingOutput
+	pendingDescriptorOutput
+	pendingCode
+)
+
 var (
 	errUnterminatedSingleQuote = errors.New("unterminated single quote")
 	errUnterminatedDoubleQuote = errors.New("unterminated double quote")
+
+	mediaTypePattern = regexp.MustCompile(
+		`^(application|audio|font|image|message|model|multipart|text|video|\*)/[\w*][\w!#$&^.+*-]*$`,
+	)
+	portProtocolPattern  = regexp.MustCompile(`(?i)^\d+([:-]\d+)?/(tcp|udp|sctp)$`)
+	domainSegmentPattern = regexp.MustCompile(
+		`^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/`,
+	)
+	versionSuffixPattern = regexp.MustCompile(
+		`[^@]@(latest|upgrade|patch|none|v\d[\w.+-]*|\d+(\.\d+)+[\w.+-]*)$`,
+	)
+	imageTagPattern     = regexp.MustCompile(`/\w[\w.@-]*:\w[\w.-]*$`)
+	numericSlashPattern = regexp.MustCompile(`^\d[\d./:-]*$`)
+
+	redirectionOperators = []string{"<<<", "<<-", "<<", "<>", "<&", "<", ">>", ">|", ">&", ">"}
+
+	argumentSpecs = newArgumentSpecs()
 )
 
 type pathRequirement int
 
+type optionKind int
+
+type pendingKind int
+
 type pathCandidate struct {
 	value       string
 	requirement pathRequirement
+	expandEnv   bool
+}
+
+type pathCandidateKey struct {
+	value     string
+	expandEnv bool
+}
+
+type createdPath struct {
+	candidate   pathCandidate
+	withParents bool
+}
+
+type directoryChange struct {
+	target     pathCandidate
+	resolvable bool
+}
+
+type segmentPaths struct {
+	candidates      []pathCandidate
+	created         []createdPath
+	directoryChange *directoryChange
+}
+
+type shellLocation struct {
+	directory string
+	known     bool
+}
+
+type commandPathChecker struct {
+	matchesRequirement func(string, pathRequirement) (bool, error)
+	created            map[string]bool
+	locations          []shellLocation
+}
+
+type argumentSpec struct {
+	options               map[string]optionKind
+	positionalProgram     bool
+	codeEndsArguments     bool
+	singleDashLongOptions bool
+	inputOperands         bool
+}
+
+type pendingArgument struct {
+	kind        pendingKind
+	requirement pathRequirement
+	remaining   int
 }
 
 type pathExtractor struct {
-	commandName           string
-	commandIndex          int
-	workingDirectory      string
-	gitSubcommand         string
-	afterDoubleDash       bool
-	expectSedExpression   bool
-	sedScriptConsumed     bool
-	lastOperandIndex      int
-	seen                  map[string]pathRequirement
-	pendingRequirement    pathRequirement
-	hasPendingRequirement bool
+	tokens               []commandToken
+	location             shellLocation
+	commandName          string
+	commandIndex         int
+	spec                 *argumentSpec
+	gitSubcommand        string
+	gitOperands          []pathCandidate
+	afterDoubleDash      bool
+	programConsumed      bool
+	argumentsEnded       bool
+	createsParents       bool
+	lastOperandIndex     int
+	directoryTargetIndex int
+	token                commandToken
+	pending              pendingArgument
+	seen                 map[pathCandidateKey]pathRequirement
+	created              []createdPath
 }
+
+type redirection struct {
+	operator string
+	target   string
+}
+
+type commandToken struct {
+	text             string
+	operator         bool
+	quoted           bool
+	leadingQuoted    bool
+	literalDollar    bool
+	expandableDollar bool
+	dynamic          bool
+}
+
+type heredoc struct {
+	delimiter string
+	stripTabs bool
+}
+
 type commandTokenizer struct {
-	tokens        []string
-	current       strings.Builder
-	inSingleQuote bool
-	inDoubleQuote bool
-	escaped       bool
-	hasToken      bool
+	runes                  []rune
+	tokens                 []commandToken
+	current                strings.Builder
+	token                  commandToken
+	shellSyntax            bool
+	inSingleQuote          bool
+	inDoubleQuote          bool
+	inBacktick             bool
+	inComment              bool
+	escaped                bool
+	hasToken               bool
+	substitutionDepth      int
+	heredocs               []heredoc
+	expectHeredocDelimiter bool
+	heredocStripTabs       bool
 }
 
 func commandReferencesExistingPaths(command string, workingDirectory string) (bool, error) {
@@ -70,124 +197,314 @@ func commandReferencesExistingPathsWithMatcher(
 	matchesRequirement func(string, pathRequirement) (bool, error),
 ) (bool, error) {
 	// Historical commands can be incomplete; retain the tokens parsed before a quoting error.
-	tokens, _ := splitCommandTokens(command)
-
-	n := 0
+	tokens, _ := tokenizeShellCommand(command)
+	checker := newCommandPathChecker(workingDirectory, matchesRequirement)
+	segment := make([]commandToken, 0, len(tokens))
 
 	for _, token := range tokens {
-		if token != "" {
-			tokens[n] = token
-			n++
+		if !token.operator {
+			if token.text != "" {
+				segment = append(segment, token)
+			}
+
+			continue
 		}
+
+		ok, err := checker.checkSegment(segment, token.text)
+		if err != nil || !ok {
+			return false, err
+		}
+
+		segment = segment[:0]
+
+		checker.enterOperator(token.text)
 	}
 
-	tokens = tokens[:n]
+	return checker.checkSegment(segment, "")
+}
 
-	pathCandidates := extractPathCandidates(tokens, workingDirectory)
-	if len(pathCandidates) == 0 {
+func newCommandPathChecker(
+	workingDirectory string,
+	matchesRequirement func(string, pathRequirement) (bool, error),
+) *commandPathChecker {
+	return &commandPathChecker{
+		matchesRequirement: matchesRequirement,
+		created:            map[string]bool{},
+		locations:          []shellLocation{{directory: workingDirectory, known: true}},
+	}
+}
+
+func (c *commandPathChecker) checkSegment(segment []commandToken, terminator string) (bool, error) {
+	if len(segment) == 0 {
 		return true, nil
 	}
 
-	for _, candidate := range pathCandidates {
-		resolvedPath, err := resolveCommandPath(candidate.value, workingDirectory)
-		if err != nil {
-			return false, fmt.Errorf("resolving path candidate %q: %w", candidate.value, err)
-		}
+	location := c.location()
+	result := extractPathCandidates(segment, location)
 
-		exists, err := matchesRequirement(resolvedPath, candidate.requirement)
-		if err != nil {
-			return false, fmt.Errorf("checking path candidate %q: %w", candidate.value, err)
+	for _, candidate := range result.candidates {
+		ok, err := c.checkCandidate(candidate, location)
+		if err != nil || !ok {
+			return false, err
 		}
+	}
 
-		if !exists {
-			return false, nil
-		}
+	for _, created := range result.created {
+		c.markCreated(created, location)
+	}
+
+	if result.directoryChange != nil && !isAsynchronousTerminator(terminator) {
+		c.locations[len(c.locations)-1] = nextShellLocation(*result.directoryChange, location)
 	}
 
 	return true, nil
 }
 
-func extractPathCandidates(tokens []string, workingDirectory string) []pathCandidate {
-	commandName, commandIndex := primaryCommand(tokens)
-	extractor := pathExtractor{
-		commandName:           commandName,
-		commandIndex:          commandIndex,
-		workingDirectory:      workingDirectory,
-		gitSubcommand:         "",
-		afterDoubleDash:       false,
-		expectSedExpression:   false,
-		sedScriptConsumed:     false,
-		lastOperandIndex:      lastCommandOperandIndex(tokens, commandIndex),
-		seen:                  map[string]pathRequirement{},
-		pendingRequirement:    0,
-		hasPendingRequirement: false,
+func (c *commandPathChecker) enterOperator(operator string) {
+	switch operator {
+	case "(":
+		c.locations = append(c.locations, c.location())
+	case ")":
+		if len(c.locations) > 1 {
+			c.locations = c.locations[:len(c.locations)-1]
+		}
+	}
+}
+
+func (c *commandPathChecker) location() shellLocation {
+	return c.locations[len(c.locations)-1]
+}
+
+func (c *commandPathChecker) checkCandidate(
+	candidate pathCandidate,
+	location shellLocation,
+) (bool, error) {
+	resolvedPath, resolved, err := resolveCandidatePath(candidate, location)
+	if err != nil {
+		return false, fmt.Errorf("resolving path candidate %q: %w", candidate.value, err)
 	}
 
-	for index, rawToken := range tokens {
-		extractor.consume(index, rawToken)
+	if !resolved || c.createdSatisfies(resolvedPath, candidate.requirement) {
+		return true, nil
 	}
 
-	candidates := make([]pathCandidate, 0, len(extractor.seen))
-	for value, requirement := range extractor.seen {
+	exists, err := c.matchesRequirement(resolvedPath, candidate.requirement)
+	if err != nil {
+		return false, fmt.Errorf("checking path candidate %q: %w", candidate.value, err)
+	}
+
+	return exists, nil
+}
+
+func (c *commandPathChecker) createdSatisfies(path string, requirement pathRequirement) bool {
+	switch requirement {
+	case pathParentMustExist:
+		return c.created[path] || c.created[filepath.Dir(path)]
+	case pathMustExist:
+		return c.created[path]
+	default:
+		return false
+	}
+}
+
+func (c *commandPathChecker) markCreated(created createdPath, location shellLocation) {
+	resolvedPath, resolved, err := resolveCandidatePath(created.candidate, location)
+	if err != nil || !resolved {
+		return
+	}
+
+	c.created[resolvedPath] = true
+	if !created.withParents {
+		return
+	}
+
+	for child := resolvedPath; filepath.Dir(child) != child; child = filepath.Dir(child) {
+		c.created[filepath.Dir(child)] = true
+	}
+}
+
+func nextShellLocation(change directoryChange, current shellLocation) shellLocation {
+	if !change.resolvable {
+		return shellLocation{directory: "", known: false}
+	}
+
+	resolvedPath, resolved, err := resolveCandidatePath(change.target, current)
+	if err != nil || !resolved {
+		return shellLocation{directory: "", known: false}
+	}
+
+	return shellLocation{directory: resolvedPath, known: true}
+}
+
+func isAsynchronousTerminator(operator string) bool {
+	return operator == "|" || operator == "|&" || operator == "&"
+}
+
+func extractPathCandidates(tokens []commandToken, location shellLocation) segmentPaths {
+	commandName, commandIndex := primaryCommand(commandTokenTexts(tokens))
+	extractor := newPathExtractor(tokens, location, commandName, commandIndex)
+
+	for index, token := range tokens {
+		extractor.consume(index, token)
+	}
+
+	return extractor.result()
+}
+
+func newPathExtractor(
+	tokens []commandToken,
+	location shellLocation,
+	commandName string,
+	commandIndex int,
+) *pathExtractor {
+	operands := commandOperandIndexes(tokens, commandIndex)
+	lastOperandIndex := -1
+	directoryTargetIndex := -1
+
+	if len(operands) > 0 {
+		lastOperandIndex = operands[len(operands)-1]
+
+		if isDirectoryChangeCommand(commandName) {
+			directoryTargetIndex = operands[0]
+		}
+	}
+
+	return &pathExtractor{
+		tokens:               tokens,
+		location:             location,
+		commandName:          commandName,
+		commandIndex:         commandIndex,
+		spec:                 argumentSpecFor(commandName),
+		gitSubcommand:        "",
+		gitOperands:          nil,
+		afterDoubleDash:      false,
+		programConsumed:      false,
+		argumentsEnded:       ignoresPathArguments(commandName),
+		createsParents:       commandName == "mkdir" && hasParentsOption(tokens, commandIndex),
+		lastOperandIndex:     lastOperandIndex,
+		directoryTargetIndex: directoryTargetIndex,
+		token:                zeroCommandToken(),
+		pending:              pendingArgument{kind: pendingNone, requirement: 0, remaining: 0},
+		seen:                 map[pathCandidateKey]pathRequirement{},
+		created:              nil,
+	}
+}
+
+func (e *pathExtractor) consume(index int, token commandToken) {
+	text := strings.TrimSpace(token.text)
+	if text == "" {
+		return
+	}
+
+	e.token = token
+
+	if e.consumePending(text) ||
+		e.consumeRedirection() ||
+		e.argumentsEnded ||
+		e.consumeDoubleDash(index, text) ||
+		e.consumeCommandToken(index, text) ||
+		e.consumeOption(index, text) ||
+		e.consumeGitOperand(text) ||
+		e.shouldSkipOperand(index, text) ||
+		e.consumeContextualPath(index, text) {
+		return
+	}
+
+	if isPathLike(text) {
+		e.add(text, pathMustExist)
+	}
+}
+
+func (e *pathExtractor) result() segmentPaths {
+	candidates := make([]pathCandidate, 0, len(e.seen))
+	for key, requirement := range e.seen {
 		candidates = append(candidates, pathCandidate{
-			value:       value,
+			value:       key.value,
 			requirement: requirement,
+			expandEnv:   key.expandEnv,
 		})
 	}
 
-	return candidates
-}
+	e.created = append(e.created, e.gitCreatedPaths()...)
 
-func (e *pathExtractor) consume(index int, rawToken string) {
-	token := strings.TrimSpace(rawToken)
-	if token == "" {
-		return
-	}
-
-	if e.consumePendingRequirement(token) ||
-		e.consumeRedirection(token) ||
-		e.consumeDoubleDash(token) ||
-		e.consumeCommandToken(index, token) ||
-		e.consumeFlagPath(token) ||
-		e.shouldSkipToken(token) ||
-		e.consumeContextualPath(index, token) {
-		return
-	}
-
-	if isPathLike(token) {
-		addPathCandidate(e.seen, token, pathMustExist)
+	return segmentPaths{
+		candidates:      candidates,
+		created:         e.created,
+		directoryChange: e.directoryChange(),
 	}
 }
 
-func (e *pathExtractor) consumePendingRequirement(token string) bool {
-	if !e.hasPendingRequirement {
+func (e *pathExtractor) consumePending(text string) bool {
+	if e.pending.remaining == 0 {
 		return false
 	}
 
-	addPathCandidate(e.seen, token, e.pendingRequirement)
-	e.hasPendingRequirement = false
+	pending := e.pending
+
+	e.pending.remaining--
+	if e.pending.remaining == 0 {
+		e.pending = pendingArgument{kind: pendingNone, requirement: 0, remaining: 0}
+	}
+
+	switch pending.kind {
+	case pendingNone, pendingSkip:
+	case pendingPath:
+		e.add(text, pending.requirement)
+	case pendingOutput:
+		e.addOutput(text)
+	case pendingDescriptorOutput:
+		e.consumeDescriptorOutput(text)
+	case pendingCode:
+		e.endArgumentsAfterCode()
+	}
 
 	return true
 }
 
-func (e *pathExtractor) consumeRedirection(token string) bool {
-	if candidate, ok := pathCandidateFromInlineRedirection(token); ok {
-		addPathCandidate(e.seen, candidate.value, candidate.requirement)
-		return true
+func (e *pathExtractor) consumeRedirection() bool {
+	redir, ok := parseRedirectionToken(e.token)
+	if !ok {
+		return false
 	}
 
-	if requirement, ok := redirectionRequirement(token); ok {
-		e.pendingRequirement = requirement
-		e.hasPendingRequirement = true
+	target := redir.target
 
-		return true
+	switch redir.operator {
+	case "<<<", "<<", "<<-", "<&":
+		if target == "" {
+			e.expect(pendingSkip, pathMustExist, 1)
+		}
+	case "<":
+		if target == "" {
+			e.expect(pendingPath, pathMustExist, 1)
+		} else {
+			e.add(target, pathMustExist)
+		}
+	case ">&":
+		if target == "" {
+			e.expect(pendingDescriptorOutput, pathParentMustExist, 1)
+		} else {
+			e.consumeDescriptorOutput(target)
+		}
+	default:
+		if target == "" {
+			e.expect(pendingOutput, pathParentMustExist, 1)
+		} else {
+			e.addOutput(target)
+		}
 	}
 
-	return false
+	return true
 }
 
-func (e *pathExtractor) consumeDoubleDash(token string) bool {
-	if token != "--" {
+func (e *pathExtractor) consumeDescriptorOutput(target string) {
+	if !isFileDescriptorTarget(target) {
+		e.addOutput(target)
+	}
+}
+
+func (e *pathExtractor) consumeDoubleDash(index int, text string) bool {
+	if text != "--" || e.afterDoubleDash || index <= e.commandIndex {
 		return false
 	}
 
@@ -196,93 +513,475 @@ func (e *pathExtractor) consumeDoubleDash(token string) bool {
 	return true
 }
 
-func (e *pathExtractor) consumeCommandToken(index int, token string) bool {
-	if index == e.commandIndex && !strings.HasPrefix(token, "-") {
-		if isPathLike(token) {
-			addPathCandidate(e.seen, token, pathMustExist)
+func (e *pathExtractor) consumeCommandToken(index int, text string) bool {
+	if index == e.commandIndex {
+		if isOptionToken(text) {
+			return false
+		}
+
+		if isPathLike(text) {
+			e.add(text, pathMustExist)
 		}
 
 		return true
 	}
 
 	if e.commandName == "git" && index > e.commandIndex && e.gitSubcommand == "" &&
-		!strings.HasPrefix(token, "-") {
-		e.gitSubcommand = token
+		!e.afterDoubleDash {
+		return e.consumeGitGlobalArgument(text)
+	}
+
+	return false
+}
+
+func (e *pathExtractor) consumeGitGlobalArgument(text string) bool {
+	switch text {
+	case "-c", "--config-env", "--namespace", "--super-prefix":
+		e.expect(pendingSkip, pathMustExist, 1)
+
+		return true
+	case "-C", "--git-dir", "--work-tree":
+		e.expect(pendingPath, pathMustExist, 1)
+
 		return true
 	}
 
-	if e.commandName == "sed" && e.expectSedExpression {
-		e.expectSedExpression = false
+	if isOptionToken(text) {
+		return false
+	}
+
+	e.gitSubcommand = text
+
+	return true
+}
+
+func (e *pathExtractor) consumeOption(index int, text string) bool {
+	if e.afterDoubleDash || !isOptionToken(text) {
+		return false
+	}
+
+	if index < e.commandIndex {
+		return true
+	}
+
+	if e.spec != nil && e.consumeSpecOption(text) {
+		return true
+	}
+
+	e.consumeFlagPath(text)
+
+	return true
+}
+
+func (e *pathExtractor) consumeSpecOption(text string) bool {
+	if strings.HasPrefix(text, "--") || e.spec.singleDashLongOptions {
+		name, value, hasValue := strings.Cut(text, "=")
+
+		kind, ok := e.spec.options[name]
+		if !ok {
+			return false
+		}
+
+		e.applyOption(kind, value, hasValue)
+
+		return true
+	}
+
+	for index := 1; index < len(text); index++ {
+		kind, ok := e.spec.options["-"+text[index:index+1]]
+		if !ok {
+			continue
+		}
+
+		value := text[index+1:]
+		e.applyOption(kind, value, value != "")
+
 		return true
 	}
 
 	return false
 }
 
-func (e *pathExtractor) consumeFlagPath(token string) bool {
-	if candidate, ok := pathCandidateFromFlagAssignment(token, e.workingDirectory); ok {
-		addPathCandidate(e.seen, candidate.value, candidate.requirement)
-		return true
+func (e *pathExtractor) applyOption(kind optionKind, value string, hasValue bool) {
+	switch kind {
+	case optionValue:
+		if !hasValue {
+			e.expect(pendingSkip, pathMustExist, 1)
+		}
+	case optionValuePair:
+		remaining := optionValuePairLength
+		if hasValue {
+			remaining--
+		}
+
+		e.expect(pendingSkip, pathMustExist, remaining)
+	case optionCode:
+		e.programConsumed = true
+		if hasValue {
+			e.endArgumentsAfterCode()
+		} else {
+			e.expect(pendingCode, pathMustExist, 1)
+		}
+	case optionProgramFile:
+		e.programConsumed = true
+		if hasValue {
+			e.add(value, pathMustExist)
+		} else {
+			e.expect(pendingPath, pathMustExist, 1)
+		}
+	}
+}
+
+func (e *pathExtractor) consumeFlagPath(text string) {
+	if value, requirement, ok := e.flagAssignmentPath(text); ok {
+		e.add(value, requirement)
+
+		return
 	}
 
-	directory, ok := directoryFlagValue(token)
+	directory, ok := directoryFlagValue(e.commandName, text)
 	if !ok {
-		return false
+		return
 	}
 
 	if directory != "" {
-		addPathCandidate(e.seen, directory, pathMustExist)
-		return true
+		e.add(directory, pathMustExist)
+
+		return
 	}
 
-	e.pendingRequirement = pathMustExist
-	e.hasPendingRequirement = true
+	e.expect(pendingPath, pathMustExist, 1)
+}
+
+func (e *pathExtractor) flagAssignmentPath(text string) (string, pathRequirement, bool) {
+	name, value, found := strings.Cut(text, "=")
+
+	value = strings.TrimSpace(value)
+	if !found || value == "" {
+		return "", 0, false
+	}
+
+	if requirement, ok := pathRequirementForFlag(name); ok {
+		return value, requirement, true
+	}
+
+	if e.skipsBareOperands() && !hasExplicitPathPrefix(value) {
+		return "", 0, false
+	}
+
+	if isPathLike(value) || e.bareTokenResolvesToExistingPath(value) {
+		return value, pathMustExist, true
+	}
+
+	return "", 0, false
+}
+
+func (e *pathExtractor) consumeGitOperand(text string) bool {
+	if e.commandName != "git" || e.gitSubcommand == "" {
+		return false
+	}
+
+	if !isGitCreatorSubcommand(e.gitSubcommand) {
+		return shouldSkipGitRefToken(e.commandName, e.gitSubcommand, text, e.afterDoubleDash)
+	}
+
+	if candidate, ok := e.candidate(text, pathParentMustExist); ok {
+		e.gitOperands = append(e.gitOperands, candidate)
+	}
+
+	if hasExplicitPathPrefix(text) {
+		e.add(text, pathParentMustExist)
+	}
 
 	return true
 }
 
-func (e *pathExtractor) shouldSkipToken(token string) bool {
-	if shouldSkipGitRefToken(e.commandName, e.gitSubcommand, token, e.afterDoubleDash) {
+func (e *pathExtractor) shouldSkipOperand(index int, text string) bool {
+	if index <= e.commandIndex {
+		return false
+	}
+
+	if e.spec != nil && e.spec.positionalProgram && !e.programConsumed {
+		e.programConsumed = true
+
 		return true
 	}
 
-	return shouldSkipSedToken(
-		e.commandName,
-		token,
-		&e.sedScriptConsumed,
-		&e.expectSedExpression,
-	)
+	if !skipsBareOperandCommand(e.commandName) {
+		return false
+	}
+
+	if !hasExplicitPathPrefix(text) {
+		return true
+	}
+
+	if hostPath, _, found := strings.Cut(text, ":"); found && !hasWindowsDrivePrefix(text) {
+		e.add(hostPath, pathParentMustExist)
+
+		return true
+	}
+
+	return false
 }
 
-func (e *pathExtractor) consumeContextualPath(index int, token string) bool {
-	requirement, ok := contextualPathRequirement(
-		e.commandName,
-		token,
-		index,
-		e.commandIndex,
-		e.lastOperandIndex,
-		e.sedScriptConsumed,
-	)
+func (e *pathExtractor) consumeContextualPath(index int, text string) bool {
+	if text == "-" || index <= e.commandIndex {
+		return false
+	}
+
+	if index == e.directoryTargetIndex {
+		if !strings.HasPrefix(text, "+") {
+			e.add(text, pathMustExist)
+		}
+
+		return true
+	}
+
+	if isCreatorCommand(e.commandName) {
+		e.recordCreated(text, e.createsParents)
+
+		if !e.createsParents {
+			e.add(text, pathParentMustExist)
+		}
+
+		return true
+	}
+
+	requirement, ok := e.operandPathRequirement(index)
+	if ok {
+		e.add(text, requirement)
+	}
+
+	return ok
+}
+
+func (e *pathExtractor) operandPathRequirement(index int) (pathRequirement, bool) {
+	switch {
+	case isEditorCommand(e.commandName):
+		return pathParentMustExist, true
+	case e.spec != nil && e.spec.inputOperands && e.programConsumed:
+		return pathMustExist, true
+	case isBareFileReaderCommand(e.commandName):
+		return pathMustExist, true
+	case isCopyOrMoveCommand(e.commandName):
+		return copyOrMovePathRequirement(index, e.lastOperandIndex), true
+	default:
+		return 0, false
+	}
+}
+
+func (e *pathExtractor) expect(kind pendingKind, requirement pathRequirement, remaining int) {
+	e.pending = pendingArgument{kind: kind, requirement: requirement, remaining: remaining}
+}
+
+func (e *pathExtractor) endArgumentsAfterCode() {
+	if e.spec != nil && e.spec.codeEndsArguments {
+		e.argumentsEnded = true
+	}
+}
+
+func (e *pathExtractor) skipsBareOperands() bool {
+	return e.commandName == "git" || skipsBareOperandCommand(e.commandName)
+}
+
+func (e *pathExtractor) candidate(value string, requirement pathRequirement) (pathCandidate, bool) {
+	return tokenPathCandidate(e.token, value, requirement)
+}
+
+func (e *pathExtractor) add(value string, requirement pathRequirement) {
+	candidate, ok := e.candidate(value, requirement)
+	if !ok {
+		return
+	}
+
+	key := pathCandidateKey{value: candidate.value, expandEnv: candidate.expandEnv}
+	if existing, exists := e.seen[key]; exists && existing >= requirement {
+		return
+	}
+
+	e.seen[key] = requirement
+}
+
+func (e *pathExtractor) addOutput(value string) {
+	e.add(value, pathParentMustExist)
+	e.recordCreated(value, false)
+}
+
+func (e *pathExtractor) recordCreated(value string, withParents bool) {
+	if candidate, ok := e.candidate(value, pathParentMustExist); ok {
+		e.created = append(e.created, createdPath{candidate: candidate, withParents: withParents})
+	}
+}
+
+func (e *pathExtractor) bareTokenResolvesToExistingPath(token string) bool {
+	if token == "" ||
+		token == "-" ||
+		strings.HasPrefix(token, "-") ||
+		strings.ContainsRune(token, '=') ||
+		strings.ContainsRune(token, ':') ||
+		strings.ContainsRune(token, ',') {
+		return false
+	}
+
+	candidate, ok := e.candidate(token, pathMustExist)
 	if !ok {
 		return false
 	}
 
-	addPathCandidate(e.seen, token, requirement)
+	resolvedPath, resolved, err := resolveCandidatePath(candidate, e.location)
+	if err != nil || !resolved {
+		return false
+	}
 
-	return true
+	exists, err := commandPathExists(resolvedPath)
+
+	return err == nil && exists
 }
 
-func addPathCandidate(seen map[string]pathRequirement, value string, requirement pathRequirement) {
+func (e *pathExtractor) gitCreatedPaths() []createdPath {
+	created := []createdPath{}
+
+	switch e.gitSubcommand {
+	case "clone":
+		if target, ok := cloneTargetPath(e.gitOperands); ok {
+			created = append(created, createdPath{candidate: target, withParents: false})
+		}
+	case "init", "worktree":
+		for _, operand := range e.gitOperands {
+			if e.gitSubcommand == "init" || hasExplicitPathPrefix(operand.value) {
+				created = append(created, createdPath{candidate: operand, withParents: false})
+			}
+		}
+	}
+
+	return created
+}
+
+func (e *pathExtractor) directoryChange() *directoryChange {
+	switch e.commandName {
+	case "cd", "pushd":
+	case "popd":
+		return &directoryChange{target: zeroPathCandidate(), resolvable: false}
+	default:
+		return nil
+	}
+
+	if e.directoryTargetIndex < 0 {
+		home := pathCandidate{value: "~", requirement: pathMustExist, expandEnv: false}
+
+		return &directoryChange{target: home, resolvable: e.commandName == "cd"}
+	}
+
+	token := e.tokens[e.directoryTargetIndex]
+	text := strings.TrimSpace(token.text)
+
+	target, ok := tokenPathCandidate(token, text, pathMustExist)
+	if !ok || text == "-" || strings.HasPrefix(text, "+") {
+		return &directoryChange{target: zeroPathCandidate(), resolvable: false}
+	}
+
+	return &directoryChange{target: target, resolvable: true}
+}
+
+func tokenPathCandidate(
+	token commandToken,
+	value string,
+	requirement pathRequirement,
+) (pathCandidate, bool) {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return
+	if value == "" || token.dynamic || hasBraceExpansion(value) ||
+		(token.literalDollar && token.expandableDollar) {
+		return pathCandidate{}, false
 	}
 
-	if existing, ok := seen[value]; ok && existing >= requirement {
-		return
+	return pathCandidate{
+		value:       value,
+		requirement: requirement,
+		expandEnv:   !token.literalDollar,
+	}, true
+}
+
+func cloneTargetPath(operands []pathCandidate) (pathCandidate, bool) {
+	if len(operands) == 0 {
+		return pathCandidate{}, false
 	}
 
-	seen[value] = requirement
+	last := operands[len(operands)-1]
+	if len(operands) > 1 && !looksLikeRepositorySource(last.value) {
+		return last, true
+	}
+
+	name := repositoryDirectoryName(last.value)
+	if name == "" {
+		return pathCandidate{}, false
+	}
+
+	return pathCandidate{
+		value:       name,
+		requirement: last.requirement,
+		expandEnv:   last.expandEnv,
+	}, true
+}
+
+func looksLikeRepositorySource(source string) bool {
+	source = strings.TrimRight(source, `/\`)
+
+	return strings.Contains(source, "://") ||
+		looksLikeRemotePath(source) ||
+		strings.HasSuffix(source, ".git")
+}
+
+func repositoryDirectoryName(source string) string {
+	source = strings.TrimSuffix(strings.TrimRight(source, `/\`), ".git")
+	name := source[strings.LastIndexAny(source, `/\:`)+1:]
+
+	if name == "." || name == ".." {
+		return ""
+	}
+
+	return name
+}
+
+func resolveCandidatePath(candidate pathCandidate, location shellLocation) (string, bool, error) {
+	value := candidate.value
+
+	if candidate.expandEnv {
+		expanded, ok := expandCommandPathVariables(value)
+		if !ok {
+			return "", false, nil
+		}
+
+		value = expanded
+	}
+
+	if !location.known && !isAbsoluteCommandPath(value) {
+		return "", false, nil
+	}
+
+	resolvedPath, err := resolveCommandPath(value, location.directory)
+	if err != nil {
+		return "", false, err
+	}
+
+	return resolvedPath, true, nil
+}
+
+func expandCommandPathVariables(value string) (string, bool) {
+	resolved := true
+	expanded := os.Expand(value, func(name string) string {
+		variable, ok := os.LookupEnv(name)
+		if !ok {
+			resolved = false
+		}
+
+		return variable
+	})
+
+	return expanded, resolved
+}
+
+func isAbsoluteCommandPath(path string) bool {
+	return strings.HasPrefix(path, "~") || hasWindowsDrivePrefix(path) || filepath.IsAbs(path)
 }
 
 func isPathLike(path string) bool {
@@ -294,6 +993,10 @@ func isPathLike(path string) bool {
 		return true
 	}
 
+	if looksLikeNonPathArgument(path) {
+		return false
+	}
+
 	return strings.ContainsRune(path, '/') || strings.ContainsRune(path, '\\')
 }
 
@@ -301,7 +1004,22 @@ func shouldIgnorePathLikeToken(path string) bool {
 	return strings.Contains(path, "://") ||
 		looksLikeRemotePath(path) ||
 		looksLikeSedScript(path) ||
-		looksLikeCompositeOptionValue(path)
+		looksLikeCompositeOptionValue(path) ||
+		isGoPackagePattern(path) ||
+		isEnvironmentAssignment(path)
+}
+
+func looksLikeNonPathArgument(path string) bool {
+	return strings.ContainsFunc(path, unicode.IsSpace) ||
+		strings.HasPrefix(path, "@") ||
+		mediaTypePattern.MatchString(path) ||
+		portProtocolPattern.MatchString(path) ||
+		numericSlashPattern.MatchString(path) ||
+		domainSegmentPattern.MatchString(path) ||
+		versionSuffixPattern.MatchString(path) ||
+		imageTagPattern.MatchString(path) ||
+		isNetworkPrefix(path) ||
+		hasBackslashEscape(path)
 }
 
 func hasExplicitPathPrefix(path string) bool {
@@ -338,48 +1056,161 @@ func looksLikeRemotePath(path string) bool {
 }
 
 func looksLikeSedScript(path string) bool {
-	if len(path) < minSedScriptLength {
+	if len(path) < minSedScriptLength || (path[0] != 's' && path[0] != 'y') {
 		return false
 	}
 
-	return strings.HasPrefix(path, "s/") && strings.Count(path, "/") >= 3
+	delimiter := path[1:2]
+
+	return strings.Contains(sedScriptDelimiters, delimiter) && strings.Count(path, delimiter) >= 3
 }
 
 func looksLikeCompositeOptionValue(path string) bool {
 	return strings.ContainsRune(path, ',') && strings.ContainsRune(path, '=')
 }
 
-func lastCommandOperandIndex(tokens []string, commandIndex int) int {
-	lastIndex := -1
+func isGoPackagePattern(path string) bool {
+	return path == "..." ||
+		strings.HasSuffix(path, "/...") ||
+		strings.HasSuffix(path, `\...`) ||
+		strings.Contains(path, "/.../")
+}
 
-	for index := commandIndex + 1; index < len(tokens); index++ {
-		token := strings.TrimSpace(tokens[index])
-		if token == "" || token == "--" || strings.HasPrefix(token, "-") {
+func isNetworkPrefix(path string) bool {
+	_, _, err := net.ParseCIDR(path)
+
+	return err == nil
+}
+
+func hasBackslashEscape(path string) bool {
+	for index := 0; index+1 < len(path); index++ {
+		if path[index] == '\\' && strings.IndexByte(backslashEscapeRunes, path[index+1]) >= 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasBraceExpansion(path string) bool {
+	for index := range len(path) {
+		if path[index] != '{' || (index > 0 && path[index-1] == '$') {
 			continue
 		}
 
-		lastIndex = index
+		closeIndex := strings.IndexByte(path[index:], '}')
+		if closeIndex < 0 {
+			return false
+		}
+
+		inner := path[index+1 : index+closeIndex]
+		if strings.Contains(inner, ",") || strings.Contains(inner, "..") {
+			return true
+		}
 	}
 
-	return lastIndex
+	return false
+}
+
+func commandOperandIndexes(tokens []commandToken, commandIndex int) []int {
+	operands := []int{}
+	afterDoubleDash := false
+
+	for index := commandIndex + 1; index < len(tokens); index++ {
+		text := strings.TrimSpace(tokens[index].text)
+
+		switch {
+		case text == "":
+		case afterDoubleDash:
+			operands = append(operands, index)
+		case text == "--":
+			afterDoubleDash = true
+		case isOptionToken(text):
+		default:
+			if redir, ok := parseRedirectionToken(tokens[index]); ok {
+				if redir.target == "" {
+					index++
+				}
+
+				continue
+			}
+
+			operands = append(operands, index)
+		}
+	}
+
+	return operands
+}
+
+func hasParentsOption(tokens []commandToken, commandIndex int) bool {
+	for _, token := range tokens[commandIndex+1:] {
+		text := strings.TrimSpace(token.text)
+
+		switch {
+		case text == "--":
+			return false
+		case text == "--parents":
+			return true
+		case isOptionToken(text) && !strings.HasPrefix(text, "--") &&
+			strings.ContainsRune(text[1:], 'p'):
+			return true
+		}
+	}
+
+	return false
+}
+
+func isOptionToken(text string) bool {
+	return len(text) > 1 && text[0] == '-'
+}
+
+func isFileDescriptorTarget(target string) bool {
+	return target == "-" || (target != "" && strings.Trim(target, decimalDigits) == "")
+}
+
+func parseRedirectionToken(token commandToken) (redirection, bool) {
+	if token.operator || token.leadingQuoted {
+		return redirection{}, false
+	}
+
+	return parseRedirection(strings.TrimSpace(token.text))
+}
+
+func parseRedirection(text string) (redirection, bool) {
+	if after, ok := strings.CutPrefix(text, "&>"); ok {
+		if target, hasAppend := strings.CutPrefix(after, ">"); hasAppend {
+			return redirection{operator: "&>>", target: strings.TrimSpace(target)}, true
+		}
+
+		return redirection{operator: "&>", target: strings.TrimSpace(after)}, true
+	}
+
+	rest := strings.TrimLeft(text, decimalDigits)
+	for _, operator := range redirectionOperators {
+		if target, ok := strings.CutPrefix(rest, operator); ok {
+			return redirection{operator: operator, target: strings.TrimSpace(target)}, true
+		}
+	}
+
+	return redirection{}, false
 }
 
 func primaryCommand(tokens []string) (string, int) {
 	for index := 0; index < len(tokens); index++ {
-		rawToken := tokens[index]
-
-		token := strings.TrimSpace(rawToken)
-		if token == "" {
+		token := strings.TrimSpace(tokens[index])
+		if token == "" || isEnvironmentAssignment(token) || isShellPrefixWord(token) {
 			continue
 		}
 
-		if isEnvironmentAssignment(token) {
+		if redir, ok := parseRedirection(token); ok {
+			if redir.target == "" {
+				index++
+			}
+
 			continue
 		}
 
 		switch token {
-		case "command", "builtin", "nohup":
-			continue
 		case "sudo":
 			index = skipWrapperOptions(tokens, index+1, sudoOptionTakesValue)
 			continue
@@ -395,6 +1226,16 @@ func primaryCommand(tokens []string) (string, int) {
 	}
 
 	return "", -1
+}
+
+func isShellPrefixWord(token string) bool {
+	switch token {
+	case "command", "builtin", "nohup", "exec",
+		"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until":
+		return true
+	default:
+		return false
+	}
 }
 
 func skipWrapperOptions(tokens []string, index int, optionTakesValue func(string) bool) int {
@@ -508,46 +1349,33 @@ func isEnvironmentAssignment(token string) bool {
 	return true
 }
 
-func pathCandidateFromFlagAssignment(token string, workingDirectory string) (pathCandidate, bool) {
-	if !strings.HasPrefix(token, "-") {
-		return pathCandidate{}, false
-	}
-
-	name, value, found := strings.Cut(token, "=")
-	if !found {
-		return pathCandidate{}, false
-	}
-
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return pathCandidate{}, false
-	}
-
-	if requirement, ok := pathRequirementForFlag(name); ok {
-		return pathCandidate{value: value, requirement: requirement}, true
-	}
-
-	if isPathLike(value) || bareTokenResolvesToExistingPath(value, workingDirectory) {
-		return pathCandidate{value: value, requirement: pathMustExist}, true
-	}
-
-	return pathCandidate{}, false
-}
-
-func directoryFlagValue(token string) (string, bool) {
-	if token == "-C" || token == "--directory" {
+func directoryFlagValue(commandName string, token string) (string, bool) {
+	if token == "--directory" {
 		return "", true
-	}
-
-	if strings.HasPrefix(token, "-C") && len(token) > 2 {
-		return token[2:], true
 	}
 
 	if after, ok := strings.CutPrefix(token, "--directory="); ok {
 		return strings.TrimSpace(after), true
 	}
 
+	if !usesShortDirectoryFlag(commandName) {
+		return "", false
+	}
+
+	if after, ok := strings.CutPrefix(token, "-C"); ok {
+		return after, true
+	}
+
 	return "", false
+}
+
+func usesShortDirectoryFlag(commandName string) bool {
+	switch commandName {
+	case "make", "gmake", "bmake", "ninja", "tar", "bsdtar", "gtar", "pnpm":
+		return true
+	default:
+		return false
+	}
 }
 
 func pathRequirementForFlag(name string) (pathRequirement, bool) {
@@ -571,102 +1399,39 @@ func shouldSkipGitRefToken(
 		return false
 	}
 
-	switch gitSubcommand {
-	case "checkout", "switch":
-		return !hasExplicitPathPrefix(token)
+	return isGitRefSubcommand(gitSubcommand) && !hasExplicitPathPrefix(token)
+}
+
+func isGitRefSubcommand(subcommand string) bool {
+	switch subcommand {
+	case "checkout", "switch", "push", "pull", "fetch", "merge", "rebase", "reset", "diff",
+		"log", "branch", "cherry-pick", "show", "rev-parse", "tag", "revert", "rev-list",
+		"merge-base", "shortlog", "describe", "remote", "ls-remote", "format-patch",
+		"range-diff", "bisect", "reflog", "whatchanged", "ls-tree", "cat-file", "name-rev",
+		"for-each-ref", "update-ref", "symbolic-ref", "difftool":
+		return true
 	default:
 		return false
 	}
 }
 
-func shouldSkipSedToken(
-	commandName string,
-	token string,
-	sedScriptConsumed *bool,
-	expectSedExpression *bool,
-) bool {
-	if commandName != "sed" {
-		return false
-	}
-
-	if token == "-e" || token == "--expression" {
-		*expectSedExpression = true
-
-		return true
-	}
-
-	if token == "-f" || token == "--file" {
-		return false
-	}
-
-	if strings.HasPrefix(token, "-") {
-		return true
-	}
-
-	if !*sedScriptConsumed {
-		*sedScriptConsumed = true
-
-		return true
-	}
-
-	return false
+func isGitCreatorSubcommand(subcommand string) bool {
+	return subcommand == "clone" || subcommand == "init" || subcommand == "worktree"
 }
 
-func contextualPathRequirement(
-	commandName string,
-	token string,
-	index int,
-	commandIndex int,
-	lastOperandIndex int,
-	sedScriptConsumed bool,
-) (pathRequirement, bool) {
-	if token == "" || token == "-" {
-		return 0, false
-	}
-
-	if requirement, ok := directoryChangePathRequirement(commandName, index, commandIndex); ok {
-		return requirement, true
-	}
-
-	if strings.HasPrefix(token, "-") {
-		return 0, false
-	}
-
-	return operandPathRequirement(commandName, index, lastOperandIndex, sedScriptConsumed)
-}
-
-func directoryChangePathRequirement(
-	commandName string,
-	index int,
-	commandIndex int,
-) (pathRequirement, bool) {
-	if isDirectoryChangeCommand(commandName) && index == commandIndex+1 {
-		return pathMustExist, true
-	}
-
-	return 0, false
-}
-
-func operandPathRequirement(
-	commandName string,
-	index int,
-	lastOperandIndex int,
-	sedScriptConsumed bool,
-) (pathRequirement, bool) {
-	switch {
-	case isEditorCommand(commandName):
-		return pathParentMustExist, true
-	case commandName == "sed" && sedScriptConsumed:
-		return pathMustExist, true
-	case isBareFileReaderCommand(commandName):
-		return pathMustExist, true
-	case isCreatorCommand(commandName):
-		return pathParentMustExist, true
-	case isCopyOrMoveCommand(commandName):
-		return copyOrMovePathRequirement(index, lastOperandIndex), true
+func skipsBareOperandCommand(commandName string) bool {
+	switch commandName {
+	case "docker", "podman", "nerdctl", "kubectl", "helm", "gh", "glab", "go",
+		"npm", "npx", "pnpm", "yarn", "bun", "bunx", "pip", "pip3", "pipx", "uv", "uvx",
+		"cargo", "brew":
+		return true
 	default:
-		return 0, false
+		return false
 	}
+}
+
+func ignoresPathArguments(commandName string) bool {
+	return commandName == "[" || commandName == "[[" || commandName == "test"
 }
 
 func copyOrMovePathRequirement(index int, lastOperandIndex int) pathRequirement {
@@ -712,70 +1477,196 @@ func isCopyOrMoveCommand(commandName string) bool {
 	return commandName == "cp" || commandName == "mv"
 }
 
-func bareTokenResolvesToExistingPath(token string, workingDirectory string) bool {
-	if token == "" ||
-		token == "-" ||
-		strings.HasPrefix(token, "-") ||
-		strings.ContainsRune(token, '=') ||
-		strings.ContainsRune(token, ':') ||
-		strings.ContainsRune(token, ',') {
-		return false
+func argumentSpecFor(commandName string) *argumentSpec {
+	if spec, ok := argumentSpecs[commandName]; ok {
+		return spec
 	}
 
-	resolvedPath, err := resolveCommandPath(token, workingDirectory)
-	if err != nil {
-		return false
-	}
-
-	exists, err := commandPathExists(resolvedPath)
-
-	return err == nil && exists
-}
-
-func redirectionRequirement(token string) (pathRequirement, bool) {
-	switch token {
-	case "<", "0<":
-		return pathMustExist, true
-	case ">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>":
-		return pathParentMustExist, true
-	default:
-		return 0, false
-	}
-}
-
-func pathCandidateFromInlineRedirection(token string) (pathCandidate, bool) {
-	if strings.HasPrefix(token, "<<") || strings.HasPrefix(token, "<<<") {
-		return pathCandidate{}, false
-	}
-
-	operators := []struct {
-		prefix      string
-		requirement pathRequirement
-	}{
-		{prefix: "&>>", requirement: pathParentMustExist},
-		{prefix: "1>>", requirement: pathParentMustExist},
-		{prefix: "2>>", requirement: pathParentMustExist},
-		{prefix: ">>", requirement: pathParentMustExist},
-		{prefix: "&>", requirement: pathParentMustExist},
-		{prefix: "1>", requirement: pathParentMustExist},
-		{prefix: "2>", requirement: pathParentMustExist},
-		{prefix: "0<", requirement: pathMustExist},
-		{prefix: ">", requirement: pathParentMustExist},
-		{prefix: "<", requirement: pathMustExist},
-	}
-
-	for _, operator := range operators {
-		if !strings.HasPrefix(token, operator.prefix) || len(token) == len(operator.prefix) {
-			continue
+	for _, interpreter := range []string{"python", "pypy"} {
+		if version, ok := strings.CutPrefix(commandName, interpreter); ok &&
+			strings.Trim(version, decimalDigits+".") == "" {
+			return argumentSpecs["python"]
 		}
-
-		return pathCandidate{
-			value:       strings.TrimSpace(token[len(operator.prefix):]),
-			requirement: operator.requirement,
-		}, true
 	}
 
-	return pathCandidate{}, false
+	return nil
+}
+
+func newArgumentSpecs() map[string]*argumentSpec {
+	specs := map[string]*argumentSpec{}
+	register := func(spec *argumentSpec, names ...string) {
+		for _, name := range names {
+			specs[name] = spec
+		}
+	}
+
+	register(patternSearchArgumentSpec(), "grep", "egrep", "fgrep", "zgrep")
+	register(ripgrepArgumentSpec(), "rg")
+	register(&argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionCode:        {"-e", "--source"},
+			optionProgramFile: {"-f", "--file"},
+			optionValue: {
+				"-F", "--field-separator", "-v", "--assign", "-i", "--include", "-l", "--load",
+			},
+		}),
+		positionalProgram:     true,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         false,
+	}, "awk", "gawk", "mawk", "nawk")
+	register(&argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionCode:        {"-e", "--expression"},
+			optionProgramFile: {"-f", "--file"},
+			optionValue:       {"-l", "--line-length"},
+		}),
+		positionalProgram:     true,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         true,
+	}, "sed", "gsed")
+	register(&argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionProgramFile: {"-f", "--from-file"},
+			optionValue:       {"--indent", "-L"},
+			optionValuePair:   {"--arg", "--argjson", "--slurpfile", "--rawfile"},
+		}),
+		positionalProgram:     true,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         false,
+	}, "jq", "gojq")
+	register(findArgumentSpec(), "find", "gfind")
+	register(gitArgumentSpec(), "git")
+	registerInterpreterArgumentSpecs(register)
+
+	return specs
+}
+
+func registerInterpreterArgumentSpecs(register func(*argumentSpec, ...string)) {
+	interpreter := func(code []string, values []string, singleDashLong bool) *argumentSpec {
+		return &argumentSpec{
+			options: optionKinds(map[optionKind][]string{
+				optionCode:  code,
+				optionValue: values,
+			}),
+			positionalProgram:     false,
+			codeEndsArguments:     true,
+			singleDashLongOptions: singleDashLong,
+			inputOperands:         false,
+		}
+	}
+
+	register(interpreter([]string{"-c"}, []string{"-m", "-W", "-X"}, false), "python")
+	register(interpreter(
+		[]string{"-e", "--eval", "-p", "--print"},
+		[]string{"-r", "--require", "--import", "--loader", "--input-type", "-C", "--conditions"},
+		false,
+	), "node", "nodejs")
+	register(interpreter([]string{"-e"}, []string{"-r", "-I", "-C"}, false), "ruby")
+	register(interpreter([]string{"-e", "-E"}, []string{"-I", "-M", "-m"}, false), "perl")
+	register(interpreter([]string{"-r"}, []string{"-c", "-d"}, false), "php")
+	register(
+		interpreter([]string{"-c", "--command"}, []string{"-o", "-O"}, false),
+		"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish",
+	)
+	register(
+		interpreter(
+			[]string{"-c", "-C", "-command", "-Command"},
+			[]string{"-ExecutionPolicy"},
+			true,
+		),
+		"pwsh",
+		"powershell",
+	)
+}
+
+func patternSearchArgumentSpec() *argumentSpec {
+	return &argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionCode:        {"-e", "--regexp"},
+			optionProgramFile: {"-f", "--file"},
+			optionValue: {
+				"-m", "--max-count", "-A", "--after-context", "-B", "--before-context",
+				"-C", "--context", "-d", "--directories", "-D", "--devices", "--label",
+				"--include", "--exclude", "--exclude-dir", "--exclude-from", "--binary-files",
+				"--group-separator",
+			},
+		}),
+		positionalProgram:     true,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         false,
+	}
+}
+
+func ripgrepArgumentSpec() *argumentSpec {
+	return &argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionCode:        {"-e", "--regexp"},
+			optionProgramFile: {"-f", "--file"},
+			optionValue: {
+				"-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "--type-add",
+				"--type-clear", "-m", "--max-count", "-A", "--after-context", "-B",
+				"--before-context", "-C", "--context", "-j", "--threads", "-M", "--max-columns",
+				"-E", "--encoding", "-r", "--replace", "-d", "--max-depth", "--max-filesize",
+				"--sort", "--sortr", "--pre", "--pre-glob", "--path-separator", "--colors",
+				"--engine", "--context-separator", "--ignore-file", "--dfa-size-limit",
+				"--regex-size-limit",
+			},
+		}),
+		positionalProgram:     true,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         false,
+	}
+}
+
+func findArgumentSpec() *argumentSpec {
+	return &argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionValue: {
+				"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex",
+				"-iregex", "-lname", "-ilname", "-regextype", "-type", "-xtype", "-maxdepth",
+				"-mindepth", "-perm", "-size", "-user", "-group", "-uid", "-gid", "-mtime",
+				"-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-printf", "-fstype",
+				"-links", "-inum",
+			},
+		}),
+		positionalProgram:     false,
+		codeEndsArguments:     false,
+		singleDashLongOptions: true,
+		inputOperands:         false,
+	}
+}
+
+func gitArgumentSpec() *argumentSpec {
+	return &argumentSpec{
+		options: optionKinds(map[optionKind][]string{
+			optionValue: {
+				"-m", "--message", "-b", "-B", "--branch", "--depth", "--origin", "-j", "--jobs",
+				"--filter", "--reference", "--template", "--separate-git-dir", "--config",
+				"--shallow-since", "--shallow-exclude", "--author", "--grep",
+			},
+		}),
+		positionalProgram:     false,
+		codeEndsArguments:     false,
+		singleDashLongOptions: false,
+		inputOperands:         false,
+	}
+}
+
+func optionKinds(groups map[optionKind][]string) map[string]optionKind {
+	kinds := map[string]optionKind{}
+
+	for kind, names := range groups {
+		for _, name := range names {
+			kinds[name] = kind
+		}
+	}
+
+	return kinds
 }
 
 func hasWindowsDrivePrefix(path string) bool {
@@ -796,9 +1687,7 @@ func hasWindowsDrivePrefix(path string) bool {
 }
 
 func resolveCommandPath(pathCandidate string, workingDirectory string) (string, error) {
-	expanded := os.ExpandEnv(pathCandidate)
-
-	expandedPath, err := paths.ExpandTilde(expanded)
+	expandedPath, err := paths.ExpandTilde(pathCandidate)
 	if err != nil {
 		return "", fmt.Errorf("expanding home directory in path %q: %w", pathCandidate, err)
 	}
@@ -851,22 +1740,41 @@ func hasGlobMeta(path string) bool {
 }
 
 func splitCommandTokens(command string) ([]string, error) {
+	tokens, err := tokenizeCommand(command, false)
+
+	return commandTokenTexts(tokens), err
+}
+
+func tokenizeShellCommand(command string) ([]commandToken, error) {
+	return tokenizeCommand(command, true)
+}
+
+func tokenizeCommand(command string, shellSyntax bool) ([]commandToken, error) {
+	runes := []rune(command)
 	tokenizer := commandTokenizer{
-		tokens:        make([]string, 0, len(command)),
-		current:       strings.Builder{},
-		inSingleQuote: false,
-		inDoubleQuote: false,
-		escaped:       false,
-		hasToken:      false,
+		runes:                  runes,
+		tokens:                 make([]commandToken, 0, len(runes)),
+		current:                strings.Builder{},
+		token:                  zeroCommandToken(),
+		shellSyntax:            shellSyntax,
+		inSingleQuote:          false,
+		inDoubleQuote:          false,
+		inBacktick:             false,
+		inComment:              false,
+		escaped:                false,
+		hasToken:               false,
+		substitutionDepth:      0,
+		heredocs:               nil,
+		expectHeredocDelimiter: false,
+		heredocStripTabs:       false,
 	}
 
-	for _, char := range command {
-		tokenizer.consumeRune(char)
+	for index := 0; index < len(runes); {
+		index += tokenizer.consumeRune(index)
 	}
 
 	if tokenizer.escaped {
-		tokenizer.current.WriteRune('\\')
-		tokenizer.hasToken = true
+		tokenizer.write('\\')
 	}
 
 	tokenizer.appendToken()
@@ -882,71 +1790,85 @@ func splitCommandTokens(command string) ([]string, error) {
 	return tokenizer.tokens, nil
 }
 
-func (t *commandTokenizer) consumeRune(char rune) {
-	if t.consumeEscapedRune(char) {
-		return
+func commandTokenTexts(tokens []commandToken) []string {
+	texts := make([]string, len(tokens))
+	for index, token := range tokens {
+		texts[index] = token.text
 	}
 
-	if t.consumeSingleQuotedRune(char) {
-		return
-	}
-
-	if t.consumeDoubleQuotedRune(char) {
-		return
-	}
-
-	t.consumeUnquotedRune(char)
+	return texts
 }
 
-func (t *commandTokenizer) consumeEscapedRune(char rune) bool {
-	if !t.escaped {
-		return false
-	}
+func (t *commandTokenizer) consumeRune(index int) int {
+	char := t.runes[index]
 
-	t.hasToken = true
-	if t.inDoubleQuote {
-		if char != '\\' && char != '"' && char != '$' && char != '`' {
-			t.current.WriteRune('\\')
+	switch {
+	case t.inComment:
+		if char == '\n' {
+			t.inComment = false
+
+			return t.consumeUnquotedRune(index)
 		}
-
-		t.current.WriteRune(char)
-		t.escaped = false
-
-		return true
+	case t.escaped:
+		t.consumeEscapedRune(char)
+	case t.inSingleQuote:
+		t.consumeSingleQuotedRune(char)
+	case t.inDoubleQuote:
+		t.consumeDoubleQuotedRune(index)
+	case t.inBacktick:
+		t.write(char)
+		t.inBacktick = char != '`'
+	case t.substitutionDepth > 0:
+		t.consumeSubstitutionRune(char)
+	default:
+		return t.consumeUnquotedRune(index)
 	}
 
-	if !unicode.IsSpace(char) && char != '\\' && char != '\'' && char != '"' {
+	return 1
+}
+
+func (t *commandTokenizer) consumeEscapedRune(char rune) {
+	t.escaped = false
+
+	if t.shellSyntax && char == '\n' {
+		return
+	}
+
+	if char == '$' {
+		t.token.literalDollar = true
+	}
+
+	if t.keepEscapeBackslash(char) {
 		t.current.WriteRune('\\')
 	}
 
-	t.current.WriteRune(char)
-	t.escaped = false
-
-	return true
+	t.write(char)
 }
 
-func (t *commandTokenizer) consumeSingleQuotedRune(char rune) bool {
-	if !t.inSingleQuote {
-		return false
+func (t *commandTokenizer) keepEscapeBackslash(char rune) bool {
+	if t.inDoubleQuote {
+		return char != '\\' && char != '"' && char != '$' && char != '`'
 	}
 
-	t.hasToken = true
+	return !unicode.IsSpace(char) && char != '\\' && char != '\'' && char != '"'
+}
+
+func (t *commandTokenizer) consumeSingleQuotedRune(char rune) {
 	if char == '\'' {
 		t.inSingleQuote = false
-		return true
+
+		return
 	}
 
-	t.current.WriteRune(char)
+	if char == '$' {
+		t.token.literalDollar = true
+	}
 
-	return true
+	t.write(char)
 }
 
-func (t *commandTokenizer) consumeDoubleQuotedRune(char rune) bool {
-	if !t.inDoubleQuote {
-		return false
-	}
-
-	t.hasToken = true
+func (t *commandTokenizer) consumeDoubleQuotedRune(index int) {
+	char := t.runes[index]
 
 	switch char {
 	case '\\':
@@ -954,30 +1876,204 @@ func (t *commandTokenizer) consumeDoubleQuotedRune(char rune) bool {
 	case '"':
 		t.inDoubleQuote = false
 	default:
-		t.current.WriteRune(char)
+		t.markDollar(index)
+		t.write(char)
 	}
-
-	return true
 }
 
-func (t *commandTokenizer) consumeUnquotedRune(char rune) {
-	if unicode.IsSpace(char) {
-		t.appendToken()
-		return
+func (t *commandTokenizer) consumeSubstitutionRune(char rune) {
+	t.write(char)
+
+	switch char {
+	case '(':
+		t.substitutionDepth++
+	case ')':
+		t.substitutionDepth--
+	}
+}
+
+func (t *commandTokenizer) consumeUnquotedRune(index int) int {
+	if t.shellSyntax {
+		if consumed := t.consumeShellSyntaxRune(index); consumed > 0 {
+			return consumed
+		}
 	}
 
-	t.hasToken = true
+	char := t.runes[index]
+	if unicode.IsSpace(char) {
+		t.appendToken()
+
+		return 1
+	}
 
 	switch char {
 	case '\\':
+		t.hasToken = true
 		t.escaped = true
 	case '\'':
+		t.startQuote()
 		t.inSingleQuote = true
 	case '"':
+		t.startQuote()
 		t.inDoubleQuote = true
 	default:
-		t.current.WriteRune(char)
+		t.markDollar(index)
+		t.write(char)
 	}
+
+	return 1
+}
+
+func (t *commandTokenizer) consumeShellSyntaxRune(index int) int {
+	char := t.runes[index]
+
+	switch char {
+	case '#':
+		if !t.hasToken {
+			t.inComment = true
+
+			return 1
+		}
+	case '\n':
+		t.emitOperator("\n")
+
+		return 1 + t.skipHeredocBodies(index+1)
+	case ';':
+		return t.emitOperatorRun(index, ";", map[rune]string{';': ";;"})
+	case '|':
+		if t.extendsRedirection(">") {
+			return 0
+		}
+
+		return t.emitOperatorRun(index, "|", map[rune]string{'|': "||", '&': "|&"})
+	case '&':
+		return t.consumeAmpersand(index)
+	case '<', '>':
+		if !t.extendsRedirection("") {
+			t.appendToken()
+		}
+	case '(', ')', '`', '$':
+		return t.consumeGroupingRune(index)
+	}
+
+	return 0
+}
+
+func (t *commandTokenizer) consumeAmpersand(index int) int {
+	if t.extendsRedirection(">") || t.extendsRedirection("<") {
+		return 0
+	}
+
+	if t.peek(index) == '>' {
+		t.appendToken()
+		t.write('&')
+
+		return 1
+	}
+
+	return t.emitOperatorRun(index, "&", map[rune]string{'&': "&&"})
+}
+
+func (t *commandTokenizer) consumeGroupingRune(index int) int {
+	char := t.runes[index]
+
+	switch {
+	case char == '`':
+		t.write(char)
+		t.inBacktick = true
+		t.token.dynamic = true
+
+		return 1
+	case char == '$' && t.peek(index) == '(':
+		t.write('$')
+		t.write('(')
+		t.substitutionDepth = 1
+		t.token.dynamic = true
+
+		return shortOptionLength
+	case char == '(' && t.hasToken && !t.token.quoted &&
+		(t.current.String() == "<" || t.current.String() == ">"):
+		t.write(char)
+		t.substitutionDepth = 1
+		t.token.dynamic = true
+
+		return 1
+	case char == '(' || char == ')':
+		t.emitOperator(string(char))
+
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (t *commandTokenizer) emitOperatorRun(index int, single string, doubles map[rune]string) int {
+	if double, ok := doubles[t.peek(index)]; ok {
+		t.emitOperator(double)
+
+		return shortOptionLength
+	}
+
+	t.emitOperator(single)
+
+	return 1
+}
+
+func (t *commandTokenizer) extendsRedirection(suffix string) bool {
+	if t.token.quoted || t.token.dynamic {
+		return false
+	}
+
+	text := t.current.String()
+	if !strings.HasSuffix(text, suffix) {
+		return false
+	}
+
+	return strings.Trim(strings.TrimLeft(text, decimalDigits), redirectionRunes) == ""
+}
+
+func (t *commandTokenizer) markDollar(index int) {
+	char := t.runes[index]
+	if char == '`' || (char == '$' && t.peek(index) == '(') {
+		t.token.dynamic = true
+	} else if char == '$' {
+		t.token.expandableDollar = true
+	}
+}
+
+func (t *commandTokenizer) peek(index int) rune {
+	if index+1 < len(t.runes) {
+		return t.runes[index+1]
+	}
+
+	return 0
+}
+
+func (t *commandTokenizer) startQuote() {
+	if !t.hasToken {
+		t.token.leadingQuoted = true
+	}
+
+	t.token.quoted = true
+	t.hasToken = true
+}
+
+func (t *commandTokenizer) write(char rune) {
+	t.current.WriteRune(char)
+	t.hasToken = true
+}
+
+func (t *commandTokenizer) emitOperator(operator string) {
+	t.appendToken()
+	t.tokens = append(t.tokens, commandToken{
+		text:             operator,
+		operator:         true,
+		quoted:           false,
+		leadingQuoted:    false,
+		literalDollar:    false,
+		expandableDollar: false,
+		dynamic:          false,
+	})
 }
 
 func (t *commandTokenizer) appendToken() {
@@ -985,7 +2081,93 @@ func (t *commandTokenizer) appendToken() {
 		return
 	}
 
-	t.tokens = append(t.tokens, t.current.String())
+	token := t.token
+	token.text = t.current.String()
+	t.tokens = append(t.tokens, token)
 	t.current.Reset()
+	t.token = zeroCommandToken()
 	t.hasToken = false
+
+	if t.shellSyntax {
+		t.trackHeredoc(token)
+	}
+}
+
+func (t *commandTokenizer) trackHeredoc(token commandToken) {
+	if t.expectHeredocDelimiter {
+		t.expectHeredocDelimiter = false
+		t.heredocs = append(
+			t.heredocs,
+			heredoc{delimiter: token.text, stripTabs: t.heredocStripTabs},
+		)
+
+		return
+	}
+
+	if token.leadingQuoted {
+		return
+	}
+
+	rest, ok := strings.CutPrefix(strings.TrimLeft(token.text, decimalDigits), "<<")
+	if !ok || strings.HasPrefix(rest, "<") {
+		return
+	}
+
+	rest, stripTabs := strings.CutPrefix(rest, "-")
+	if rest == "" {
+		t.expectHeredocDelimiter = true
+		t.heredocStripTabs = stripTabs
+
+		return
+	}
+
+	t.heredocs = append(t.heredocs, heredoc{delimiter: rest, stripTabs: stripTabs})
+}
+
+func (t *commandTokenizer) skipHeredocBodies(start int) int {
+	index := start
+
+	for _, document := range t.heredocs {
+		for index < len(t.runes) {
+			end := index
+			for end < len(t.runes) && t.runes[end] != '\n' {
+				end++
+			}
+
+			line := string(t.runes[index:end])
+			if document.stripTabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+
+			index = min(end+1, len(t.runes))
+
+			if line == document.delimiter {
+				break
+			}
+		}
+	}
+
+	t.heredocs = nil
+
+	return index - start
+}
+
+func zeroCommandToken() commandToken {
+	return commandToken{
+		text:             "",
+		operator:         false,
+		quoted:           false,
+		leadingQuoted:    false,
+		literalDollar:    false,
+		expandableDollar: false,
+		dynamic:          false,
+	}
+}
+
+func zeroPathCandidate() pathCandidate {
+	return pathCandidate{
+		value:       "",
+		requirement: 0,
+		expandEnv:   false,
+	}
 }
