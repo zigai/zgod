@@ -1,7 +1,9 @@
 package history
 
 import (
-	"sort"
+	"cmp"
+	"slices"
+	"sync"
 
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/match"
@@ -14,10 +16,18 @@ const (
 	minMatchesForOrderCheck   = 2
 )
 
+var scoreKeysPool = sync.Pool{New: func() any { return new([]scoreKey) }}
+
 type ScoredEntry struct {
 	Entry      db.HistoryEntry
 	MatchInfo  match.Match
 	FinalScore int
+}
+
+type scoreKey struct {
+	score int
+	index int
+	pos   int
 }
 
 type ScoringOpts struct {
@@ -25,7 +35,6 @@ type ScoringOpts struct {
 	CWDBonus    int
 	RecencyBase int
 }
-type ScoredEntriesByScore []ScoredEntry
 
 func DefaultScoringOpts(cwd string) ScoringOpts {
 	return ScoringOpts{
@@ -61,14 +70,44 @@ func ScoreAndSortInto(
 		}
 	}
 
-	for i, m := range matches {
-		entry := entries[m.Index]
-		scored[i] = scoredEntryForMatch(entry, m, opts)
-	}
-
-	sort.Sort(ScoredEntriesByScore(scored))
+	sortByScoreKeys(scored, entries, matches, &opts)
 
 	return scored
+}
+
+func sortByScoreKeys(
+	scored []ScoredEntry,
+	entries []db.HistoryEntry,
+	matches []match.Match,
+	opts *ScoringOpts,
+) {
+	keys, ok := scoreKeysPool.Get().(*[]scoreKey)
+	if !ok {
+		panic("history: scoreKeysPool holds a value that is not *[]scoreKey")
+	}
+
+	sorted := (*keys)[:0]
+
+	for pos := range matches {
+		m := &matches[pos]
+		sorted = append(sorted, scoreKey{
+			score: finalScore(entries[m.Index].Directory, m, opts),
+			index: m.Index,
+			pos:   pos,
+		})
+	}
+
+	// Sorting small keys and copying each entry once is cheaper than moving
+	// the large ScoredEntry values around during the sort.
+	slices.SortFunc(sorted, compareScoreKeys)
+
+	for i, key := range sorted {
+		m := &matches[key.pos]
+		setScoredEntry(&scored[i], &entries[m.Index], m, key.score)
+	}
+
+	*keys = sorted
+	scoreKeysPool.Put(keys)
 }
 
 func scoreInMatchOrder(
@@ -85,20 +124,22 @@ func scoreInMatchOrder(
 	cwdWrite := 0
 	otherWrite := cwdPartitionStart(entries, matches, opts, partitionCWD)
 
-	for i, m := range matches {
-		entry := entries[m.Index]
-		scoredEntry := scoredEntryForMatch(entry, m, opts)
+	for i := range matches {
+		m := &matches[i]
+		entry := &entries[m.Index]
+
+		write := i
 
 		switch {
 		case partitionCWD && entry.Directory == opts.CWD:
-			scored[cwdWrite] = scoredEntry
+			write = cwdWrite
 			cwdWrite++
 		case partitionCWD:
-			scored[otherWrite] = scoredEntry
+			write = otherWrite
 			otherWrite++
-		default:
-			scored[i] = scoredEntry
 		}
+
+		setScoredEntry(&scored[write], entry, m, finalScore(entry.Directory, m, &opts))
 	}
 
 	return true
@@ -144,35 +185,28 @@ func canUseMatchIndexOrder(matches []match.Match) bool {
 	return true
 }
 
-func scoredEntryForMatch(entry db.HistoryEntry, m match.Match, opts ScoringOpts) ScoredEntry {
+func setScoredEntry(dst *ScoredEntry, entry *db.HistoryEntry, m *match.Match, score int) {
+	dst.Entry = *entry
+	dst.MatchInfo = *m
+	dst.FinalScore = score
+}
+
+func finalScore(directory string, m *match.Match, opts *ScoringOpts) int {
 	score := m.Score
 
-	if opts.CWD != "" && entry.Directory == opts.CWD {
+	if opts.CWD != "" && directory == opts.CWD {
 		score += opts.CWDBonus
 	}
 
 	recency := max(opts.RecencyBase-(m.Index/scoringRecencyIndexStep), 0)
-	score += recency
 
-	return ScoredEntry{
-		Entry:      entry,
-		MatchInfo:  m,
-		FinalScore: score,
-	}
+	return score + recency
 }
 
-func (s ScoredEntriesByScore) Len() int {
-	return len(s)
-}
-
-func (s ScoredEntriesByScore) Less(i int, j int) bool {
-	if s[i].FinalScore == s[j].FinalScore {
-		return s[i].MatchInfo.Index < s[j].MatchInfo.Index
+func compareScoreKeys(a scoreKey, b scoreKey) int {
+	if a.score != b.score {
+		return cmp.Compare(b.score, a.score)
 	}
 
-	return s[i].FinalScore > s[j].FinalScore
-}
-
-func (s ScoredEntriesByScore) Swap(i int, j int) {
-	s[i], s[j] = s[j], s[i]
+	return cmp.Compare(a.index, b.index)
 }

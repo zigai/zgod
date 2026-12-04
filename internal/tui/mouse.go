@@ -419,7 +419,7 @@ func (m *Model) indicatorAt(bodyX int, bodyY int) (indicatorAction, bool) {
 	x := indicatorX
 
 	for _, pill := range pills {
-		pillWidth := lipgloss.Width(m.renderIndicatorPill(pill))
+		pillWidth := indicatorPillWidth(pill)
 		if bodyX >= x && bodyX < x+pillWidth {
 			return pill.action, pill.action != indicatorNone
 		}

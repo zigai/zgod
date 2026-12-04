@@ -99,8 +99,7 @@ func (m *Model) View() string {
 		return m.renderHelp()
 	}
 
-	var sections []string
-
+	sections := make([]string, 0, 4)
 	sections = append(sections, m.renderInputBar())
 	sections = append(sections, m.renderResults())
 
@@ -231,27 +230,22 @@ func (m *Model) indicatorPillsWidth(pills []indicatorPill) int {
 			width++
 		}
 
-		width += lipgloss.Width(m.renderIndicatorPill(pill))
+		width += indicatorPillWidth(pill)
 	}
 
 	return width
 }
 
+func indicatorPillWidth(pill indicatorPill) int {
+	return lipgloss.Width(pill.label) + indicatorPillPaddingX*2
+}
+
 func (m *Model) renderIndicatorPill(pill indicatorPill) string {
 	if pill.active {
-		return lipgloss.NewStyle().
-			Foreground(lipgloss.Color("0")).
-			Background(lipgloss.Color(pill.bg)).
-			Bold(true).
-			Padding(0, 1).
-			Render(pill.label)
+		return m.styles.IndicatorActive.Background(lipgloss.Color(pill.bg)).Render(pill.label)
 	}
 
-	return lipgloss.NewStyle().
-		Foreground(lipgloss.Color("245")).
-		Background(lipgloss.Color("237")).
-		Padding(0, 1).
-		Render(pill.label)
+	return m.styles.IndicatorInactive.Render(pill.label)
 }
 
 func (m *Model) renderHeader() string {
@@ -381,7 +375,7 @@ func (m *Model) renderResults() string {
 		return m.resultsCache.value
 	}
 
-	var lines []string
+	lines := make([]string, 0, max(m.height, 0))
 	if headerRows > 0 {
 		lines = append(lines, m.renderResultsHeaderWithLayout(layout))
 	}
@@ -484,27 +478,20 @@ func (m *Model) calcResultLayout() resultLayout {
 	}
 }
 
-func (m *Model) renderSelectionPrefix(
-	layout resultLayout,
-	fullLineBg bool,
-	selBg lipgloss.TerminalColor,
-) string {
+func (m *Model) renderSelectionPrefix(layout resultLayout, fullLineBg bool) string {
 	if !config.BoolDefault(m.cfg.Theme.SelectionBarShow, true) {
 		if fullLineBg {
-			return lipgloss.NewStyle().
-				Background(selBg).
-				Render(strings.Repeat(" ", layout.prefixWidth))
+			return m.styles.FullLineFill.Render(strings.Repeat(" ", layout.prefixWidth))
 		}
 
 		return strings.Repeat(" ", layout.prefixWidth)
 	}
 
-	barStyle := m.styles.SelectionBar
 	if fullLineBg {
-		barStyle = barStyle.Background(selBg)
+		return m.styles.SelectionBarFullLine.Render(layout.barChar)
 	}
 
-	return barStyle.Render(layout.barChar)
+	return m.styles.SelectionBar.Render(layout.barChar)
 }
 
 func (m *Model) renderResultLineWithLayout(
@@ -561,8 +548,7 @@ func (m *Model) renderResultLineContent(
 ) string {
 	cmd, renderedCmd := m.renderResultCommand(entryIdx, entry, isSelected, layout)
 	fullLineBg := isSelected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
-	selBg := parseColor(m.cfg.Theme.SelectedBg)
-	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg, selBg)
+	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg)
 
 	exitStyled := exitStyle.Render(formatExit(entry.Entry.ExitCode, layout.exitWidth))
 	durStyled := metaStyle.Render(
@@ -571,17 +557,11 @@ func (m *Model) renderResultLineContent(
 	timeStyled := metaStyle.Render(
 		formatWhenAt(entry.Entry.TimestampMS, m.cfg.Display.TimeFormat, layout.timeWidth, now),
 	)
-	cmdStyled := padRenderedCell(
-		renderedCmd,
-		layout.cmdWidth,
-		lipgloss.Width(cmd),
-		fullLineBg,
-		selBg,
-	)
+	cmdStyled := m.padRenderedCell(renderedCmd, layout.cmdWidth, lipgloss.Width(cmd), fullLineBg)
 
 	styledSep := layout.sep
 	if fullLineBg {
-		styledSep = lipgloss.NewStyle().Background(selBg).Render(layout.sep)
+		styledSep = m.styles.FullLineFill.Render(layout.sep)
 	}
 
 	if !layout.showDir {
@@ -608,67 +588,57 @@ func (m *Model) renderResultCommand(
 	matchInfo := m.cachedRenderMatchInfo(entryIdx, cmd)
 
 	fullLineBg := isSelected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
-	selBg := parseColor(m.cfg.Theme.SelectedBg)
 
 	cmd, matchInfo = collapseMultiline(cmd, matchInfo, m.cfg.Display.MultilineCollapse)
 	matchInfo = m.ensureRenderMatchRanges(cmd, matchInfo)
 	cmd, matchInfo = truncateWithRanges(cmd, matchInfo, layout.cmdWidth)
 
-	cmdStyle := m.styles.Cmd
-	if isSelected {
+	cmdStyle, matchStyle := m.styles.Cmd, m.styles.Match
+
+	switch {
+	case fullLineBg:
+		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
+	case isSelected:
 		cmdStyle = m.styles.SelectedCmd
 	}
 
-	if fullLineBg {
-		cmdStyle = cmdStyle.Background(selBg)
-	}
-
-	matchStyle := m.styles.Match
-	if fullLineBg && m.cfg.Theme.MatchBg == "" {
-		matchStyle = matchStyle.Background(selBg)
-	}
-
-	var renderedCmd string
-	if matchInfo != nil && len(matchInfo.MatchedRanges) > 0 && m.input.Value() != "" {
-		renderedCmd = m.highlightMatches(cmd, matchInfo.MatchedRanges, cmdStyle, matchStyle)
-	} else {
-		renderedCmd = cmdStyle.Render(cmd)
-	}
-
-	return cmd, renderedCmd
+	return cmd, m.renderHighlightedCommand(cmd, matchInfo, cmdStyle, matchStyle)
 }
 
-func (m *Model) resultMetaStyles(
-	exitCode int,
-	fullLineBg bool,
-	selBg lipgloss.TerminalColor,
-) (lipgloss.Style, lipgloss.Style) {
-	exitStyle := m.styles.ExitOk
-	if exitCode != 0 {
-		exitStyle = m.styles.ExitFail
+func (m *Model) renderHighlightedCommand(
+	cmd string,
+	matchInfo *match.Match,
+	cmdStyle lipgloss.Style,
+	matchStyle lipgloss.Style,
+) string {
+	if matchInfo != nil && len(matchInfo.MatchedRanges) > 0 && m.input.Value() != "" {
+		return m.highlightMatches(cmd, matchInfo.MatchedRanges, cmdStyle, matchStyle)
 	}
 
-	metaStyle := m.styles.Meta
+	return cmdStyle.Render(cmd)
+}
 
-	if fullLineBg {
-		exitStyle = exitStyle.Background(selBg)
-		metaStyle = metaStyle.Background(selBg)
+func (m *Model) resultMetaStyles(exitCode int, fullLineBg bool) (lipgloss.Style, lipgloss.Style) {
+	switch {
+	case fullLineBg && exitCode != 0:
+		return m.styles.ExitFailFullLine, m.styles.MetaFullLine
+	case fullLineBg:
+		return m.styles.ExitOkFullLine, m.styles.MetaFullLine
+	case exitCode != 0:
+		return m.styles.ExitFail, m.styles.Meta
+	default:
+		return m.styles.ExitOk, m.styles.Meta
 	}
-
-	return exitStyle, metaStyle
 }
 
 func (m *Model) renderSelectedResultLine(line string, layout resultLayout) string {
 	fullLineBg := config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
-	selBg := parseColor(m.cfg.Theme.SelectedBg)
-	prefix := m.renderSelectionPrefix(layout, fullLineBg, selBg)
+	prefix := m.renderSelectionPrefix(layout, fullLineBg)
 
 	fullLine := prefix + line
 	if fullLineBg {
 		if lineWidth := lipgloss.Width(fullLine); lineWidth < layout.width {
-			fullLine += lipgloss.NewStyle().
-				Background(selBg).
-				Render(strings.Repeat(" ", layout.width-lineWidth))
+			fullLine += m.styles.FullLineFill.Render(strings.Repeat(" ", layout.width-lineWidth))
 		}
 	}
 
@@ -732,7 +702,6 @@ func (m *Model) renderExpandedFirstLineAt(
 	entry *history.ScoredEntry,
 	layout resultLayout,
 	fullLineBg bool,
-	selBg lipgloss.TerminalColor,
 	cmdLine string,
 	now time.Time,
 ) string {
@@ -740,24 +709,13 @@ func (m *Model) renderExpandedFirstLineAt(
 	matchInfo = m.ensureRenderMatchRanges(cmdLine, matchInfo)
 	cmdLine, matchInfo = truncateWithRanges(cmdLine, matchInfo, layout.cmdWidth)
 
-	cmdStyle := m.styles.SelectedCmd
+	cmdStyle, matchStyle := m.styles.SelectedCmd, m.styles.Match
 	if fullLineBg {
-		cmdStyle = cmdStyle.Background(selBg)
+		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
 	}
 
-	matchStyle := m.styles.Match
-	if fullLineBg && m.cfg.Theme.MatchBg == "" {
-		matchStyle = matchStyle.Background(selBg)
-	}
-
-	var renderedCmd string
-	if matchInfo != nil && len(matchInfo.MatchedRanges) > 0 && m.input.Value() != "" {
-		renderedCmd = m.highlightMatches(cmdLine, matchInfo.MatchedRanges, cmdStyle, matchStyle)
-	} else {
-		renderedCmd = cmdStyle.Render(cmdLine)
-	}
-
-	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg, selBg)
+	renderedCmd := m.renderHighlightedCommand(cmdLine, matchInfo, cmdStyle, matchStyle)
+	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg)
 
 	exitStyled := exitStyle.Render(formatExit(entry.Entry.ExitCode, layout.exitWidth))
 	durStyled := metaStyle.Render(
@@ -766,17 +724,16 @@ func (m *Model) renderExpandedFirstLineAt(
 	timeStyled := metaStyle.Render(
 		formatWhenAt(entry.Entry.TimestampMS, m.cfg.Display.TimeFormat, layout.timeWidth, now),
 	)
-	cmdStyled := padRenderedCell(
+	cmdStyled := m.padRenderedCell(
 		renderedCmd,
 		layout.cmdWidth,
 		lipgloss.Width(cmdLine),
 		fullLineBg,
-		selBg,
 	)
 
 	styledSep := layout.sep
 	if fullLineBg {
-		styledSep = lipgloss.NewStyle().Background(selBg).Render(layout.sep)
+		styledSep = m.styles.FullLineFill.Render(layout.sep)
 	}
 
 	var line string
@@ -794,7 +751,7 @@ func (m *Model) renderExpandedFirstLineAt(
 		line = exitStyled + styledSep + durStyled + styledSep + timeStyled + styledSep + cmdStyled
 	}
 
-	prefix := m.renderSelectionPrefix(layout, fullLineBg, selBg)
+	prefix := m.renderSelectionPrefix(layout, fullLineBg)
 
 	return prefix + line
 }
@@ -802,12 +759,11 @@ func (m *Model) renderExpandedFirstLineAt(
 func (m *Model) renderExpandedContinuationLine(
 	layout resultLayout,
 	fullLineBg bool,
-	selBg lipgloss.TerminalColor,
 	cmdLine string,
 ) string {
 	cmdStyle := m.styles.SelectedCmd
 	if fullLineBg {
-		cmdStyle = cmdStyle.Background(selBg)
+		cmdStyle = m.styles.SelectedCmdFullLine
 	}
 
 	renderedCmd := cmdStyle.Render(cmdLine)
@@ -823,28 +779,22 @@ func (m *Model) renderExpandedContinuationLine(
 	}
 
 	padding := strings.Repeat(" ", metaWidth)
-	cmdStyled := padRenderedCell(
+	cmdStyled := m.padRenderedCell(
 		renderedCmd,
 		layout.cmdWidth,
 		lipgloss.Width(cmdLine),
 		fullLineBg,
-		selBg,
 	)
 	lineContent := continuationChar + padding + cmdStyled
 
 	if fullLineBg {
-		return lipgloss.NewStyle().Background(selBg).Render(lineContent)
+		return m.styles.FullLineFill.Render(lineContent)
 	}
 
 	return lineContent
 }
 
-func (m *Model) padLine(
-	line string,
-	width int,
-	fullLineBg bool,
-	selBg lipgloss.TerminalColor,
-) string {
+func (m *Model) padLine(line string, width int, fullLineBg bool) string {
 	lineWidth := lipgloss.Width(line)
 	if lineWidth >= width {
 		return line
@@ -852,18 +802,17 @@ func (m *Model) padLine(
 
 	padding := strings.Repeat(" ", width-lineWidth)
 	if fullLineBg {
-		return line + lipgloss.NewStyle().Background(selBg).Render(padding)
+		return line + m.styles.FullLineFill.Render(padding)
 	}
 
 	return line + padding
 }
 
-func padRenderedCell(
+func (m *Model) padRenderedCell(
 	rendered string,
 	width int,
 	visibleWidth int,
 	fullLineBg bool,
-	bg lipgloss.TerminalColor,
 ) string {
 	padding := width - visibleWidth
 	if padding <= 0 {
@@ -872,7 +821,7 @@ func padRenderedCell(
 
 	spaces := strings.Repeat(" ", padding)
 	if fullLineBg {
-		spaces = lipgloss.NewStyle().Background(bg).Render(spaces)
+		spaces = m.styles.FullLineFill.Render(spaces)
 	}
 
 	return rendered + spaces
@@ -904,7 +853,6 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 
 	entry := m.displayEntries[entryIdx]
 	fullLineBg := config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
-	selBg := parseColor(m.cfg.Theme.SelectedBg)
 
 	var cmdLines []string
 	if maxLines > 0 {
@@ -923,12 +871,12 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 
 		var line string
 		if i == 0 {
-			line = m.renderExpandedFirstLineAt(&entry, layout, fullLineBg, selBg, cmdLine, now)
+			line = m.renderExpandedFirstLineAt(&entry, layout, fullLineBg, cmdLine, now)
 		} else {
-			line = m.renderExpandedContinuationLine(layout, fullLineBg, selBg, cmdLine)
+			line = m.renderExpandedContinuationLine(layout, fullLineBg, cmdLine)
 		}
 
-		result = append(result, m.padLine(line, layout.width, fullLineBg, selBg))
+		result = append(result, m.padLine(line, layout.width, fullLineBg))
 	}
 
 	return result
@@ -985,11 +933,10 @@ func (m *Model) renderFooterLeft() string {
 
 func (m *Model) renderFooterShortcut(shortcut footerShortcut) string {
 	if shortcut.action != footerShortcutNone && shortcut.action == m.hoverFooterAction {
-		hover := lipgloss.NewStyle().Background(lipgloss.Color("240"))
-		key := m.styles.HelpKey.Background(lipgloss.Color("240")).Render(shortcut.key)
-		desc := m.styles.HelpDesc.Background(lipgloss.Color("240")).Render(shortcut.desc)
+		key := m.styles.HelpKeyHover.Render(shortcut.key)
+		desc := m.styles.HelpDescHover.Render(shortcut.desc)
 
-		return key + hover.Render(" ") + desc
+		return key + m.styles.FooterHover.Render(" ") + desc
 	}
 
 	key := m.styles.HelpKey.Render(shortcut.key)
@@ -1044,10 +991,7 @@ func (m *Model) renderPreviewPane() string {
 
 	cmd := m.displayEntries[m.cursor].Entry.Command
 
-	headerStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("245")).
-		Bold(true)
-	header := headerStyle.Render("─ Preview ─")
+	header := m.styles.PreviewHeader.Render("─ Preview ─")
 	headerLine := header + strings.Repeat("─", max(width-lipgloss.Width(header), 0))
 
 	cmd = strings.ReplaceAll(cmd, "\t", "    ")

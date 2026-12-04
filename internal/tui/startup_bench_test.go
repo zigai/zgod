@@ -2,11 +2,13 @@ package tui
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"testing"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
+	"github.com/zigai/zgod/internal/history"
 )
 
 func BenchmarkNewModelConstructor(b *testing.B) {
@@ -102,4 +104,106 @@ func BenchmarkInitialHistoryLoadAndRender(b *testing.B) {
 			b.Fatal("no entries loaded")
 		}
 	}
+}
+
+func BenchmarkModelView(b *testing.B) {
+	for _, showDir := range []bool{false, true} {
+		b.Run(fmt.Sprintf("uncached/showDir=%t", showDir), func(b *testing.B) {
+			m := benchmarkViewModel(showDir, "git")
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				m.lineCache = nil
+				m.resultsCache = cachedResultsBlock{}
+				m.headerCache = cachedResultsHeader{}
+				m.indicatorCache = indicatorCache{}
+				m.footerCache = footerCache{}
+
+				if len(m.View()) == 0 {
+					b.Fatal("View() returned empty")
+				}
+			}
+		})
+	}
+
+	b.Run("navigate", func(b *testing.B) {
+		m := benchmarkViewModel(true, "git")
+		delta := 1
+
+		b.ReportAllocs()
+
+		for b.Loop() {
+			if m.cursor >= m.height-2 {
+				delta = -1
+			} else if m.cursor == 0 {
+				delta = 1
+			}
+
+			m.moveCursor(delta)
+
+			if len(m.View()) == 0 {
+				b.Fatal("View() returned empty")
+			}
+		}
+	})
+}
+
+func BenchmarkSortScoredEntriesByHistoryDate(b *testing.B) {
+	rng := rand.New(rand.NewPCG(1, 2))
+
+	source := make([]history.ScoredEntry, 5_000)
+	for i := range source {
+		source[i] = history.ScoredEntry{
+			Entry: db.HistoryEntry{
+				ID:          int64(i + 1),
+				TimestampMS: rng.Int64N(1_000),
+				Command:     fmt.Sprintf("command %d", i),
+			},
+		}
+	}
+
+	entries := make([]history.ScoredEntry, len(source))
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		copy(entries, source)
+		sortScoredEntriesByHistoryDate(entries, historySortNewest)
+	}
+}
+
+func BenchmarkUpdateMatchesEmptyQuery(b *testing.B) {
+	m := benchmarkViewModel(false, "")
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		m.updateMatches()
+	}
+}
+
+func benchmarkViewModel(showDir bool, query string) *Model {
+	cfg := config.Default()
+	cfg.Display.ShowDirectory = showDir
+
+	m := NewModel(cfg, nil, "/repo/03", "/home/user", 30, false, query)
+	m.width = 140
+	m.terminalHeight = 40
+
+	entries := make([]db.HistoryEntry, 5_000)
+	for i := range entries {
+		entries[i] = db.HistoryEntry{
+			ID:          int64(i + 1),
+			TimestampMS: int64(1_700_000_000_000 - i*60_000),
+			DurationMS:  int64(i % 5_000),
+			ExitCode:    i % 3,
+			Command:     fmt.Sprintf("git commit -m 'update module %d' && go test ./...", i),
+			Directory:   fmt.Sprintf("/home/user/repo/%02d", i%25),
+		}
+	}
+
+	m.applyLoadedEntries(entries, nil, true)
+
+	return m
 }

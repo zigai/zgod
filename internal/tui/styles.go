@@ -6,6 +6,11 @@ import (
 	"github.com/zigai/zgod/internal/config"
 )
 
+const (
+	indicatorPillPaddingX = 1
+	footerHoverBg         = "240"
+)
+
 type Styles struct {
 	Prompt          lipgloss.Style
 	Match           lipgloss.Style
@@ -25,38 +30,41 @@ type Styles struct {
 	SelectionBar    lipgloss.Style
 	SelectedCmd     lipgloss.Style
 	Cmd             lipgloss.Style
+
+	FullLineFill         lipgloss.Style
+	ExitOkFullLine       lipgloss.Style
+	ExitFailFullLine     lipgloss.Style
+	MetaFullLine         lipgloss.Style
+	SelectedCmdFullLine  lipgloss.Style
+	MatchFullLine        lipgloss.Style
+	SelectionBarFullLine lipgloss.Style
+
+	IndicatorActive   lipgloss.Style
+	IndicatorInactive lipgloss.Style
+
+	FooterHover   lipgloss.Style
+	HelpKeyHover  lipgloss.Style
+	HelpDescHover lipgloss.Style
+	PreviewHeader lipgloss.Style
 }
 
 func NewStyles(theme config.ThemeConfig) Styles {
-	borderColor := parseColor(theme.BorderColor)
-	if theme.BorderColor == "" {
-		borderColor = parseColor(theme.ModeColor)
-		if theme.ModeColor == "" {
-			borderColor = lipgloss.Color("240")
-		}
-	}
+	matchStyle := newMatchStyle(theme)
+	selectionBarStyle := newSelectionBarStyle(theme)
+	selectedBg := parseColor(theme.SelectedBg)
+	hoverBg := lipgloss.Color(footerHoverBg)
 
-	matchStyle := lipgloss.NewStyle().Foreground(parseColor(theme.MatchColor))
-	if config.BoolDefault(theme.MatchBold, true) {
-		matchStyle = matchStyle.Bold(true)
-	}
+	exitOk := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true)
+	exitFail := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true)
+	meta := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	selectedCmd := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Bold(true)
+	helpKey := lipgloss.NewStyle().Foreground(lipgloss.Color("12")).Bold(true)
+	helpDesc := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 
-	if config.BoolDefault(theme.MatchUnderline, true) {
-		matchStyle = matchStyle.Underline(true)
+	matchFullLine := matchStyle
+	if theme.MatchBg == "" {
+		matchFullLine = matchStyle.Background(selectedBg)
 	}
-
-	if theme.MatchBg != "" {
-		matchStyle = matchStyle.Background(parseColor(theme.MatchBg))
-	}
-
-	barColor := theme.SelectionBarColor
-	if barColor == "" {
-		barColor = "14"
-	}
-
-	selectionBarStyle := lipgloss.NewStyle().
-		Foreground(parseColor(barColor)).
-		Bold(true)
 
 	return Styles{
 		Prompt: lipgloss.NewStyle().
@@ -79,7 +87,7 @@ func NewStyles(theme config.ThemeConfig) Styles {
 
 		Border: lipgloss.NewStyle().
 			BorderStyle(lipgloss.RoundedBorder()).
-			BorderForeground(borderColor),
+			BorderForeground(borderColor(theme)),
 
 		Title: lipgloss.NewStyle().
 			Foreground(parseColor(theme.PromptColor)).
@@ -87,56 +95,112 @@ func NewStyles(theme config.ThemeConfig) Styles {
 			Background(lipgloss.Color("236")).
 			Padding(0, 2),
 
-		HelpKey: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("12")).
-			Bold(true),
-
-		HelpDesc: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("245")),
+		HelpKey:  helpKey,
+		HelpDesc: helpDesc,
 
 		Dimmed: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("240")),
-		Meta: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("245")),
-		ExitOk: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("10")).
-			Bold(true),
-		ExitFail: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("9")).
-			Bold(true),
+		Meta:     meta,
+		ExitOk:   exitOk,
+		ExitFail: exitFail,
 		ColumnHeader: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("244")).
 			Bold(true),
 		ColumnHeaderBar: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("244")),
 		SelectionBar: selectionBarStyle,
-		SelectedCmd: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("15")).
-			Bold(true),
+		SelectedCmd:  selectedCmd,
 		Cmd: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("250")),
+
+		FullLineFill:         lipgloss.NewStyle().Background(selectedBg),
+		ExitOkFullLine:       exitOk.Background(selectedBg),
+		ExitFailFullLine:     exitFail.Background(selectedBg),
+		MetaFullLine:         meta.Background(selectedBg),
+		SelectedCmdFullLine:  selectedCmd.Background(selectedBg),
+		MatchFullLine:        matchFullLine,
+		SelectionBarFullLine: selectionBarStyle.Background(selectedBg),
+
+		IndicatorActive: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("0")).
+			Bold(true).
+			Padding(0, indicatorPillPaddingX),
+		IndicatorInactive: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("245")).
+			Background(lipgloss.Color("237")).
+			Padding(0, indicatorPillPaddingX),
+
+		FooterHover:   lipgloss.NewStyle().Background(hoverBg),
+		HelpKeyHover:  helpKey.Background(hoverBg),
+		HelpDescHover: helpDesc.Background(hoverBg),
+		PreviewHeader: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("245")).
+			Bold(true),
 	}
 }
 
+func borderColor(theme config.ThemeConfig) lipgloss.TerminalColor {
+	switch {
+	case theme.BorderColor != "":
+		return parseColor(theme.BorderColor)
+	case theme.ModeColor != "":
+		return parseColor(theme.ModeColor)
+	default:
+		return lipgloss.Color("240")
+	}
+}
+
+func newMatchStyle(theme config.ThemeConfig) lipgloss.Style {
+	style := lipgloss.NewStyle().Foreground(parseColor(theme.MatchColor))
+	if config.BoolDefault(theme.MatchBold, true) {
+		style = style.Bold(true)
+	}
+
+	if config.BoolDefault(theme.MatchUnderline, true) {
+		style = style.Underline(true)
+	}
+
+	if theme.MatchBg != "" {
+		style = style.Background(parseColor(theme.MatchBg))
+	}
+
+	return style
+}
+
+func newSelectionBarStyle(theme config.ThemeConfig) lipgloss.Style {
+	barColor := theme.SelectionBarColor
+	if barColor == "" {
+		barColor = "14"
+	}
+
+	return lipgloss.NewStyle().
+		Foreground(parseColor(barColor)).
+		Bold(true)
+}
+
 func parseColor(s string) lipgloss.TerminalColor {
-	if s == "" {
+	switch s {
+	case "":
 		return lipgloss.NoColor{}
+	case "black":
+		return lipgloss.Color("0")
+	case "red":
+		return lipgloss.Color("1")
+	case "green":
+		return lipgloss.Color("2")
+	case "yellow":
+		return lipgloss.Color("3")
+	case "blue":
+		return lipgloss.Color("4")
+	case "magenta":
+		return lipgloss.Color("5")
+	case "cyan":
+		return lipgloss.Color("6")
+	case "white":
+		return lipgloss.Color("7")
+	case "gray":
+		return lipgloss.Color("8")
+	default:
+		return lipgloss.Color(s)
 	}
-
-	names := map[string]string{
-		"black":   "0",
-		"red":     "1",
-		"green":   "2",
-		"yellow":  "3",
-		"blue":    "4",
-		"magenta": "5",
-		"cyan":    "6",
-		"white":   "7",
-		"gray":    "8",
-	}
-	if color, ok := names[s]; ok {
-		s = color
-	}
-
-	return lipgloss.Color(s)
 }

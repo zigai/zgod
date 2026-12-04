@@ -1,9 +1,9 @@
 package tui
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -14,8 +14,6 @@ import (
 	"github.com/zigai/zgod/internal/history"
 	"github.com/zigai/zgod/internal/match"
 )
-
-const modelRecencyIndexStep = 100
 
 const (
 	historySortOff historySortMode = iota
@@ -501,14 +499,18 @@ func (m *Model) updateEmptyQueryMatches(query string, cwdBonus int) {
 	opts := history.DefaultScoringOpts(m.cwd)
 	opts.CWDBonus = cwdBonus
 
-	scored := m.emptyQueryScoredEntries(opts)
-
-	partitionCWD := opts.CWD != "" && opts.CWDBonus > opts.RecencyBase
-	if !partitionCWD && opts.CWD != "" && opts.CWDBonus != 0 {
-		sort.Sort(history.ScoredEntriesByScore(scored))
+	matches := m.matchBuf[:0]
+	if cap(matches) < len(m.allEntries) {
+		matches = make([]match.Match, 0, len(m.allEntries))
 	}
 
-	m.displayEntries = scored
+	for i := range m.allEntries {
+		matches = append(matches, match.Match{Index: i, Score: 0, MatchedRanges: nil})
+	}
+
+	m.matchBuf = matches
+
+	m.displayEntries = history.ScoreAndSortInto(m.displayEntries, m.allEntries, matches, opts)
 	m.applyHistorySort()
 	m.cursor = 0
 	m.lineCache = nil
@@ -518,50 +520,6 @@ func (m *Model) updateEmptyQueryMatches(query string, cwdBonus int) {
 	m.lastQuery = query
 	m.lastMode = m.mode
 	m.lastEntryCount = len(m.candidates)
-}
-
-func (m *Model) emptyQueryScoredEntries(opts history.ScoringOpts) []history.ScoredEntry {
-	scored := m.displayEntries[:0]
-	if cap(scored) < len(m.allEntries) {
-		scored = make([]history.ScoredEntry, 0, len(m.allEntries))
-	}
-
-	scored = scored[:len(m.allEntries)]
-	partitionCWD := opts.CWD != "" && opts.CWDBonus > opts.RecencyBase
-	cwdWrite := 0
-	otherWrite := m.emptyQueryCWDPartitionStart(opts, partitionCWD)
-
-	for i, e := range m.allEntries {
-		scoredEntry := emptyQueryScoredEntry(e, i, opts)
-		switch {
-		case partitionCWD && e.Directory == opts.CWD:
-			scored[cwdWrite] = scoredEntry
-			cwdWrite++
-		case partitionCWD:
-			scored[otherWrite] = scoredEntry
-			otherWrite++
-		default:
-			scored[i] = scoredEntry
-		}
-	}
-
-	return scored
-}
-
-func (m *Model) emptyQueryCWDPartitionStart(opts history.ScoringOpts, partitionCWD bool) int {
-	if !partitionCWD {
-		return 0
-	}
-
-	count := 0
-
-	for _, e := range m.allEntries {
-		if e.Directory == opts.CWD {
-			count++
-		}
-	}
-
-	return count
 }
 
 func (m *Model) cycleHistorySort() {
@@ -593,52 +551,20 @@ func sortScoredEntriesByHistoryDate(entries []history.ScoredEntry, mode historyS
 	case historySortOff:
 		return
 	case historySortNewest:
-		sort.SliceStable(entries, func(i int, j int) bool {
-			return historyEntryNewer(entries[i].Entry, entries[j].Entry)
+		slices.SortStableFunc(entries, func(a history.ScoredEntry, b history.ScoredEntry) int {
+			return compareHistoryDate(b.Entry, a.Entry)
 		})
 	case historySortOldest:
-		sort.SliceStable(entries, func(i int, j int) bool {
-			return historyEntryOlder(entries[i].Entry, entries[j].Entry)
+		slices.SortStableFunc(entries, func(a history.ScoredEntry, b history.ScoredEntry) int {
+			return compareHistoryDate(a.Entry, b.Entry)
 		})
 	default:
 		return
 	}
 }
 
-func historyEntryNewer(a db.HistoryEntry, b db.HistoryEntry) bool {
-	if a.TimestampMS == b.TimestampMS {
-		return a.ID > b.ID
-	}
-
-	return a.TimestampMS > b.TimestampMS
-}
-
-func historyEntryOlder(a db.HistoryEntry, b db.HistoryEntry) bool {
-	if a.TimestampMS == b.TimestampMS {
-		return a.ID < b.ID
-	}
-
-	return a.TimestampMS < b.TimestampMS
-}
-
-func emptyQueryScoredEntry(
-	e db.HistoryEntry,
-	index int,
-	opts history.ScoringOpts,
-) history.ScoredEntry {
-	score := 0
-	if opts.CWD != "" && e.Directory == opts.CWD {
-		score += opts.CWDBonus
-	}
-
-	recency := max(opts.RecencyBase-(index/modelRecencyIndexStep), 0)
-	score += recency
-
-	return history.ScoredEntry{
-		Entry:      e,
-		MatchInfo:  match.Match{Index: index, Score: 0, MatchedRanges: nil},
-		FinalScore: score,
-	}
+func compareHistoryDate(a db.HistoryEntry, b db.HistoryEntry) int {
+	return cmp.Or(cmp.Compare(a.TimestampMS, b.TimestampMS), cmp.Compare(a.ID, b.ID))
 }
 
 func (m *Model) matchCandidates(query string) []match.Match {
