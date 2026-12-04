@@ -1,12 +1,14 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,10 +23,7 @@ import (
 	"pgregory.net/rapid"
 )
 
-var (
-	errRecordedCommandTimeout = errors.New("timed out waiting for recorded commands")
-	errPowerShellNotAvailable = errors.New("powershell not available")
-)
+var errPowerShellNotAvailable = errors.New("powershell not available")
 
 func captureShellArguments(arguments []string) {
 	file, err := os.OpenFile(
@@ -572,25 +571,39 @@ func installFakeZgod(t *testing.T, targetDir string) {
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "search" {
+		selected := os.Getenv("ZGOD_TEST_SELECTED")
+		if selected == "" {
+			selected = "Write-Output instant_ps_ran"
+		}
 		fmt.Println("execute")
-		fmt.Println("Write-Output instant_ps_ran")
+		fmt.Println(selected)
 		os.Exit(0)
 	}
 
 	if len(os.Args) > 1 && os.Args[1] == "record" {
-		captureFile := os.Getenv("ZGOD_CAPTURE_FILE")
-		if captureFile != "" {
-			f, err := os.OpenFile(captureFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-			if err == nil {
-				defer f.Close()
-				fmt.Fprintf(f, "%s\x00", strings.Join(os.Args[1:], " "))
-			}
+		command, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			os.Exit(80)
+		}
+		dir, err := os.MkdirTemp(os.Getenv("ZGOD_CAPTURE_DIR"), "tmp.")
+		if err != nil {
+			os.Exit(81)
+		}
+		args := strings.Join(os.Args[1:], "\x00") + "\x00"
+		if os.WriteFile(filepath.Join(dir, "args"), []byte(args), 0o644) != nil ||
+			os.WriteFile(filepath.Join(dir, "command"), command, 0o644) != nil {
+			os.Exit(82)
+		}
+		if os.Rename(dir, filepath.Join(filepath.Dir(dir), "record."+filepath.Base(dir))) != nil {
+			os.Exit(83)
 		}
 	}
 }
@@ -603,6 +616,129 @@ func main() {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building fake zgod binary: %v\n%s", err, out)
 	}
+}
+
+// recordCaptureScript stores each record call as its own directory so concurrent background
+// records never interleave.
+const recordCaptureScript = `#!/bin/sh
+[ "$1" = record ] || exit 0
+tmp=$(mktemp -d "$ZGOD_CAPTURE_DIR/tmp.XXXXXX") || exit 97
+for arg do printf '%s\0' "$arg"; done > "$tmp/args"
+cat > "$tmp/command"
+mv "$tmp" "$ZGOD_CAPTURE_DIR/record.${tmp##*/tmp.}"
+`
+
+type capturedRecord struct {
+	flags   map[string]string
+	command string
+}
+
+func installRecordCaptureScript(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := os.WriteFile(
+		filepath.Join(dir, "zgod"),
+		[]byte(recordCaptureScript),
+		0o755,
+	); err != nil {
+		t.Fatalf("WriteFile(zgod) error: %v", err)
+	}
+}
+
+func readCapturedRecords(t *testing.T, dir string) []capturedRecord {
+	t.Helper()
+
+	paths, err := filepath.Glob(filepath.Join(dir, "record.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	records := make([]capturedRecord, 0, len(paths))
+
+	for _, path := range paths {
+		args, err := os.ReadFile(filepath.Join(path, "args"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		command, err := os.ReadFile(filepath.Join(path, "command"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fields := strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00")
+		if len(fields) == 0 || fields[0] != "record" {
+			t.Fatalf("record arguments = %q", fields)
+		}
+
+		flags := map[string]string{}
+
+		for index := 1; index < len(fields); index++ {
+			if fields[index] == "--command-stdin" {
+				flags[fields[index]] = "true"
+				continue
+			}
+
+			if index+1 >= len(fields) {
+				t.Fatalf("flag %q has no value in %q", fields[index], fields)
+			}
+
+			flags[fields[index]] = fields[index+1]
+			index++
+		}
+
+		records = append(records, capturedRecord{flags: flags, command: string(command)})
+	}
+
+	return records
+}
+
+func waitForCapturedRecords(t *testing.T, dir string, count int) []capturedRecord {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		records := readCapturedRecords(t, dir)
+		if len(records) >= count || time.Now().After(deadline) {
+			if len(records) != count {
+				t.Fatalf("captured %d records, want %d: %+v", len(records), count, records)
+			}
+
+			return records
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func capturedRecordByCommand(
+	t *testing.T,
+	records []capturedRecord,
+	command string,
+) capturedRecord {
+	t.Helper()
+
+	for _, record := range records {
+		if record.command == command {
+			return record
+		}
+	}
+
+	t.Fatalf("no record for command %q in %+v", command, records)
+
+	return capturedRecord{}
+}
+
+func capturedInt(t *testing.T, record capturedRecord, flag string) int64 {
+	t.Helper()
+
+	value, err := strconv.ParseInt(record.flags[flag], 10, 64)
+	if err != nil {
+		t.Fatalf("record %q flag %s = %q: %v", record.command, flag, record.flags[flag], err)
+	}
+
+	return value
 }
 
 func TestInitScriptCommandGuardsPreventLaunchWhenExecutableMissing(t *testing.T) {
@@ -678,7 +814,8 @@ func testInitScriptGuardsZsh(t *testing.T) {
 		ctx,
 		"zsh",
 		"-c",
-		"source $ZDOTDIR/.zshrc; preexec 'echo hi'; precmd",
+		"source $ZDOTDIR/.zshrc; for hook in $preexec_functions; do $hook 'echo hi'; done; "+
+			"for hook in $precmd_functions; do $hook; done",
 	)
 	cmd.Dir = tempDir
 	cmd.Env = []string{
@@ -780,25 +917,24 @@ __zgod_postexec
 	}
 }
 
-func TestZshInitScriptPreservesExistingHooksAndRecordsCommands(t *testing.T) {
+type zshSessionResult struct {
+	records []capturedRecord
+	userLog string
+}
+
+func runZshSession(t *testing.T, rc string, input string, records int) zshSessionResult {
+	t.Helper()
+
 	if _, err := exec.LookPath("zsh"); err != nil {
 		t.Skip("zsh not available")
 	}
 
 	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
-	userLogPath := filepath.Join(tempDir, "user.log")
-	rcPath := filepath.Join(tempDir, ".zshrc")
-	fakeZgodPath := filepath.Join(tempDir, "zgod")
+	captureDir := filepath.Join(tempDir, "captures")
+	installRecordCaptureScript(t, tempDir)
 
-	fakeZgod := `#!/bin/sh
-if [ "$1" = "record" ]; then
-    printf '%s\n' "$*" >> "$ZGOD_CAPTURE_FILE"
-    exit 0
-fi
-`
-	if err := os.WriteFile(fakeZgodPath, []byte(fakeZgod), 0o755); err != nil {
-		t.Fatalf("WriteFile(zgod) error: %v", err)
+	if err := os.Mkdir(captureDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	initScript, err := InitScript(Zsh, InitOptions{BinPath: "zgod"})
@@ -806,22 +942,28 @@ fi
 		t.Fatalf("InitScript(Zsh) error: %v", err)
 	}
 
-	if err := os.WriteFile(rcPath, []byte(initScript), 0o644); err != nil {
-		t.Fatalf("WriteFile(.zshrc) error: %v", err)
+	if err := os.WriteFile(
+		filepath.Join(tempDir, "zgod-init.zsh"),
+		[]byte(initScript),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := os.WriteFile(
+		filepath.Join(tempDir, "rc.zsh"),
+		[]byte("PS1=''\n"+rc),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cmdScript := fmt.Sprintf(`
-preexec() { echo "user_preexec:$1" >> %q; }
-precmd() { echo "user_precmd" >> %q; }
-source "$ZDOTDIR/.zshrc"
-preexec "git commit -m test"
-precmd
-`, userLogPath, userLogPath)
-
-	cmd := exec.CommandContext(ctx, "zsh", "-c", cmdScript)
+	// An interactive zsh runs the real preexec and precmd hook dispatch for each line.
+	// +Z disables ZLE so piped stdin is read even when the test runner has a controlling tty.
+	cmd := exec.CommandContext(ctx, "zsh", "-f", "-i", "+Z")
 	cmd.Dir = tempDir
 	cmd.Env = append(
 		os.Environ(),
@@ -829,54 +971,133 @@ precmd
 		"ZDOTDIR="+tempDir,
 		"PATH="+tempDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TERM=dumb",
-		"ZGOD_CAPTURE_FILE="+capturePath,
+		"ZGOD_CAPTURE_DIR="+captureDir,
 	)
+	cmd.Stdin = strings.NewReader("source rc.zsh\n" + input + "\nexit 0\n")
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("zsh execution failed: %v\n%s", err, out)
 	}
 
-	userData, err := os.ReadFile(userLogPath)
-	if err != nil {
-		t.Fatalf("ReadFile(user.log) error: %v", err)
+	result := zshSessionResult{records: waitForCapturedRecords(t, captureDir, records)}
+
+	if data, err := os.ReadFile(filepath.Join(tempDir, "user.log")); err == nil {
+		result.userLog = string(data)
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 
-	if !strings.Contains(string(userData), "user_preexec:git commit -m test") ||
-		!strings.Contains(string(userData), "user_precmd") {
-		t.Fatalf("user hooks not called as expected: %q", string(userData))
+	return result
+}
+
+func TestZshInitScriptPreservesExistingHooksAndRecordsCommands(t *testing.T) {
+	rc := `precmd() { true; print -r -- "early_precmd" >> user.log; }
+early_hook() { print -r -- "early_hook:$1" >> user.log; }
+preexec_functions+=(early_hook)
+source ./zgod-init.zsh
+preexec() { print -r -- "late_preexec:$1" >> user.log; }
+late_hook() { print -r -- "late_hook:$?" >> user.log; }
+precmd_functions+=(late_hook)
+`
+
+	result := runZshSession(t, rc, "git commit -m test 2>/dev/null\n(exit 7)", 2)
+
+	for _, want := range []string{
+		"early_precmd",
+		"early_hook:git commit -m test 2>/dev/null",
+		"late_preexec:(exit 7)",
+		"late_hook:7",
+	} {
+		if !strings.Contains(result.userLog, want) {
+			t.Fatalf("user hooks log = %q, want %q", result.userLog, want)
+		}
 	}
 
-	captureData, err := os.ReadFile(capturePath)
-	if err != nil {
-		t.Fatalf("ReadFile(capture.log) error: %v", err)
+	if got := capturedRecordByCommand(t, result.records, "(exit 7)").flags["--exit-code"]; got != "7" {
+		t.Fatalf("exit code = %q, want 7", got)
 	}
 
-	capStr := string(captureData)
-	if !strings.Contains(capStr, "--command git commit -m test") ||
-		!strings.Contains(capStr, "--exit-code 0") {
-		t.Fatalf("recorded output = %q, want command and exit-code", capStr)
+	git := capturedRecordByCommand(t, result.records, "git commit -m test 2>/dev/null")
+	if git.flags["--exit-code"] == "0" {
+		t.Fatalf("failed git command recorded with exit code 0")
 	}
 }
 
-func TestFishInitScriptRecordsCommands(t *testing.T) {
+func TestZshInitScriptRecordsExactCommandThroughStdin(t *testing.T) {
+	large := ": " + strings.Repeat("x", 200_000)
+	multiline := "if true; then\n  print -r -- '$HOME \\n'\nfi"
+
+	result := runZshSession(
+		t,
+		"source ./zgod-init.zsh\n",
+		" -leading-space 2>/dev/null\n"+large+"\n"+multiline,
+		3,
+	)
+
+	for _, command := range []string{" -leading-space 2>/dev/null", large, multiline} {
+		record := capturedRecordByCommand(t, result.records, command)
+		if record.flags["--command-stdin"] != "true" || record.flags["--command"] != "" {
+			t.Fatalf("record flags = %v, want command passed through stdin", record.flags)
+		}
+	}
+}
+
+func TestZshInitScriptRecordsShellMeasuredDuration(t *testing.T) {
+	before := time.Now().UnixMilli()
+	result := runZshSession(t, "source ./zgod-init.zsh\n", "sleep 0.3", 1)
+	after := time.Now().UnixMilli()
+
+	record := result.records[0]
+
+	start := capturedInt(t, record, "--ts")
+	if start < before || start > after {
+		t.Fatalf("start = %d, want within [%d, %d]", start, before, after)
+	}
+
+	if duration := capturedInt(t, record, "--duration"); duration < 300 || duration > after-start {
+		t.Fatalf("duration = %d, want between 300 and %d", duration, after-start)
+	}
+}
+
+func TestZshInitScriptReSourcingKeepsSessionAndSingleHooks(t *testing.T) {
+	result := runZshSession(
+		t,
+		"source ./zgod-init.zsh\n",
+		"echo one\nsource ./zgod-init.zsh\necho two",
+		3,
+	)
+
+	session := capturedRecordByCommand(t, result.records, "echo one").flags["--session"]
+	if session == "" {
+		t.Fatal("first command has no session")
+	}
+
+	for _, command := range []string{"source ./zgod-init.zsh", "echo two"} {
+		if got := capturedRecordByCommand(t, result.records, command).flags["--session"]; got != session {
+			t.Fatalf("%q session = %q, want %q", command, got, session)
+		}
+	}
+}
+
+type fishRunOptions struct {
+	args   []string
+	script string
+}
+
+func runFishRecording(t *testing.T, opts fishRunOptions, records int) []capturedRecord {
+	t.Helper()
+
 	if _, err := exec.LookPath("fish"); err != nil {
 		t.Skip("fish not available")
 	}
 
 	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
-	initPath := filepath.Join(tempDir, "init.fish")
-	fakeZgodPath := filepath.Join(tempDir, "zgod")
+	captureDir := filepath.Join(tempDir, "captures")
+	installRecordCaptureScript(t, tempDir)
 
-	fakeZgod := `#!/bin/sh
-if [ "$1" = "record" ]; then
-    printf '%s\n' "$*" >> "$ZGOD_CAPTURE_FILE"
-    exit 0
-fi
-`
-	if err := os.WriteFile(fakeZgodPath, []byte(fakeZgod), 0o755); err != nil {
-		t.Fatalf("WriteFile(zgod) error: %v", err)
+	if err := os.Mkdir(captureDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	initScript, err := InitScript(Fish, InitOptions{BinPath: "zgod"})
@@ -884,26 +1105,27 @@ fi
 		t.Fatalf("InitScript(Fish) error: %v", err)
 	}
 
-	if err := os.WriteFile(initPath, []byte(initScript), 0o644); err != nil {
-		t.Fatalf("WriteFile(init.fish) error: %v", err)
+	if err := os.WriteFile(
+		filepath.Join(tempDir, "init.fish"),
+		[]byte(initScript),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(
-		ctx,
-		"fish",
-		"-c",
-		"source "+initPath+"; __zgod_preexec 'echo fish_test'; __zgod_postexec",
-	)
+	// --no-config would imply private mode, so isolate configuration through the environment.
+	cmd := exec.CommandContext(ctx, "fish", append(opts.args, "-c", opts.script)...)
 	cmd.Dir = tempDir
 	cmd.Env = append(
 		os.Environ(),
 		"HOME="+tempDir,
+		"XDG_CONFIG_HOME="+tempDir,
 		"PATH="+tempDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TERM=dumb",
-		"ZGOD_CAPTURE_FILE="+capturePath,
+		"ZGOD_CAPTURE_DIR="+captureDir,
 	)
 
 	out, err := cmd.CombinedOutput()
@@ -911,15 +1133,109 @@ fi
 		t.Fatalf("fish execution failed: %v\n%s", err, out)
 	}
 
-	captureData, err := os.ReadFile(capturePath)
-	if err != nil {
-		t.Fatalf("ReadFile(capture.log) error: %v", err)
+	if len(out) != 0 {
+		t.Fatalf("fish printed unexpected output: %s", out)
 	}
 
-	capStr := string(captureData)
-	if !strings.Contains(capStr, "--command echo fish_test") ||
-		!strings.Contains(capStr, "--duration") {
-		t.Fatalf("recorded output = %q, want command and duration", capStr)
+	return waitForCapturedRecords(t, captureDir, records)
+}
+
+func TestFishInitScriptRecordsCommands(t *testing.T) {
+	large := strings.Repeat("y", 200_000)
+	multiline := "-dash first\n  'quoted' \\ $HOME"
+
+	records := runFishRecording(t, fishRunOptions{script: `
+source init.fish
+emit fish_preexec 'echo fish_test'
+false
+emit fish_postexec 'echo fish_test'
+set -l large (string repeat -n 200000 y)
+emit fish_preexec "$large"
+emit fish_postexec "$large"
+set -l multiline "-dash first
+  'quoted' \\ \$HOME"
+emit fish_preexec "$multiline"
+emit fish_postexec "$multiline"
+`}, 3)
+
+	record := capturedRecordByCommand(t, records, "echo fish_test")
+	if record.flags["--exit-code"] != "1" || record.flags["--command-stdin"] != "true" {
+		t.Fatalf("record flags = %v, want exit code 1 and stdin command", record.flags)
+	}
+
+	capturedRecordByCommand(t, records, large)
+	capturedRecordByCommand(t, records, multiline)
+}
+
+func TestFishInitScriptKeepsMillisecondStartOrder(t *testing.T) {
+	before := time.Now().UnixMilli()
+	records := runFishRecording(t, fishRunOptions{script: `
+source init.fish
+set -g CMD_DURATION 0
+emit fish_preexec first
+emit fish_postexec first
+command sleep 0.05
+set -g CMD_DURATION 40
+emit fish_preexec second
+emit fish_postexec second
+`}, 2)
+	after := time.Now().UnixMilli()
+
+	first := capturedInt(t, capturedRecordByCommand(t, records, "first"), "--ts")
+	second := capturedInt(t, capturedRecordByCommand(t, records, "second"), "--ts")
+
+	if first < before-1000 || first > after {
+		t.Fatalf("first start = %d, want near [%d, %d]", first, before, after)
+	}
+
+	if second < first {
+		t.Fatalf("second start %d precedes first start %d", second, first)
+	}
+}
+
+func TestFishInitScriptDefaultsMissingDuration(t *testing.T) {
+	records := runFishRecording(t, fishRunOptions{script: `
+source init.fish
+set -e CMD_DURATION
+emit fish_preexec 'echo no-duration'
+emit fish_postexec 'echo no-duration'
+`}, 1)
+
+	if got := records[0].flags["--duration"]; got != "0" {
+		t.Fatalf("duration = %q, want 0", got)
+	}
+}
+
+func TestFishInitScriptSkipsPrivateMode(t *testing.T) {
+	records := runFishRecording(t, fishRunOptions{args: []string{"--private"}, script: `
+source init.fish
+emit fish_preexec 'echo private'
+emit fish_postexec 'echo private'
+set -e fish_private_mode
+emit fish_preexec 'echo public'
+emit fish_postexec 'echo public'
+`}, 1)
+
+	if records[0].command != "echo public" {
+		t.Fatalf("recorded %q, want only the public command", records[0].command)
+	}
+}
+
+func TestFishInitScriptReSourcingKeepsSession(t *testing.T) {
+	records := runFishRecording(t, fishRunOptions{script: `
+source init.fish
+emit fish_preexec one
+emit fish_postexec one
+source init.fish
+emit fish_preexec two
+emit fish_postexec two
+`}, 2)
+
+	one := capturedRecordByCommand(t, records, "one").flags["--session"]
+	two := capturedRecordByCommand(t, records, "two").flags["--session"]
+
+	if one == "" || one != two {
+		t.Fatalf("sessions = %q and %q, want the same session", one, two)
 	}
 }
 
@@ -989,39 +1305,162 @@ func TestInitScriptEscapesConfigPath(t *testing.T) {
 	}
 }
 
-func TestPowerShellInitScriptTracksPowerShellFailures(t *testing.T) {
+func runPowerShellRecording(t *testing.T, body string, records int) ([]capturedRecord, string) {
+	t.Helper()
+
 	psBin, err := findPowerShell()
 	if err != nil {
 		t.Skip("powershell not available")
 	}
 
 	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
+	captureDir := filepath.Join(tempDir, "captures")
 	installFakeZgod(t, tempDir)
+
+	if err := os.Mkdir(captureDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	initScript, err := InitScript(PowerShell, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
 
+	initPath := filepath.Join(tempDir, "zgod-init.ps1")
+	if err := os.WriteFile(initPath, []byte(initScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := strings.NewReplacer("$ZGOD_INIT", powerShellQuote(initPath), "$PWSH", powerShellQuote(psBin)).
+		Replace(body)
 	scriptContent := fmt.Sprintf(`
-$env:PATH = %q + [System.IO.Path]::PathSeparator + $env:PATH
-$env:ZGOD_CAPTURE_FILE = %q
+$env:PATH = %s + [System.IO.Path]::PathSeparator + $env:PATH
+$env:ZGOD_CAPTURE_DIR = %s
 %s
-__zgod_preexec "failing_cmd"
-& %q -NoProfile -NonInteractive -Command "exit 42"
-__zgod_postexec
-`, tempDir, capturePath, initScript, psBin)
+`, powerShellQuote(tempDir), powerShellQuote(captureDir), script)
 
 	output := runPowerShellScript(t, scriptContent)
 
-	recorded, err := waitForRecordedCommands(capturePath)
-	if err != nil {
-		t.Fatalf("waiting for recorded commands: %v\n%s", err, output)
+	return waitForCapturedRecords(t, captureDir, records), output
+}
+
+func TestPowerShellInitScriptTracksPowerShellFailures(t *testing.T) {
+	records, output := runPowerShellRecording(t, `
+. $ZGOD_INIT
+__zgod_preexec "native 42 first"
+& $PWSH -NoProfile -NonInteractive -Command "exit 42"
+__zgod_postexec
+__zgod_preexec "native 42 second"
+& $PWSH -NoProfile -NonInteractive -Command "exit 42"
+__zgod_postexec
+__zgod_preexec "native 130"
+& $PWSH -NoProfile -NonInteractive -Command "exit 130"
+__zgod_postexec
+__zgod_preexec "Get-Item missing"
+Get-Item -LiteralPath ([System.IO.Path]::Combine($PWD.Path, "missing")) -ErrorAction SilentlyContinue
+__zgod_postexec
+__zgod_preexec 'Write-Output "last=$LASTEXITCODE"'
+Write-Output "last=$LASTEXITCODE"
+__zgod_postexec
+`, 5)
+
+	for command, want := range map[string]string{
+		"native 42 first":                   "42",
+		"native 42 second":                  "42",
+		"native 130":                        "130",
+		"Get-Item missing":                  "1",
+		`Write-Output "last=$LASTEXITCODE"`: "0",
+	} {
+		if got := capturedRecordByCommand(t, records, command).flags["--exit-code"]; got != want {
+			t.Fatalf("%q exit code = %q, want %q", command, got, want)
+		}
 	}
 
-	if len(recorded) == 0 || !strings.Contains(recorded[0], "--exit-code 42") {
-		t.Fatalf("recorded output = %v, want --exit-code 42", recorded)
+	if !strings.Contains(output, "last=130") {
+		t.Fatalf("output %q does not show the untouched $LASTEXITCODE", output)
+	}
+}
+
+func TestPowerShellInitScriptRecordsExactCommandThroughStdin(t *testing.T) {
+	large := strings.Repeat("z", 200_000)
+	multiline := "Write-Output \"a b\" \\\\server\\share\\\n'ünï' -- zgod"
+
+	records, _ := runPowerShellRecording(t, `
+. $ZGOD_INIT
+__zgod_preexec ('z' * 200000)
+__zgod_postexec
+__zgod_preexec @'
+Write-Output "a b" \\server\share\
+'ünï' -- zgod
+'@
+__zgod_postexec
+__zgod_preexec "zgod stats"
+__zgod_postexec
+`, 3)
+
+	for _, command := range []string{large, multiline, "zgod stats"} {
+		record := capturedRecordByCommand(t, records, command)
+		if record.flags["--command-stdin"] != "true" || record.flags["--command"] != "" {
+			t.Fatalf("record flags = %v, want command passed through stdin", record.flags)
+		}
+	}
+}
+
+func TestPowerShellInitScriptRecordsMeasuredDuration(t *testing.T) {
+	before := time.Now().UnixMilli()
+	records, _ := runPowerShellRecording(t, `
+. $ZGOD_INIT
+__zgod_preexec "Start-Sleep"
+Start-Sleep -Milliseconds 300
+__zgod_postexec
+`, 1)
+	after := time.Now().UnixMilli()
+
+	start := capturedInt(t, records[0], "--ts")
+	if start < before || start > after {
+		t.Fatalf("start = %d, want within [%d, %d]", start, before, after)
+	}
+
+	if duration := capturedInt(
+		t,
+		records[0],
+		"--duration",
+	); duration < 300 ||
+		duration > after-start {
+		t.Fatalf("duration = %d, want between 300 and %d", duration, after-start)
+	}
+}
+
+const powerShellReadLineStubs = `
+function Get-Module {
+    param($Name)
+    if ($Name -eq "PSReadLine") { return [PSCustomObject]@{ Name = "PSReadLine" } }
+    return $null
+}
+function Set-PSReadLineKeyHandler { param($Chord, $ScriptBlock) }
+function Set-PSReadLineOption { param($AddToHistoryHandler) }
+`
+
+func TestPowerShellInitScriptReSourcingKeepsSessionAndPrompt(t *testing.T) {
+	records, output := runPowerShellRecording(t, powerShellReadLineStubs+`
+function prompt { "user-prompt success=$?" }
+. $ZGOD_INIT
+__zgod_preexec "first"
+__zgod_postexec
+. $ZGOD_INIT
+__zgod_preexec "Get-Item missing"
+Get-Item -LiteralPath ([System.IO.Path]::Combine($PWD.Path, "missing")) -ErrorAction SilentlyContinue
+prompt
+`, 2)
+
+	first := capturedRecordByCommand(t, records, "first").flags["--session"]
+	if second := capturedRecordByCommand(t, records, "Get-Item missing").flags["--session"]; first == "" ||
+		first != second {
+		t.Fatalf("sessions = %q and %q, want the same session", first, second)
+	}
+
+	if strings.TrimSpace(output) != "user-prompt success=False" {
+		t.Fatalf("prompt output = %q, want the original prompt once with the failed status", output)
 	}
 }
 
@@ -1035,108 +1474,29 @@ func testInstantExecutePathsBash(t *testing.T) {
 		t.Skip("bash not available")
 	}
 
-	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
-	captureDirPath := filepath.Join(tempDir, "capture-dir.log")
-	fakeZgodPath := filepath.Join(tempDir, "zgod")
-	rcPath := filepath.Join(tempDir, "bashrc")
+	result := runBashInitScript(t, bashCaptureOptions{
+		command:      "__zgod_search",
+		searchResult: "execute\necho instant_ran",
+	})
 
-	fakeZgod := `#!/usr/bin/env bash
-set -eu
-
-if [ "${1:-}" = "search" ]; then
-	printf 'execute\necho instant_ran'
-	exit 0
-fi
-
-if [ "${1:-}" = "record" ]; then
-	shift
-	record_command=""
-	record_directory=""
-	record_exit=0
-	while [ "$#" -gt 0 ]; do
-		case "$1" in
-			--command)
-				record_command=$2
-				shift 2
-				;;
-			--directory)
-				record_directory=$2
-				shift 2
-				;;
-			--exit-code)
-				record_exit=$2
-				shift 2
-				;;
-			*)
-				shift
-				;;
-		esac
-	done
-	printf '%s\0' "$record_command" >> "$ZGOD_CAPTURE_FILE"
-	printf '%s\0' "$record_directory" >> "$ZGOD_CAPTURE_DIRECTORY_FILE"
-	exit 0
-fi
-`
-	if err := os.WriteFile(fakeZgodPath, []byte(fakeZgod), 0o755); err != nil {
-		t.Fatalf("WriteFile error: %v", err)
+	if !strings.Contains(result.output, "instant_ran") {
+		t.Fatalf("output %q does not contain instant_ran", result.output)
 	}
 
-	initScript, err := InitScript(Bash, InitOptions{BinPath: "zgod"})
-	if err != nil {
-		t.Fatalf("InitScript error: %v", err)
-	}
-
-	rcContent := "PS1=''\n" + strings.ReplaceAll(initScript, "</dev/tty", "</dev/null")
-	if err := os.WriteFile(rcPath, []byte(rcContent), 0o644); err != nil {
-		t.Fatalf("WriteFile error: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--rcfile", rcPath, "-i")
-	cmd.Dir = tempDir
-	cmd.Env = append(
-		os.Environ(),
-		"HOME="+tempDir,
-		"PATH="+tempDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"TERM=dumb",
-		"ZGOD_CAPTURE_FILE="+capturePath,
-		"ZGOD_CAPTURE_DIRECTORY_FILE="+captureDirPath,
-	)
-	cmd.Stdin = strings.NewReader("__zgod_search\nexit 0\n")
-
-	output, runErr := cmd.CombinedOutput()
-	if runErr != nil {
-		t.Fatalf("running bash failed: %v\n%s", runErr, output)
-	}
-
-	if !strings.Contains(string(output), "instant_ran") {
-		t.Fatalf("output %q does not contain instant_ran", string(output))
-	}
-
-	recorded, err := waitForRecordedCommands(capturePath)
-	if err != nil {
-		t.Fatalf("waiting for recorded commands: %v\n%s", err, output)
-	}
-
-	if len(recorded) == 0 || recorded[0] != "echo instant_ran" {
-		t.Fatalf("recorded = %v, want ['echo instant_ran']", recorded)
+	if !slices.Equal(result.recorded, []string{"echo instant_ran"}) {
+		t.Fatalf("recorded = %q, want [\"echo instant_ran\"]", result.recorded)
 	}
 }
 
-func testInstantExecutePathsPowerShell(t *testing.T) {
+func powerShellReadLineAssembly(t *testing.T) string {
+	t.Helper()
+
 	psBin, err := findPowerShell()
 	if err != nil {
 		t.Skip("powershell not available")
 	}
 
-	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
-	installFakeZgod(t, tempDir)
-
-	assemblyPath := filepath.Join(tempDir, "psreadline-test.dll")
+	assemblyPath := filepath.Join(t.TempDir(), "psreadline-test.dll")
 	compileScript := fmt.Sprintf(`
 $source = @'
 namespace Microsoft.PowerShell {
@@ -1165,38 +1525,36 @@ Add-Type -TypeDefinition $source -OutputAssembly %s -ErrorAction Stop
 		t.Fatalf("compiling PowerShell test assembly: %v\n%s", compileErr, output)
 	}
 
-	initScript, err := InitScript(PowerShell, InitOptions{BinPath: "zgod"})
-	if err != nil {
-		t.Fatalf("InitScript error: %v", err)
-	}
-
-	scriptContent := fmt.Sprintf(`
-Add-Type -Path %s
-function Get-Module {
-    param($Name)
-    if ($Name -eq "PSReadLine") { return [PSCustomObject]@{ Name = "PSReadLine" } }
-    return $null
+	return "Add-Type -Path " + powerShellQuote(assemblyPath) + "\n"
 }
-function Set-PSReadLineKeyHandler { param($Chord, $ScriptBlock) }
-function Set-PSReadLineOption { param($AddToHistoryHandler) }
-$env:PATH = %q + [System.IO.Path]::PathSeparator + $env:PATH
-$env:ZGOD_CAPTURE_FILE = %q
-%s
-__zgod_search
-`, powerShellQuote(assemblyPath), tempDir, capturePath, initScript)
 
-	output := runPowerShellScript(t, scriptContent)
+func testInstantExecutePathsPowerShell(t *testing.T) {
+	stubs := powerShellReadLineAssembly(t) + powerShellReadLineStubs
+
+	records, output := runPowerShellRecording(t, stubs+`
+. $ZGOD_INIT
+__zgod_search
+`, 1)
 	if !strings.Contains(output, "instant_ps_ran") {
 		t.Fatalf("output %q does not contain instant_ps_ran", output)
 	}
 
-	recorded, err := waitForRecordedCommands(capturePath)
-	if err != nil {
-		t.Fatalf("waiting for recorded commands: %v\n%s", err, output)
+	if records[0].command != "Write-Output instant_ps_ran" ||
+		records[0].flags["--exit-code"] != "0" {
+		t.Fatalf("recorded = %+v, want successful Write-Output instant_ps_ran", records)
 	}
 
-	if len(recorded) == 0 || !strings.Contains(recorded[0], "Write-Output instant_ps_ran") {
-		t.Fatalf("recorded output = %v, want Write-Output instant_ps_ran", recorded)
+	failing, failingOutput := runPowerShellRecording(t, stubs+`
+$env:ZGOD_TEST_SELECTED = 'throw "instant failure"'
+. $ZGOD_INIT
+try { __zgod_search } catch { Write-Output "caught: $($_.Exception.Message)" }
+`, 1)
+	if !strings.Contains(failingOutput, "caught: instant failure") {
+		t.Fatalf("output %q does not surface the terminating error", failingOutput)
+	}
+
+	if failing[0].command != `throw "instant failure"` || failing[0].flags["--exit-code"] != "1" {
+		t.Fatalf("recorded = %+v, want the failed instant command with exit code 1", failing)
 	}
 }
 
@@ -1213,12 +1571,27 @@ func TestPowerShellInitScriptDoesNotCreateJobsPerCommand(t *testing.T) {
 	mustContain := []string{
 		"function __zgod_record_async",
 		"[System.Diagnostics.ProcessStartInfo]::new()",
-		"[void][System.Diagnostics.Process]::Start($psi)",
+		"[System.Diagnostics.Process]::Start($psi)",
 	}
 
 	for _, needle := range mustContain {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("InitScript(PowerShell) output doesn't contain %q", needle)
+		}
+	}
+}
+
+// Windows PowerShell 5.1 runs on .NET Framework, which lacks these .NET Core APIs; pwsh tests
+// cannot catch them.
+func TestPowerShellInitScriptAvoidsAPIsMissingFromWindowsPowerShell(t *testing.T) {
+	script, err := InitScript(PowerShell, InitOptions{})
+	if err != nil {
+		t.Fatalf("InitScript(PowerShell) error: %v", err)
+	}
+
+	for _, api := range []string{"UnixEpoch", ".ArgumentList"} {
+		if strings.Contains(script, api) {
+			t.Fatalf("InitScript(PowerShell) uses %s, which Windows PowerShell 5.1 lacks", api)
 		}
 	}
 }
@@ -1562,14 +1935,474 @@ func TestBashInitScriptDoesNotSkipUnderscoreCommands(t *testing.T) {
 	}
 }
 
+func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name          string
+		epochRealtime string
+		wantTS        string
+	}{
+		{name: "comma separator", epochRealtime: "1700000000,123456", wantTS: "1700000000123"},
+		{name: "dot separator", epochRealtime: "1700000000.123456", wantTS: "1700000000123"},
+		{name: "short fraction", epochRealtime: "1700000000,5", wantTS: "1700000000500"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Unsetting EPOCHREALTIME removes its special behavior so it can hold a fixed value.
+			result := runBashInitScript(t, bashCaptureOptions{
+				prelude: "unset EPOCHREALTIME; EPOCHREALTIME=" + tt.epochRealtime,
+				command: "true",
+			})
+
+			if len(result.records) != 1 {
+				t.Fatalf("records = %+v, want one", result.records)
+			}
+
+			if got := result.records[0]; got.ts != tt.wantTS || got.duration != "0" {
+				t.Fatalf("ts, duration = %q, %q, want %q, %q", got.ts, got.duration, tt.wantTS, "0")
+			}
+		})
+	}
+
+	t.Run("without EPOCHREALTIME", func(t *testing.T) {
+		result := runBashInitScript(t, bashCaptureOptions{
+			prelude: "unset EPOCHREALTIME",
+			command: "true",
+		})
+
+		if len(result.records) != 1 {
+			t.Fatalf("records = %+v, want one", result.records)
+		}
+
+		assertBashRecordNearNow(t, result.records[0])
+
+		if !strings.HasSuffix(result.records[0].ts, "000") {
+			t.Fatalf("ts = %q, want whole seconds in milliseconds", result.records[0].ts)
+		}
+	})
+
+	t.Run("comma decimal locale", func(t *testing.T) {
+		const locale = "sl_SI.UTF-8"
+
+		probe := exec.CommandContext(
+			t.Context(),
+			"bash",
+			"--noprofile",
+			"--norc",
+			"-c",
+			`printf '%s' "$EPOCHREALTIME"`,
+		)
+
+		probe.Env = append(os.Environ(), "LC_ALL="+locale)
+
+		output, err := probe.Output()
+		if err != nil || !strings.Contains(string(output), ",") {
+			t.Skipf("%s locale does not give a comma EPOCHREALTIME: %q", locale, output)
+		}
+
+		result := runBashInitScript(t, bashCaptureOptions{
+			env:     []string{"LC_ALL=" + locale},
+			command: "true",
+		})
+
+		if len(result.records) != 1 {
+			t.Fatalf("records = %+v, want one\n%s", result.records, result.output)
+		}
+
+		assertBashRecordNearNow(t, result.records[0])
+	})
+}
+
+func assertBashRecordNearNow(t *testing.T, record bashRecord) {
+	t.Helper()
+
+	ts, err := strconv.ParseInt(record.ts, 10, 64)
+	if err != nil {
+		t.Fatalf("ts = %q, want milliseconds: %v", record.ts, err)
+	}
+
+	if age := time.Since(time.UnixMilli(ts)); age < -time.Second || age > time.Minute {
+		t.Fatalf("ts = %q is %v away from now", record.ts, age)
+	}
+
+	if _, err := strconv.ParseUint(record.duration, 10, 64); err != nil {
+		t.Fatalf("duration = %q, want nonnegative milliseconds: %v", record.duration, err)
+	}
+}
+
+func TestBashInitScriptRecordsDurationAndExitCode(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	result := runBashInitScript(t, bashCaptureOptions{command: "sleep 0.3; false"})
+	if len(result.records) != 1 {
+		t.Fatalf("records = %+v, want one", result.records)
+	}
+
+	record := result.records[0]
+
+	duration, err := strconv.ParseInt(record.duration, 10, 64)
+	if err != nil {
+		t.Fatalf("duration = %q, want milliseconds: %v", record.duration, err)
+	}
+
+	if duration < 300 || duration > 3000 {
+		t.Fatalf("duration = %dms, want the 300ms the command ran", duration)
+	}
+
+	if record.exitCode != "1" {
+		t.Fatalf("exit code = %q, want %q", record.exitCode, "1")
+	}
+}
+
+func TestBashInitScriptPassesCommandsThroughStdin(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name    string
+		command string
+	}{
+		{name: "multiline", command: "echo 'first\nsecond' >/dev/null"},
+		{name: "special characters", command: `printf '%s %%s \\ "$HOME" * ;' >/dev/null`},
+		{name: "larger than one argument", command: ": " + strings.Repeat("x", 200*1024)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{command: tt.command})
+			if !slices.Equal(got, []string{tt.command}) {
+				t.Fatalf("recorded commands = %.200q, want %.200q", got, tt.command)
+			}
+		})
+	}
+}
+
+func TestBashInitScriptRecordsZgodCommands(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{
+		command: "zgod --version && echo ok\nzgod config show",
+	})
+
+	want := []string{"zgod --version && echo ok", "zgod config show"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("recorded commands = %q, want %q", got, want)
+	}
+}
+
+func TestBashInitScriptHistoryControl(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name    string
+		prelude string
+		command string
+		want    []string
+	}{
+		{
+			name:    "ignoredups repeated command",
+			prelude: "HISTCONTROL=ignoredups",
+			command: "echo dup\necho dup",
+			want:    []string{"echo dup", "echo dup"},
+		},
+		{
+			name:    "erasedups repeated command",
+			prelude: "HISTCONTROL=erasedups",
+			command: "echo dup\necho dup",
+			want:    []string{"echo dup", "echo dup"},
+		},
+		{
+			name:    "ignoreboth repeated pipeline",
+			prelude: "HISTCONTROL=ignoreboth",
+			command: "echo one | cat\necho one | cat",
+			want:    []string{"echo one | cat", "echo one | cat"},
+		},
+		{
+			name:    "ignoreboth leading space between duplicates",
+			prelude: "HISTCONTROL=ignoreboth",
+			command: "echo dup\n echo secret\necho dup",
+			want:    []string{"echo dup", "echo dup"},
+		},
+		{
+			name:    "ignorespace leading space with empty history",
+			prelude: "HISTCONTROL=ignorespace",
+			command: " echo secret\necho after",
+			want:    []string{"echo after"},
+		},
+		{
+			name:    "histignore",
+			prelude: "HISTIGNORE='echo ignored'",
+			command: "echo ignored\necho ignored",
+			want:    []string{"echo ignored", "echo ignored"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{
+				prelude: tt.prelude,
+				command: tt.command,
+			})
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("recorded commands = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBashInitScriptRecordsExecutedCommandWhenHistoryChanges(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name          string
+		prelude       string
+		promptCommand string
+		command       string
+		want          []string
+	}{
+		{
+			name:    "history disabled mid-session",
+			command: "echo one\nset +o history\necho two",
+			want:    []string{"echo one", "set +o history", "echo two"},
+		},
+		{
+			name:    "history -s",
+			command: "echo one\nhistory -s fake-entry\necho two",
+			want:    []string{"echo one", "history -s fake-entry", "echo two"},
+		},
+		{
+			name:    "history -d",
+			command: "echo one\nhistory -d -1\necho two",
+			want:    []string{"echo one", "history -d -1", "echo two"},
+		},
+		{
+			name:          "prompt command rereads history file",
+			prelude:       "HISTCONTROL=ignorespace",
+			promptCommand: "history -a; history -c; history -r",
+			command:       "printf 'other-terminal\\n' >> \"$HISTFILE\"\n echo secret\necho two",
+			want:          []string{`printf 'other-terminal\n' >> "$HISTFILE"`, "echo two"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{
+				prelude:       tt.prelude,
+				promptCommand: tt.promptCommand,
+				command:       tt.command,
+			})
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("recorded commands = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBashInitScriptExtractsModifiedHistoryLine(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	initScript, err := InitScript(Bash, InitOptions{})
+	if err != nil {
+		t.Fatalf("InitScript(Bash) error: %v", err)
+	}
+
+	tests := []struct {
+		line string
+		want string
+	}{
+		{line: "   12  echo plain", want: "echo plain"},
+		{line: "   12* echo modified", want: "echo modified"},
+		{line: "   12   echo private", want: " echo private"},
+		{line: "   12* echo 'multi\nline'", want: "echo 'multi\nline'"},
+	}
+
+	for _, tt := range tests {
+		cmd := exec.CommandContext(
+			t.Context(),
+			"bash", "--noprofile", "--norc", "-c",
+			`eval "$1" 2>/dev/null; __zgod_extract_history_command "$2"`,
+			"bash", initScript, tt.line,
+		)
+
+		output, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("extracting %q failed: %v", tt.line, err)
+		}
+
+		if string(output) != tt.want {
+			t.Fatalf("extracted %q from %q, want %q", output, tt.line, tt.want)
+		}
+	}
+}
+
+func TestBashInitScriptIgnoresStartupCommandsAfterInit(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{
+		files:    map[string]string{".bash_history": "echo from-old-session\n"},
+		postlude: "alias ll='ls -l'\necho rc-line >/dev/null",
+		command:  "echo real",
+	})
+
+	if !slices.Equal(got, []string{"echo real"}) {
+		t.Fatalf("recorded commands = %q, want [\"echo real\"]", got)
+	}
+}
+
+func TestBashInitScriptSurvivesResourcing(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	t.Run("keeps hooks and session", func(t *testing.T) {
+		result := runBashInitScript(t, bashCaptureOptions{
+			command: "echo one\nsource \"$HOME/bashrc\"\necho two",
+		})
+
+		want := []string{"echo one", `source "$HOME/bashrc"`, "echo two"}
+		if !slices.Equal(result.recorded, want) {
+			t.Fatalf("recorded commands = %q, want %q\n%s", result.recorded, want, result.output)
+		}
+
+		session := result.records[0].session
+		for _, record := range result.records {
+			if session == "" || record.session != session {
+				t.Fatalf("sessions differ across re-sourcing: %+v", result.records)
+			}
+		}
+	})
+
+	t.Run("runs original prompt command once per prompt", func(t *testing.T) {
+		result := runBashInitScript(t, bashCaptureOptions{
+			promptCommand: `printf 'seen\n' >> prompt-seen.log`,
+			command:       "echo one\nsource \"$HOME/bashrc\"\necho two",
+		})
+
+		data, err := os.ReadFile(filepath.Join(result.tempDir, "prompt-seen.log"))
+		if err != nil {
+			t.Fatalf("ReadFile error: %v\n%s", err, result.output)
+		}
+
+		if got := strings.Count(string(data), "seen\n"); got != 4 {
+			t.Fatalf("original prompt command ran %d times, want 4", got)
+		}
+	})
+}
+
+func TestBashInitScriptPreservesDebugTrapWithSingleQuotes(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	result := runBashInitScript(t, bashCaptureOptions{
+		prelude: `trap 'printf "%s\n" "it'\''s" >> debug-quote.log' DEBUG`,
+		command: "echo hi",
+	})
+
+	data, err := os.ReadFile(filepath.Join(result.tempDir, "debug-quote.log"))
+	if err != nil {
+		t.Fatalf("ReadFile error: %v\n%s", err, result.output)
+	}
+
+	if !strings.Contains(string(data), "it's\n") || strings.Contains(string(data), `\'`) {
+		t.Fatalf("debug log = %q, want lines of %q", data, "it's")
+	}
+}
+
+func TestBashInitScriptReplacesArrayPromptCommand(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	result := runBashInitScript(t, bashCaptureOptions{
+		prelude: `PROMPT_COMMAND=(':' 'printf "b\n" >> prompt-array.log')`,
+		command: "true",
+	})
+
+	data, err := os.ReadFile(filepath.Join(result.tempDir, "prompt-array.log"))
+	if err != nil {
+		t.Fatalf("ReadFile error: %v\n%s", err, result.output)
+	}
+
+	if got := strings.Count(string(data), "b\n"); got != 2 {
+		t.Fatalf("second PROMPT_COMMAND element ran %d times, want once per prompt (2)", got)
+	}
+}
+
+const bashFakeZgod = `#!/usr/bin/env bash
+set -eu
+
+case "${1:-}" in
+search)
+	printf '%s' "$ZGOD_SEARCH_RESULT"
+	;;
+record)
+	shift
+	ts="" duration="" exit_code="" directory="" session="" command_stdin=""
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--ts) ts=$2 ;;
+		--duration) duration=$2 ;;
+		--exit-code) exit_code=$2 ;;
+		--directory) directory=$2 ;;
+		--session) session=$2 ;;
+		--command-stdin)
+			command_stdin=1
+			shift
+			continue
+			;;
+		*) exit 2 ;;
+		esac
+		shift 2
+	done
+	[ -n "$command_stdin" ] || exit 2
+	command=$(cat; printf .)
+	record=$(mktemp "$ZGOD_CAPTURE_DIR/record.XXXXXX")
+	printf '%s\037%s\037%s\037%s\037%s\037%s' \
+		"$ts" "$duration" "$exit_code" "$session" "$directory" "${command%.}" >"$record"
+	;;
+esac
+`
+
 type bashCaptureOptions struct {
 	command       string
 	prelude       string
+	postlude      string
 	promptCommand string
+	searchResult  string
+	env           []string
+	files         map[string]string
 	executables   map[string]string
 }
 
+type bashRecord struct {
+	ts        string
+	duration  string
+	exitCode  string
+	session   string
+	directory string
+	command   string
+}
+
 type bashRunResult struct {
+	records      []bashRecord
 	recorded     []string
 	recordedDirs []string
 	tempDir      string
@@ -1602,48 +2435,26 @@ func runBashInitScript(t *testing.T, opts bashCaptureOptions) bashRunResult {
 	}
 
 	tempDir := t.TempDir()
-	capturePath := filepath.Join(tempDir, "capture.log")
-	captureDirPath := filepath.Join(tempDir, "capture-dir.log")
-	fakeZgodPath := filepath.Join(tempDir, "zgod")
+	captureDir := filepath.Join(tempDir, "records")
 	rcPath := filepath.Join(tempDir, "bashrc")
 
-	fakeZgod := `#!/usr/bin/env bash
-set -eu
-
-if [ "${1:-}" = "record" ]; then
-	shift
-	record_command=""
-	record_directory=""
-	while [ "$#" -gt 0 ]; do
-		case "$1" in
-			--command)
-				record_command=$2
-				shift 2
-				;;
-			--directory)
-				record_directory=$2
-				shift 2
-				;;
-			*)
-				shift
-				;;
-		esac
-	done
-	printf '%s\0' "$record_command" >> "$ZGOD_CAPTURE_FILE"
-	if [ -n "${ZGOD_CAPTURE_DIRECTORY_FILE:-}" ]; then
-		printf '%s\0' "$record_directory" >> "$ZGOD_CAPTURE_DIRECTORY_FILE"
-	fi
-	exit 0
-fi
-`
-
-	if err := os.WriteFile(fakeZgodPath, []byte(fakeZgod), 0o755); err != nil {
-		t.Fatalf("WriteFile(%q) error: %v", fakeZgodPath, err)
+	if err := os.Mkdir(captureDir, 0o755); err != nil {
+		t.Fatalf("Mkdir(%q) error: %v", captureDir, err)
 	}
 
-	for name, content := range opts.executables {
+	executables := map[string]string{"zgod": bashFakeZgod}
+	maps.Copy(executables, opts.executables)
+
+	for name, content := range executables {
 		path := filepath.Join(tempDir, name)
 		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", path, err)
+		}
+	}
+
+	for name, content := range opts.files {
+		path := filepath.Join(tempDir, name)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatalf("WriteFile(%q) error: %v", path, err)
 		}
 	}
@@ -1657,7 +2468,11 @@ fi
 		rcContent += fmt.Sprintf("PROMPT_COMMAND=%q\n", opts.promptCommand)
 	}
 
-	rcContent += initScript
+	rcContent += strings.ReplaceAll(initScript, "</dev/tty", "</dev/null")
+	if opts.postlude != "" {
+		rcContent += "\n" + opts.postlude + "\n"
+	}
+
 	if err := os.WriteFile(rcPath, []byte(rcContent), 0o644); err != nil {
 		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
 	}
@@ -1672,32 +2487,121 @@ fi
 		"HOME="+tempDir,
 		"PATH="+tempDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"TERM=dumb",
-		"ZGOD_CAPTURE_FILE="+capturePath,
-		"ZGOD_CAPTURE_DIRECTORY_FILE="+captureDirPath,
+		"ZGOD_CAPTURE_DIR="+captureDir,
+		"ZGOD_SEARCH_RESULT="+opts.searchResult,
 	)
+	cmd.Env = append(cmd.Env, opts.env...)
 	cmd.Stdin = strings.NewReader(opts.command + "\nexit 0\n")
+
+	recordersDone := startBashRecorderTracking(t, cmd, captureDir)
 
 	output, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		t.Fatalf("running bash failed: %v\n%s", runErr, output)
 	}
 
-	recorded, err := waitForRecordedCommands(capturePath)
-	if err != nil {
-		t.Fatalf("waiting for recorded command failed: %v\n%s", err, output)
+	recordersDone()
+
+	records := readBashRecords(t, captureDir)
+	result := bashRunResult{records: records, tempDir: tempDir, output: string(output)}
+
+	for _, record := range records {
+		result.recorded = append(result.recorded, record.command)
+		result.recordedDirs = append(result.recordedDirs, record.directory)
 	}
 
-	recordedDirs, err := waitForRecordedCommands(captureDirPath)
-	if err != nil {
-		t.Fatalf("waiting for recorded directories failed: %v\n%s", err, output)
+	return result
+}
+
+// startBashRecorderTracking returns a function that waits until the background
+// record processes spawned by the shell have exited.
+func startBashRecorderTracking(t *testing.T, cmd *exec.Cmd, captureDir string) func() {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		return func() { waitForStableBashRecords(t, captureDir) }
 	}
 
-	return bashRunResult{
-		recorded:     recorded,
-		recordedDirs: recordedDirs,
-		tempDir:      tempDir,
-		output:       string(output),
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe error: %v", err)
 	}
+
+	cmd.ExtraFiles = []*os.File{writer}
+
+	return func() {
+		_ = writer.Close()
+
+		defer func() { _ = reader.Close() }()
+
+		if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline error: %v", err)
+		}
+
+		// Every recorder inherits the pipe, so EOF means all of them have exited.
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			t.Fatalf("waiting for background recorders: %v", err)
+		}
+	}
+}
+
+func waitForStableBashRecords(t *testing.T, captureDir string) {
+	t.Helper()
+
+	previous := -1
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		entries, err := os.ReadDir(captureDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q) error: %v", captureDir, err)
+		}
+
+		if len(entries) == previous {
+			return
+		}
+
+		previous = len(entries)
+
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func readBashRecords(t *testing.T, dir string) []bashRecord {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q) error: %v", dir, err)
+	}
+
+	records := make([]bashRecord, 0, len(entries))
+
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", entry.Name(), err)
+		}
+
+		fields := strings.SplitN(string(data), "\x1f", 6)
+		if len(fields) != 6 {
+			t.Fatalf("malformed record %q", data)
+		}
+
+		records = append(records, bashRecord{
+			ts:        fields[0],
+			duration:  fields[1],
+			exitCode:  fields[2],
+			session:   fields[3],
+			directory: fields[4],
+			command:   fields[5],
+		})
+	}
+
+	slices.SortStableFunc(records, func(a, b bashRecord) int {
+		return cmp.Or(cmp.Compare(len(a.ts), len(b.ts)), strings.Compare(a.ts, b.ts))
+	})
+
+	return records
 }
 
 func bashWorkingDir(t *testing.T, dir string) string {
@@ -1733,23 +2637,4 @@ func setTestHome(t *testing.T, home string) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOMEDRIVE", "")
 	t.Setenv("HOMEPATH", "")
-}
-
-func waitForRecordedCommands(path string) ([]string, error) {
-	deadline := time.Now().Add(2 * time.Second)
-
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			if len(data) > 0 && data[len(data)-1] == 0 {
-				return strings.Split(string(data[:len(data)-1]), "\x00"), nil
-			}
-		} else if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("reading recorded commands from %q: %w", path, err)
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	return nil, fmt.Errorf("%w: %s", errRecordedCommandTimeout, path)
 }

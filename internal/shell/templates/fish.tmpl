@@ -5,9 +5,10 @@ set -gx ZGOD_CONFIG {{fishQuote .ConfigPath}}
 {{end}}
 
 set -g __zgod_bin {{fishQuote .BinPath}}
-set -g __zgod_session_id ""
-set -g __zgod_command ""
-set -g __zgod_start_dir ""
+for __zgod_var in __zgod_session_id __zgod_command __zgod_start_dir __zgod_last_ts_ms
+    set -q $__zgod_var; or set -g $__zgod_var ""
+end
+set -e __zgod_var
 
 function __zgod_has_command
     test -x "$__zgod_bin"; or type -q "$__zgod_bin"
@@ -16,16 +17,30 @@ end
 function __zgod_init
     if test -z "$__zgod_session_id"
         if test -r /proc/sys/kernel/random/uuid
-            set -g __zgod_session_id (cat /proc/sys/kernel/random/uuid)
-        else if type -q uuidgen
-            set -g __zgod_session_id (uuidgen)
+            set -g __zgod_session_id (command cat /proc/sys/kernel/random/uuid)
+        else if command -q uuidgen
+            set -g __zgod_session_id (command uuidgen)
         else
-            set -g __zgod_session_id "$fish_pid-"(date +%s)
+            set -g __zgod_session_id "$fish_pid-"(command date +%s)
         end
     end
 end
 
+function __zgod_get_time_ms
+    set -l now_ms (command date +%s%3N 2>/dev/null)
+    if not string match -qr '^[0-9]+$' -- "$now_ms"; and command -q gdate
+        set now_ms (command gdate +%s%3N 2>/dev/null)
+    end
+    if not string match -qr '^[0-9]+$' -- "$now_ms"
+        set now_ms (math (command date +%s) x 1000)
+    end
+    printf '%s' $now_ms
+end
+
 function __zgod_preexec --on-event fish_preexec
+    if set -q fish_private_mode
+        return
+    end
     __zgod_init
     set -g __zgod_command "$argv"
     set -g __zgod_start_dir "$PWD"
@@ -33,6 +48,9 @@ end
 
 function __zgod_postexec --on-event fish_postexec
     set -l exit_code $status
+    if set -q fish_private_mode
+        return
+    end
     if test -z "$__zgod_command"
         return
     end
@@ -42,21 +60,31 @@ function __zgod_postexec --on-event fish_postexec
         return
     end
 
-    # Fish provides $CMD_DURATION in ms - use it to compute start time
-    set -l now_ms (math (date +%s) x 1000)
-    set -l start_ms (math "$now_ms - $CMD_DURATION")
+    set -l duration "$CMD_DURATION"
+    if not string match -qr '^[0-9]+$' -- "$duration"
+        set duration 0
+    end
+    set -l start_ms (math --scale=0 (__zgod_get_time_ms) - $duration)
+    if test "$start_ms" -lt 0
+        set start_ms 0
+    end
+    # Without millisecond clock support, keep same-second commands in order.
+    if string match -qr '^[0-9]+$' -- "$__zgod_last_ts_ms"; and test "$start_ms" -lt "$__zgod_last_ts_ms"
+        set start_ms $__zgod_last_ts_ms
+    end
+    set -g __zgod_last_ts_ms $start_ms
 
-    command "$__zgod_bin" record \
+    printf '%s' "$__zgod_command" | command "$__zgod_bin" record \
         --ts "$start_ms" \
-        --duration "$CMD_DURATION" \
+        --duration "$duration" \
         --exit-code "$exit_code" \
-        --command "$__zgod_command" \
         --directory "$__zgod_start_dir" \
-        --session "$__zgod_session_id" &
+        --session "$__zgod_session_id" \
+        --command-stdin >/dev/null 2>&1 &
     set -l record_pid $last_pid
 
     if test (count $record_pid) -gt 0
-        disown $record_pid
+        disown $record_pid 2>/dev/null
     end
 
     set -g __zgod_command ""
@@ -70,13 +98,17 @@ function __zgod_search
     set -l result (command "$__zgod_bin" search --shell --height 15 --query "$(commandline)" </dev/tty | string collect -N)
     set -l rc $pipestatus[1]
     set -l parts (string split -m 1 \n -- "$result")
-    set -l action "$parts[1]"
-    set -l selected "$parts[2]"
+    set -l action ""
+    set -l selected ""
+    if test (count $parts) -ge 2
+        set action "$parts[1]"
+        set selected "$parts[2]"
+    end
     if test $rc -eq 0; and test "$action" = execute; and test -n "$selected"
-        commandline -r "$selected"
+        commandline -r -- "$selected"
         commandline -f execute
     else if test $rc -eq 0; and test "$action" = select; and test -n "$selected"
-        commandline -r "$selected"
+        commandline -r -- "$selected"
     end
     commandline -f repaint
 end

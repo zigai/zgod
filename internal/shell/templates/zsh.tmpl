@@ -7,10 +7,10 @@ export ZGOD_CONFIG={{zshQuote .ConfigPath}}
 zmodload zsh/datetime 2>/dev/null || true
 
 __zgod_bin={{zshQuote .BinPath}}
-__zgod_session_id=""
-__zgod_command=""
-__zgod_start_ms=""
-__zgod_start_dir=""
+typeset -g __zgod_session_id="${__zgod_session_id-}"
+typeset -g __zgod_command="${__zgod_command-}"
+typeset -g __zgod_start_ms="${__zgod_start_ms-}"
+typeset -g __zgod_start_dir="${__zgod_start_dir-}"
 
 __zgod_has_command() {
     emulate -L zsh
@@ -25,7 +25,7 @@ __zgod_init() {
         elif command -v uuidgen &>/dev/null; then
             __zgod_session_id=$(uuidgen)
         else
-            __zgod_session_id="$$-$(date +%s)"
+            __zgod_session_id="$$-$(command date +%s)"
         fi
     fi
 }
@@ -38,7 +38,7 @@ __zgod_get_time_ms() {
         frac="${frac}000"
         printf '%s%s' "$sec" "${frac:0:3}"
     else
-        printf '%s000' "$(date +%s)"
+        printf '%s000' "$(command date +%s)"
     fi
 }
 
@@ -69,12 +69,20 @@ __zgod_precmd() {
         return "$exit_code"
     fi
 
-    "$__zgod_bin" record \
-        --ts "$__zgod_start_ms" \
+    local cmd=$__zgod_command
+    local dir=${__zgod_start_dir:-$PWD}
+    local end_ms=$(__zgod_get_time_ms)
+    local start_ms=${__zgod_start_ms:-$end_ms}
+    local duration=$(( end_ms - start_ms ))
+    (( duration < 0 )) && duration=0
+
+    printf '%s' "$cmd" | "$__zgod_bin" record \
+        --ts "$start_ms" \
+        --duration "$duration" \
         --exit-code "$exit_code" \
-        --command "$__zgod_command" \
-        --directory "${__zgod_start_dir:-$PWD}" \
-        --session "$__zgod_session_id" &!
+        --directory "$dir" \
+        --session "$__zgod_session_id" \
+        --command-stdin >/dev/null 2>&1 &!
 
     __zgod_command=""
     __zgod_start_ms=""
@@ -111,37 +119,9 @@ __zgod_search_widget() {
 
 zle -N __zgod_search_widget
 
-# Keep zgod before old-style preexec/precmd functions and hook arrays.
+# Hook arrays still run when a later plugin defines a scalar preexec or precmd.
 typeset -ga preexec_functions precmd_functions
-preexec_functions=(${preexec_functions:#__zgod_preexec})
-precmd_functions=(${precmd_functions:#__zgod_precmd})
-
-if (( $+functions[preexec] )) && [[ "${functions[preexec]}" != *__zgod_preexec* ]]; then
-    functions -c preexec __zgod_user_preexec
-elif (( ! $+functions[__zgod_user_preexec] )); then
-    __zgod_user_preexec() {
-        return 0
-    }
-fi
-
-if (( $+functions[precmd] )) && [[ "${functions[precmd]}" != *__zgod_precmd* ]]; then
-    functions -c precmd __zgod_user_precmd
-elif (( ! $+functions[__zgod_user_precmd] )); then
-    __zgod_user_precmd() {
-        return $?
-    }
-fi
-
-preexec() {
-    __zgod_preexec "$@"
-    __zgod_user_preexec "$@"
-    return 0
-}
-
-precmd() {
-    __zgod_precmd "$@"
-    __zgod_user_precmd "$@"
-    return 0
-}
+preexec_functions=(__zgod_preexec ${preexec_functions:#__zgod_preexec})
+precmd_functions=(__zgod_precmd ${precmd_functions:#__zgod_precmd})
 
 bindkey '^R' __zgod_search_widget

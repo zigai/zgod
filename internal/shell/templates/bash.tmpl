@@ -5,20 +5,20 @@ export ZGOD_CONFIG={{bashQuote .ConfigPath}}
 {{end}}
 
 __zgod_bin={{bashQuote .BinPath}}
-__zgod_session_id=""
-__zgod_command=""
-__zgod_start_ms=""
-__zgod_start_dir=""
-__zgod_last_exit_code=""
-__zgod_preexec_fired=""
+# Re-sourcing keeps the running session and the hooks captured on first load.
+__zgod_session_id=${__zgod_session_id-}
+__zgod_command=${__zgod_command-}
+__zgod_start_ms=${__zgod_start_ms-}
+__zgod_start_dir=${__zgod_start_dir-}
+__zgod_last_exit_code=${__zgod_last_exit_code-}
+__zgod_preexec_fired=${__zgod_preexec_fired-}
 __zgod_in_hook=""
 __zgod_running_original_debug_trap=""
-__zgod_original_prompt_command=""
-__zgod_original_prompt_command_is_array=""
-__zgod_original_prompt_command_array=()
-__zgod_original_debug_trap=""
-__zgod_last_history_line=""
-__zgod_ready=""
+__zgod_original_prompt_command=${__zgod_original_prompt_command-}
+__zgod_original_prompt_command_is_array=${__zgod_original_prompt_command_is_array-}
+__zgod_original_debug_trap=${__zgod_original_debug_trap-}
+__zgod_last_history_line=${__zgod_last_history_line-}
+__zgod_ready=${__zgod_ready-}
 
 __zgod_has_command() {
     [[ -x "$__zgod_bin" ]] || command -v "$__zgod_bin" &>/dev/null
@@ -37,12 +37,13 @@ __zgod_init() {
 }
 
 __zgod_get_time_ms() {
-    if [[ -n "$EPOCHREALTIME" ]]; then
-        local sec=${EPOCHREALTIME%.*}
-        local frac=${EPOCHREALTIME#*.}
+    if [[ -n "${EPOCHREALTIME-}" ]]; then
+        # The decimal separator follows LC_NUMERIC, so split on any non-digit.
+        local sec=${EPOCHREALTIME%%[!0-9]*}
+        local frac=${EPOCHREALTIME##*[!0-9]}000
         printf '%s%s' "$sec" "${frac:0:3}"
     else
-        printf '%ss' "$(date +%s)"
+        printf '%s000' "$(date +%s)"
     fi
 }
 
@@ -55,7 +56,7 @@ __zgod_extract_history_command() {
     history_line=${history_line#"${history_line%%[![:space:]]*}"}
     if [[ "$history_line" =~ ^[0-9]+ ]]; then
         history_line=${history_line#"${BASH_REMATCH[0]}"}
-        if [[ "$history_line" == "  "* ]]; then
+        if [[ "$history_line" == "  "* || "$history_line" == "* "* ]]; then
             printf '%s' "${history_line:2}"
             return 0
         fi
@@ -77,28 +78,21 @@ __zgod_get_history_line() {
     HISTTIMEFORMAT= builtin history 1 2>/dev/null
 }
 
-__zgod_get_history_command() {
-    local history_line
-    history_line=$(__zgod_get_history_line)
-    __zgod_extract_history_command "$history_line"
+__zgod_history_ignores_space() {
+    [[ ":${HISTCONTROL-}:" == *:ignorespace:* || ":${HISTCONTROL-}:" == *:ignoreboth:* ]]
 }
 
-__zgod_get_recorded_command() {
-    local history_command
-    history_command=$(__zgod_get_history_command)
-    if [[ -n "$history_command" ]]; then
-        printf '%s' "$history_command"
-        return
+__zgod_is_repeated_command() {
+    local history_command=$1
+    local current_command=$2
+    local separator='[[:space:];&|)]'
+
+    if [[ -z "$current_command" ]]; then
+        return 1
     fi
 
-    history_command=$(fc -ln -1 2>/dev/null)
-    if [[ -n "$history_command" ]]; then
-        history_command=${history_command#"${history_command%%[![:space:]]*}"}
-        printf '%s' "$history_command"
-        return
-    fi
-
-    printf '%s' "$__zgod_command"
+    # BASH_COMMAND holds only the first simple command of a pipeline or list.
+    [[ "$history_command" == "$current_command" || "$history_command" == "$current_command"$separator* ]]
 }
 
 __zgod_restore_exit_code() {
@@ -114,28 +108,53 @@ __zgod_eval_with_exit_code() {
 
 __zgod_capture_original_prompt_command() {
     local declaration
-    declaration=$(declare -p PROMPT_COMMAND 2>/dev/null) || return
+    local prompt_command
+
+    if ! declaration=$(declare -p PROMPT_COMMAND 2>/dev/null); then
+        __zgod_original_prompt_command=""
+        __zgod_original_prompt_command_is_array=""
+        __zgod_original_prompt_command_array=()
+        return
+    fi
 
     if [[ "$declaration" == "declare -a "* ]]; then
+        for prompt_command in "${PROMPT_COMMAND[@]}"; do
+            if [[ "$prompt_command" == *__zgod_prompt_command* ]]; then
+                return
+            fi
+        done
+
+        __zgod_original_prompt_command=""
         __zgod_original_prompt_command_is_array=1
         __zgod_original_prompt_command_array=("${PROMPT_COMMAND[@]}")
         return
     fi
 
+    if [[ "$PROMPT_COMMAND" == *__zgod_prompt_command* ]]; then
+        return
+    fi
+
     __zgod_original_prompt_command="$PROMPT_COMMAND"
+    __zgod_original_prompt_command_is_array=""
+    __zgod_original_prompt_command_array=()
+}
+
+__zgod_set_original_debug_trap() {
+    __zgod_original_debug_trap=$2
 }
 
 __zgod_capture_original_debug_trap() {
     local trap_line=$1
-    local trap_body
 
-    if [[ -z "$trap_line" ]]; then
+    if [[ "$trap_line" == *__zgod_debug_trap* ]]; then
         return
     fi
 
-    trap_body=${trap_line#trap -- \'}
-    trap_body=${trap_body%\' DEBUG}
-    __zgod_original_debug_trap="$trap_body"
+    __zgod_original_debug_trap=""
+    if [[ "$trap_line" == "trap -- "* ]]; then
+        # Let bash unquote the trap body it printed with `trap -p`.
+        builtin eval "__zgod_set_original_debug_trap ${trap_line#trap }"
+    fi
 }
 
 __zgod_run_original_prompt_commands() {
@@ -177,20 +196,33 @@ __zgod_run_original_debug_trap() {
 
 __zgod_record_command_async() {
     local command=$1
-    local ts=$2
-    local exit_code=$3
-    local dir=$4
+    local start_ms=$2
+    local end_ms=$3
+    local exit_code=$4
+    local dir=$5
+    local duration=0
 
     if [[ -z "$command" ]] || ! __zgod_has_command; then
         return
     fi
 
-    "$__zgod_bin" record \
-        --ts "$ts" \
-        --exit-code "$exit_code" \
-        --command "$command" \
-        --directory "$dir" \
-        --session "$__zgod_session_id" & disown
+    if [[ "$start_ms" =~ ^[0-9]+$ && "$end_ms" =~ ^[0-9]+$ ]]; then
+        duration=$((end_ms - start_ms))
+        if ((duration < 0)); then
+            duration=0
+        fi
+    fi
+
+    (
+        printf '%s' "$command" | "$__zgod_bin" record \
+            --ts "$start_ms" \
+            --duration "$duration" \
+            --exit-code "$exit_code" \
+            --directory "$dir" \
+            --session "$__zgod_session_id" \
+            --command-stdin
+    ) </dev/null >/dev/null 2>&1 &
+    disown
 }
 
 __zgod_capture_prompt_exit_code() {
@@ -213,12 +245,6 @@ __zgod_preexec() {
     if [[ "$BASH_COMMAND" == "__zgod_prompt_command" ]]; then
         return
     fi
-    if [[ "$BASH_COMMAND" == "$__zgod_bin" || "$BASH_COMMAND" == "$__zgod_bin "* ]]; then
-        return
-    fi
-    if [[ "$BASH_COMMAND" == "zgod" || "$BASH_COMMAND" == zgod\ * ]]; then
-        return
-    fi
     if [[ "$BASH_COMMAND" == "__zgod_"* ]]; then
         return
     fi
@@ -226,17 +252,23 @@ __zgod_preexec() {
     __zgod_init
 
     local history_line
-    history_line=$(__zgod_get_history_line)
-    if [[ -n "$history_line" ]]; then
-        if [[ "$history_line" == "$__zgod_last_history_line" ]]; then
-            __zgod_command=""
-            __zgod_start_ms=""
-            return
-        fi
-
-        __zgod_command=$(__zgod_extract_history_command "$history_line")
-    else
+    local history_command
+    if ! [[ -o history ]]; then
         __zgod_command="$BASH_COMMAND"
+    else
+        history_line=$(__zgod_get_history_line)
+        history_command=$(__zgod_extract_history_command "$history_line")
+        if [[ -n "$history_line" && "$history_line" != "$__zgod_last_history_line" ]]; then
+            __zgod_command=$history_command
+        elif __zgod_is_repeated_command "$history_command" "$BASH_COMMAND"; then
+            # HISTCONTROL=ignoredups or erasedups kept the history entry unchanged.
+            __zgod_command=$history_command
+        elif __zgod_history_ignores_space; then
+            # BASH_COMMAND has lost the leading space that kept this command out of history.
+            __zgod_command=""
+        else
+            __zgod_command="$BASH_COMMAND"
+        fi
     fi
     __zgod_start_ms=$(__zgod_get_time_ms)
     __zgod_start_dir="$PWD"
@@ -269,65 +301,70 @@ __zgod_debug_trap() {
 
 __zgod_prompt_command() {
     local exit_code=${__zgod_last_exit_code:-$?}
-    local command
-    __zgod_in_hook=1
+    # A local is unwound even when Ctrl+C aborts the prompt hooks.
+    local __zgod_in_hook=1
 
     if [[ -n "$__zgod_command" ]]; then
-        command=$(__zgod_get_recorded_command)
-        __zgod_record_command_async "$command" "$__zgod_start_ms" "$exit_code" "${__zgod_start_dir:-$PWD}"
+        __zgod_record_command_async "$__zgod_command" "$__zgod_start_ms" "$(__zgod_get_time_ms)" "$exit_code" "${__zgod_start_dir:-$PWD}"
     fi
 
     __zgod_command=""
     __zgod_start_dir=""
     __zgod_preexec_fired=""
-    __zgod_last_history_line=$(__zgod_get_history_line)
     __zgod_run_original_prompt_commands "$exit_code"
-    __zgod_in_hook=""
+    __zgod_last_history_line=$(__zgod_get_history_line)
+    __zgod_ready=1
 
     return 0
 }
 
 __zgod_search() {
-    __zgod_in_hook=1
+    # A local is unwound even when Ctrl+C or `return` aborts the selected command.
+    local __zgod_in_hook=1
     if ! __zgod_has_command; then
-        __zgod_in_hook=""
         return
     fi
-    local selected
-    selected=$("$__zgod_bin" search --shell --height 15 --query "$READLINE_LINE" </dev/tty; rc=$?; printf '.'; exit "$rc")
-    local rc=$?
-    selected=${selected%.}
-    local action=""
-    if [[ $rc -eq 0 && "$selected" == *$'\n'* ]]; then
-        action=${selected%%$'\n'*}
-        selected=${selected#*$'\n'}
+    local __zgod_selected
+    local __zgod_search_status
+    local __zgod_action=""
+    __zgod_selected=$("$__zgod_bin" search --shell --height 15 --query "$READLINE_LINE" </dev/tty; rc=$?; printf '.'; exit "$rc")
+    __zgod_search_status=$?
+    __zgod_selected=${__zgod_selected%.}
+    if [[ $__zgod_search_status -eq 0 && "$__zgod_selected" == *$'\n'* ]]; then
+        __zgod_action=${__zgod_selected%%$'\n'*}
+        __zgod_selected=${__zgod_selected#*$'\n'}
     fi
-    if [[ $rc -eq 0 && "$action" == "execute" ]] && [[ -n "$selected" ]]; then
+    if [[ $__zgod_search_status -eq 0 && "$__zgod_action" == "execute" ]] && [[ -n "$__zgod_selected" ]]; then
         __zgod_init
-        local start_ms=$(__zgod_get_time_ms)
-        local start_dir="$PWD"
+        local __zgod_search_start_ms
+        local __zgod_search_start_dir="$PWD"
+        local __zgod_search_exit_code
+        __zgod_search_start_ms=$(__zgod_get_time_ms)
         READLINE_LINE=""
         READLINE_POINT=0
-        eval "$selected"
-        local exit_code=$?
-        __zgod_record_command_async "$selected" "$start_ms" "$exit_code" "$start_dir"
-        __zgod_in_hook=""
-        return "$exit_code"
-    elif [[ $rc -eq 0 && "$action" == "select" ]] && [[ -n "$selected" ]]; then
-        READLINE_LINE="$selected"
-        READLINE_POINT=${#selected}
+        eval "$__zgod_selected"
+        __zgod_search_exit_code=$?
+        __zgod_record_command_async "$__zgod_selected" "$__zgod_search_start_ms" "$(__zgod_get_time_ms)" "$__zgod_search_exit_code" "$__zgod_search_start_dir"
+        return "$__zgod_search_exit_code"
+    elif [[ $__zgod_search_status -eq 0 && "$__zgod_action" == "select" ]] && [[ -n "$__zgod_selected" ]]; then
+        READLINE_LINE="$__zgod_selected"
+        READLINE_POINT=${#__zgod_selected}
     fi
-    __zgod_in_hook=""
 }
 
 __zgod_capture_original_prompt_command
-__zgod_original_debug_trap_line_file="${TMPDIR:-/tmp}/zgod-debug-trap-$$.tmp"
-builtin trap -p DEBUG > "$__zgod_original_debug_trap_line_file"
-__zgod_original_debug_trap_line=$(<"$__zgod_original_debug_trap_line_file")
-rm -f "$__zgod_original_debug_trap_line_file"
-__zgod_capture_original_debug_trap "$__zgod_original_debug_trap_line"
+# Bash shows the caller's traps in command substitutions only since 4.2, and only at the top level.
+if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2))); then
+    __zgod_capture_original_debug_trap "$(builtin trap -p DEBUG)"
+elif __zgod_debug_trap_file=$(mktemp "${TMPDIR:-/tmp}/zgod-debug-trap.XXXXXX"); then
+    builtin trap -p DEBUG >|"$__zgod_debug_trap_file"
+    __zgod_capture_original_debug_trap "$(<"$__zgod_debug_trap_file")"
+    rm -f "$__zgod_debug_trap_file"
+fi
+unset __zgod_debug_trap_file
 trap '__zgod_debug_trap' DEBUG
+# Assigning to an array PROMPT_COMMAND would only replace its first element.
+unset PROMPT_COMMAND
 PROMPT_COMMAND='__zgod_capture_prompt_exit_code; __zgod_prompt_command'
 
 bind -x '"\C-r": __zgod_search'
-__zgod_ready=1

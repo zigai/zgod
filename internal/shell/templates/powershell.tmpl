@@ -5,11 +5,22 @@ $env:ZGOD_CONFIG = {{powerShellQuote .ConfigPath}}
 {{end}}
 
 $script:__zgod_bin = {{powerShellQuote .BinPath}}
-$script:__zgod_session_id = ""
-$script:__zgod_command = ""
-$script:__zgod_start_ms = ""
-$script:__zgod_start_dir = ""
+foreach ($__zgod_state in @(
+    @('__zgod_session_id', ''),
+    @('__zgod_command', ''),
+    @('__zgod_start_ms', ''),
+    @('__zgod_start_dir', ''),
+    @('__zgod_prev_error', $null),
+    @('__zgod_last_success', $true),
+    @('__zgod_original_prompt', $null)
+)) {
+    if (-not (Get-Variable -Name $__zgod_state[0] -Scope Script -ErrorAction Ignore)) {
+        Set-Variable -Name $__zgod_state[0] -Scope Script -Value $__zgod_state[1]
+    }
+}
+Remove-Variable -Name __zgod_state
 $script:__zgod_in_hook = $false
+$script:__zgod_unix_epoch = [datetime]::new(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
 
 function __zgod_has_command {
     (Test-Path -LiteralPath $script:__zgod_bin -PathType Leaf) -or ($null -ne (Get-Command $script:__zgod_bin -ErrorAction SilentlyContinue))
@@ -22,15 +33,31 @@ function __zgod_init {
 }
 
 function __zgod_get_time_ms {
-    [long]([datetime]::UtcNow - [datetime]::UnixEpoch).TotalMilliseconds
+    [long][Math]::Floor(([datetime]::UtcNow - $script:__zgod_unix_epoch).TotalMilliseconds)
+}
+
+function __zgod_snapshot_error {
+    $script:__zgod_prev_error = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+}
+
+# Native exit failures leave $LASTEXITCODE meaningful; any other new error means a PowerShell failure.
+function __zgod_has_new_powershell_error {
+    if ($global:Error.Count -eq 0) { return $false }
+    $latest = $global:Error[0]
+    if ([object]::ReferenceEquals($latest, $script:__zgod_prev_error)) { return $false }
+    if ($latest -is [System.Management.Automation.ErrorRecord]) {
+        $id = $latest.FullyQualifiedErrorId
+        if ($id -like 'NativeCommandError*' -or $id -like 'ProgramExitedWithNonZeroCode*') { return $false }
+    }
+    return $true
 }
 
 function __zgod_preexec {
     param([string]$line)
     if ($script:__zgod_in_hook) { return }
     if (-not $line -or $line -match '^\s*$') { return }
-    if ($line -match '^zgod(\s|$)') { return }
     __zgod_init
+    __zgod_snapshot_error
     $script:__zgod_command = $line
     $script:__zgod_start_ms = __zgod_get_time_ms
     $script:__zgod_start_dir = $PWD.Path
@@ -39,45 +66,92 @@ function __zgod_preexec {
 function __zgod_resolve_exit_code {
     param(
         [bool]$success,
-        [object]$lastExitCode
+        [object]$lastExitCode,
+        [bool]$powerShellError
     )
 
     if ($success) { return 0 }
+    if ($powerShellError) { return 1 }
     if ($null -ne $lastExitCode -and [int]$lastExitCode -ne 0) { return [int]$lastExitCode }
     return 1
+}
+
+# Quotes one argument for the Windows command-line parser used by ProcessStartInfo.Arguments.
+function __zgod_quote_argument {
+    param([string]$value)
+
+    if ($value.Length -gt 0 -and $value -notmatch '[\s"]') { return $value }
+
+    $builder = [System.Text.StringBuilder]::new()
+    [void]$builder.Append([char]'"')
+    $backslashes = 0
+    foreach ($char in $value.ToCharArray()) {
+        if ($char -eq [char]'\') {
+            $backslashes++
+            continue
+        }
+        if ($char -eq [char]'"') {
+            [void]$builder.Append([char]'\', 2 * $backslashes + 1)
+        } elseif ($backslashes -gt 0) {
+            [void]$builder.Append([char]'\', $backslashes)
+        }
+        $backslashes = 0
+        [void]$builder.Append($char)
+    }
+    if ($backslashes -gt 0) {
+        [void]$builder.Append([char]'\', 2 * $backslashes)
+    }
+    [void]$builder.Append([char]'"')
+    $builder.ToString()
 }
 
 function __zgod_record_async {
     param(
         [string]$cmd,
         [long]$ts,
+        [long]$duration,
         [int]$exitCode,
         [string]$dir,
         [string]$session
     )
 
+    $arguments = @(
+        "record",
+        "--ts", "$ts",
+        "--duration", "$duration",
+        "--exit-code", "$exitCode",
+        "--directory", $dir,
+        "--session", $session,
+        "--command-stdin"
+    )
+
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:__zgod_bin
+    $psi.Arguments = ($arguments | ForEach-Object { __zgod_quote_argument $_ }) -join ' '
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    $null = $psi.ArgumentList.Add("record")
-    $null = $psi.ArgumentList.Add("--ts")
-    $null = $psi.ArgumentList.Add("$ts")
-    $null = $psi.ArgumentList.Add("--exit-code")
-    $null = $psi.ArgumentList.Add("$exitCode")
-    $null = $psi.ArgumentList.Add("--command")
-    $null = $psi.ArgumentList.Add($cmd)
-    $null = $psi.ArgumentList.Add("--directory")
-    $null = $psi.ArgumentList.Add($dir)
-    $null = $psi.ArgumentList.Add("--session")
-    $null = $psi.ArgumentList.Add($session)
+    $psi.RedirectStandardInput = $true
+    # Windows PowerShell has no StandardInputEncoding; its console encoding writes no preamble.
+    if ($psi.PSObject.Properties.Match('StandardInputEncoding').Count -gt 0) {
+        $psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
+    }
 
-    [void][System.Diagnostics.Process]::Start($psi)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($cmd)
+        $stdin = $proc.StandardInput.BaseStream
+        $stdin.Write($bytes, 0, $bytes.Length)
+        $stdin.Flush()
+    } finally {
+        $proc.StandardInput.Close()
+        $proc.Dispose()
+    }
 }
 
 function __zgod_postexec {
     $success = $?
-    $lastExitCode = $LASTEXITCODE
+    $lastExitCode = $global:LASTEXITCODE
+    $script:__zgod_last_success = $success
     if ($script:__zgod_in_hook) { return }
     if (-not $script:__zgod_command) { return }
     $script:__zgod_in_hook = $true
@@ -89,14 +163,16 @@ function __zgod_postexec {
 
         $cmd = $script:__zgod_command
         $ts = $script:__zgod_start_ms
-        $exitCode = __zgod_resolve_exit_code $success $lastExitCode
+        $endMs = __zgod_get_time_ms
+        $duration = [Math]::Max($endMs - $ts, 0)
+        $exitCode = __zgod_resolve_exit_code $success $lastExitCode (__zgod_has_new_powershell_error)
         $dir = $script:__zgod_start_dir
         $session = $script:__zgod_session_id
 
-        __zgod_record_async $cmd $ts $exitCode $dir $session
-
         $script:__zgod_command = ""
         $script:__zgod_start_dir = ""
+
+        __zgod_record_async $cmd $ts $duration $exitCode $dir $session
     } finally {
         $script:__zgod_in_hook = $false
     }
@@ -120,13 +196,19 @@ if (Get-Module -Name PSReadLine) {
 
             if ($rc -eq 0 -and $action -eq "execute" -and $selected) {
                 __zgod_init
+                __zgod_snapshot_error
                 $ts = __zgod_get_time_ms
                 $dir = $PWD.Path
                 [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
-                Invoke-Expression $selected
-                $exitCode = __zgod_resolve_exit_code $? $LASTEXITCODE
-                if (__zgod_has_command) {
-                    __zgod_record_async $selected $ts $exitCode $dir $script:__zgod_session_id
+                $exitCode = 1
+                try {
+                    Invoke-Expression $selected
+                    $exitCode = __zgod_resolve_exit_code $? $global:LASTEXITCODE (__zgod_has_new_powershell_error)
+                } finally {
+                    if (__zgod_has_command) {
+                        $duration = [Math]::Max((__zgod_get_time_ms) - $ts, 0)
+                        __zgod_record_async $selected $ts $duration $exitCode $dir $script:__zgod_session_id
+                    }
                 }
             } elseif ($rc -eq 0 -and $action -eq "select" -and $selected) {
                 [Microsoft.PowerShell.PSConsoleReadLine]::RevertLine()
@@ -145,9 +227,12 @@ if (Get-Module -Name PSReadLine) {
         return $true
     }
 
-    $originalPrompt = $function:prompt
+    if ("$function:prompt" -notmatch '__zgod_postexec') {
+        $script:__zgod_original_prompt = $function:prompt
+    }
     function prompt {
         __zgod_postexec
-        if ($originalPrompt) { & $originalPrompt } else { "PS $($PWD.Path)> " }
+        if (-not $script:__zgod_last_success) { Write-Error -Message '' -ErrorAction Ignore }
+        if ($script:__zgod_original_prompt) { & $script:__zgod_original_prompt } else { "PS $($PWD.Path)> " }
     }
 }

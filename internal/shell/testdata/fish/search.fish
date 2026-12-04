@@ -3,7 +3,7 @@ set -g __test_line original
 function commandline
     switch "$argv[1]"
         case -r
-            set -g __test_line "$argv[2]"
+            set -g __test_line "$argv[3]"
         case -f
             if test "$argv[2]" = execute
                 eval "$__test_line"

@@ -25,6 +25,9 @@ func TestFishSearchProtocol(t *testing.T) {
 		{"execute", "execute\necho ready", "0", "replace=<echo ready>\nexecute\nrepaint\n"},
 		{"failed partial result", "execute\necho unsafe", "2", "repaint\n"},
 		{"cancel", "", "1", "repaint\n"},
+		{"empty success", "", "0", "repaint\n"},
+		{"action without selection", "select", "0", "repaint\n"},
+		{"dash selection", "select\n-x --flag", "0", "replace=<-x --flag>\nrepaint\n"},
 	} {
 		t.Run(
 			test.name,
@@ -54,7 +57,8 @@ functions -e __zgod_preexec __zgod_postexec
 function commandline
  switch "$argv[1]"
  case -r
-  printf 'replace=<%s>\n' "$argv[2]"
+  test "$argv[2]" = --; and test (count $argv) -eq 3; or return 99
+  printf 'replace=<%s>\n' "$argv[3]"
  case -f
   printf '%s\n' "$argv[2]"
  end # switch action
