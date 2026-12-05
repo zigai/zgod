@@ -125,6 +125,9 @@ prompt = "$ "
 [display]
 default_fail_filter = "exclude"
 nerd_font = false
+
+[suggest]
+enable_autosuggest = false
 `
 	// #nosec G306 -- test file doesn't need restricted permissions
 	if err := os.WriteFile(configPath, []byte(tomlContent), 0o644); err != nil {
@@ -154,6 +157,14 @@ nerd_font = false
 
 	if cfg.Display.NerdFont {
 		t.Error("NerdFont should be false from config")
+	}
+
+	if cfg.Suggest.EnableAutosuggest {
+		t.Error("EnableAutosuggest should be false from config")
+	}
+
+	if !cfg.Suggest.EnableUpArrow {
+		t.Error("EnableUpArrow should keep its default when only enable_autosuggest is set")
 	}
 }
 
@@ -320,6 +331,9 @@ func configurationGenerator() *rapid.Generator[Config] {
 		cfg.Display.InstantExecute = rapid.Bool().Draw(check, "instant")
 		cfg.Display.HideMultiline = rapid.Bool().Draw(check, "hide-multiline")
 		cfg.Display.NerdFont = rapid.Bool().Draw(check, "nerd-font")
+		cfg.Suggest.EnableUpArrow = rapid.Bool().Draw(check, "up-arrow")
+		cfg.Suggest.EnableAutosuggest = rapid.Bool().Draw(check, "autosuggest")
+		cfg.Suggest.UseRepoRoot = rapid.Bool().Draw(check, "repo-root")
 
 		return cfg
 	})

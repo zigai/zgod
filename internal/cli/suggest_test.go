@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/zigai/zgod/internal/db"
+	"github.com/zigai/zgod/internal/paths"
 )
 
 func TestSuggestCommandRanksDirectoryRepoAndGlobalWithNullOutput(t *testing.T) {
@@ -184,6 +188,109 @@ func TestSuggestCommandHandlesMissingAndInvalidDatabases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSuggestCommandIgnoresWorkingDirectoryConfigAndWritesNothing(t *testing.T) {
+	base := setCLITestHomes(t)
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	userConfig, err := paths.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userDB := filepath.Join(base, "user.db")
+	localDB := filepath.Join(workDir, "local.db")
+
+	if err = paths.EnsureParentDir(userConfig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, dbPath := range map[string]string{
+		userConfig:                           userDB,
+		filepath.Join(workDir, ".zgod.toml"): localDB,
+	} {
+		if err = os.WriteFile(
+			path,
+			fmt.Appendf(nil, "[db]\npath = %q\n", dbPath),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for dbPath, command := range map[string]string{userDB: "git status", localDB: "git push --force"} {
+		database, err := db.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err = db.NewHistoryRepo(database).Insert(
+			db.HistoryEntry{TimestampMS: 100, Command: command, Directory: workDir},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = database.Close()
+	}
+
+	if err = queuePendingRecord(
+		userDB,
+		db.HistoryEntry{TimestampMS: 200, Command: "git stash", Directory: workDir},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	before := snapshotSuggestTestTree(t, base)
+
+	var out, diagnostics bytes.Buffer
+	executeSuccessfully(
+		t,
+		[]string{"suggest", "--prefix", "git ", "--limit", "10"},
+		"",
+		&out,
+		&diagnostics,
+	)
+
+	if got, want := out.String(), "git status\n"; got != want {
+		t.Fatalf("suggest output = %q, want %q from the user database only", got, want)
+	}
+
+	if after := snapshotSuggestTestTree(t, base); !maps.Equal(before, after) {
+		t.Fatalf("suggest changed files under %s:\nbefore: %v\nafter:  %v", base, before, after)
+	}
+
+	assertPendingRecordCount(t, userDB, 1)
+}
+
+// snapshotSuggestTestTree maps every file under root to its size and modification time. It
+// skips the WAL index files SQLite creates for any reader of a WAL database.
+func snapshotSuggestTestTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+
+	files := map[string]string{}
+
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() ||
+			strings.HasSuffix(path, "-wal") || strings.HasSuffix(path, "-shm") {
+			return err
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("stating %s: %w", path, err)
+		}
+
+		files[path] = fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return files
 }
 
 func execSuggestTestSQL(t *testing.T, dbPath string, statement string) {

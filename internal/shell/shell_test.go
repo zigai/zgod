@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"embed"
@@ -13,13 +14,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/creack/pty"
 	"pgregory.net/rapid"
 )
 
@@ -1077,6 +1082,1136 @@ func TestZshInitScriptReSourcingKeepsSessionAndSingleHooks(t *testing.T) {
 		if got := capturedRecordByCommand(t, result.records, command).flags["--session"]; got != session {
 			t.Fatalf("%q session = %q, want %q", command, got, session)
 		}
+	}
+}
+
+func TestZshInitScriptSyntax(t *testing.T) {
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("zsh not available")
+	}
+
+	for _, opts := range []InitOptions{
+		{BinPath: "zgod"},
+		{BinPath: "zgod", DisableAutosuggest: true},
+		{BinPath: "zgod", DisableUpArrow: true, DisableAutosuggest: true},
+	} {
+		script, err := InitScript(Zsh, opts)
+		if err != nil {
+			t.Fatalf("InitScript(Zsh, %+v) error: %v", opts, err)
+		}
+
+		cmd := exec.CommandContext(t.Context(), "zsh", "-f", "-n")
+		cmd.Stdin = strings.NewReader(script)
+
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("zsh -n rejected script for %+v: %v\n%s", opts, err, out)
+		}
+	}
+}
+
+func TestZshTimeHelperHandlesLocaleDecimalSeparators(t *testing.T) {
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("zsh not available")
+	}
+
+	script, err := InitScript(Zsh, InitOptions{BinPath: "zgod"})
+	if err != nil {
+		t.Fatalf("InitScript(Zsh) error: %v", err)
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "zgod-init.zsh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// local -h hides the zsh/datetime special so a synthetic EPOCHREALTIME can be set.
+	probe := `source "$1"
+synthetic() { local -h EPOCHREALTIME=$1; __zgod_get_time_ms; print -r -- "$REPLY"; }
+synthetic 1700000000,123456
+synthetic 1700000000.987654
+synthetic 1700000000,5
+REPLY=; __zgod_get_time_ms; print -r -- "$REPLY"
+`
+
+	for _, locale := range []string{"C", "sl_SI.UTF-8"} {
+		before := time.Now().UnixMilli()
+
+		cmd := exec.CommandContext(t.Context(), "zsh", "-f", "-c", probe, "zsh", scriptPath)
+
+		cmd.Env = append(os.Environ(), "LC_ALL="+locale)
+
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("LC_ALL=%s: zsh failed: %v\n%s", locale, err, out)
+		}
+
+		after := time.Now().UnixMilli()
+
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("LC_ALL=%s: output = %q, want 4 lines", locale, out)
+		}
+
+		if want := []string{
+			"1700000000123",
+			"1700000000987",
+			"1700000000500",
+		}; !slices.Equal(
+			lines[:3],
+			want,
+		) {
+			t.Fatalf("LC_ALL=%s: synthetic times = %q, want %q", locale, lines[:3], want)
+		}
+
+		now, err := strconv.ParseInt(lines[3], 10, 64)
+		if err != nil || now < before || now > after {
+			t.Fatalf(
+				"LC_ALL=%s: live time = %q, want ms within [%d, %d]",
+				locale,
+				lines[3],
+				before,
+				after,
+			)
+		}
+	}
+}
+
+// zshSuggestFakeZgod answers suggest calls from $ZGOD_TEST_HISTORY in file order and never
+// answers the prefix in $ZGOD_TEST_SLOW_PREFIX, so tests can hold a fetch in flight. For the
+// prefix in $ZGOD_TEST_PARTIAL_PREFIX it writes $ZGOD_TEST_PARTIAL_HEAD, stalls until
+// $ZDOTDIR/release exists, then writes $ZGOD_TEST_PARTIAL_TAIL and exits.
+const zshSuggestFakeZgod = `#!/bin/sh
+[ "$1" = suggest ] || exit 0
+shift
+prefix= null=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --prefix) prefix=$2; shift ;;
+        --null) null=1 ;;
+    esac
+    shift
+done
+printf '%s\n' "$prefix" >> "$ZGOD_TEST_SUGGEST_LOG"
+if [ -n "$ZGOD_TEST_SLOW_PREFIX" ] && [ "$prefix" = "$ZGOD_TEST_SLOW_PREFIX" ]; then
+    printf '%s\n' "$$" > "$ZDOTDIR/slow.pid"
+    exec sleep 10
+fi
+if [ -n "$ZGOD_TEST_PARTIAL_PREFIX" ] && [ "$prefix" = "$ZGOD_TEST_PARTIAL_PREFIX" ]; then
+    printf '%s' "$ZGOD_TEST_PARTIAL_HEAD"
+    printf '%s\n' "$$" > "$ZDOTDIR/partial.pid"
+    while [ ! -e "$ZDOTDIR/release" ]; do sleep 0.02; done
+    printf '%s' "$ZGOD_TEST_PARTIAL_TAIL"
+    exit 0
+fi
+while IFS= read -r candidate; do
+    case $candidate in
+        "$prefix"?*)
+            if [ "$null" = 1 ]; then
+                printf '%s\0' "$candidate"
+            else
+                printf '%s\n' "$candidate"
+                exit 0
+            fi
+            ;;
+    esac
+done < "$ZGOD_TEST_HISTORY"
+`
+
+// zshLineDumpWidget appends the line editor state as unit-separated fields.
+const zshLineDumpWidget = `__test_dump() {
+    local f=$'\x1f' h=$'\x1d'
+    local state="$BUFFER$f$CURSOR$f$POSTDISPLAY$f$LASTWIDGET$f$KEYMAP$f${(pj:$h:)region_highlight}"
+    print -rn -- "$state"$'\x1e' >> "$ZDOTDIR/dump"
+}
+zle -N __test_dump
+bindkey '^Xd' __test_dump
+bindkey -M vicmd '^Xd' __test_dump
+`
+
+const (
+	keyUp        = "\x1b[A"
+	keyDown      = "\x1b[B"
+	keyRight     = "\x1b[C"
+	keyLeft      = "\x1b[D"
+	keyCtrlC     = "\x03"
+	keyCtrlU     = "\x15"
+	keyCtrlW     = "\x17"
+	keyCtrlY     = "\x19"
+	keyAltY      = "\x1by"
+	keyEnter     = "\r"
+	keyDumpState = "\x18d"
+)
+
+type zshLineState struct {
+	buffer      string
+	cursor      int
+	postDisplay string
+	lastWidget  string
+	keymap      string
+	highlights  []string
+}
+
+func (s zshLineState) String() string {
+	return fmt.Sprintf(
+		"BUFFER=%q CURSOR=%d POSTDISPLAY=%q LASTWIDGET=%q KEYMAP=%q region_highlight=%q",
+		s.buffer, s.cursor, s.postDisplay, s.lastWidget, s.keymap, s.highlights,
+	)
+}
+
+func (s zshLineState) highlightsWithMemo(memo string) []string {
+	var matches []string
+
+	for _, entry := range s.highlights {
+		if strings.HasSuffix(entry, "memo="+memo) {
+			matches = append(matches, entry)
+		}
+	}
+
+	return matches
+}
+
+type zshPTYOptions struct {
+	init          InitOptions
+	history       []string
+	rcBefore      string
+	rcAfter       string
+	slowPrefix    string
+	partialPrefix string
+	partialHead   string
+	partialTail   string
+}
+
+type zshPTY struct {
+	t      *testing.T
+	dir    string
+	pty    *os.File
+	mu     sync.Mutex
+	output bytes.Buffer
+	dumps  int
+}
+
+func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix terminal")
+	}
+
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("zsh not available")
+	}
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "zgod")
+
+	files := map[string]string{
+		"zgod":    zshSuggestFakeZgod,
+		"history": strings.Join(opts.history, "\n") + "\n",
+	}
+
+	opts.init.BinPath = bin
+
+	initScript, err := InitScript(Zsh, opts.init)
+	if err != nil {
+		t.Fatalf("InitScript(Zsh) error: %v", err)
+	}
+
+	files["zgod-init.zsh"] = initScript
+	files["rc.zsh"] = strings.Join(
+		[]string{
+			"PS1='> '",
+			opts.rcBefore,
+			"source ./zgod-init.zsh",
+			zshLineDumpWidget,
+			opts.rcAfter,
+		},
+		"\n",
+	)
+
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.CommandContext(t.Context(), "zsh", "-f", "-i")
+	cmd.Dir = dir
+	cmd.Env = append(
+		os.Environ(),
+		"HOME="+dir,
+		"ZDOTDIR="+dir,
+		"TERM=xterm-256color",
+		"LC_ALL=C.UTF-8",
+		"ZGOD_TEST_HISTORY="+filepath.Join(dir, "history"),
+		"ZGOD_TEST_SUGGEST_LOG="+filepath.Join(dir, "suggest.log"),
+		"ZGOD_TEST_SLOW_PREFIX="+opts.slowPrefix,
+		"ZGOD_TEST_PARTIAL_PREFIX="+opts.partialPrefix,
+		"ZGOD_TEST_PARTIAL_HEAD="+opts.partialHead,
+		"ZGOD_TEST_PARTIAL_TAIL="+opts.partialTail,
+	)
+
+	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 160})
+	if err != nil {
+		t.Fatalf("starting zsh in a pty: %v", err)
+	}
+
+	session := &zshPTY{t: t, dir: dir, pty: terminal}
+	readerDone := make(chan struct{})
+
+	go func() {
+		defer close(readerDone)
+
+		buf := make([]byte, 4096)
+		for {
+			n, err := terminal.Read(buf)
+
+			session.mu.Lock()
+			session.output.Write(buf[:n])
+			session.mu.Unlock()
+
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = terminal.Close()
+
+		<-readerDone
+	})
+
+	session.send("source rc.zsh" + keyEnter)
+	session.waitFor("an empty prompt after loading the init script", func(s zshLineState) bool {
+		return s.buffer == ""
+	})
+
+	return session
+}
+
+func (z *zshPTY) send(keys string) {
+	z.t.Helper()
+
+	if _, err := z.pty.WriteString(keys); err != nil {
+		z.t.Fatalf("writing %q to pty: %v", keys, err)
+	}
+}
+
+func (z *zshPTY) transcript() string {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+
+	return z.output.String()
+}
+
+// state presses the dump key and returns the line editor state it recorded.
+func (z *zshPTY) state() zshLineState {
+	z.t.Helper()
+
+	z.send(keyDumpState)
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		data, err := os.ReadFile(filepath.Join(z.dir, "dump"))
+		if err != nil && !os.IsNotExist(err) {
+			z.t.Fatal(err)
+		}
+
+		records := strings.Split(string(data), "\x1e")
+		records = records[:len(records)-1]
+
+		if len(records) > z.dumps {
+			z.dumps = len(records)
+
+			return z.parseState(records[len(records)-1])
+		}
+
+		if time.Now().After(deadline) {
+			z.t.Fatalf("zsh did not dump its line state\ntranscript:\n%q", z.transcript())
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (z *zshPTY) parseState(record string) zshLineState {
+	z.t.Helper()
+
+	fields := strings.Split(record, "\x1f")
+	if len(fields) != 6 {
+		z.t.Fatalf("malformed line state %q", record)
+	}
+
+	cursor, err := strconv.Atoi(fields[1])
+	if err != nil {
+		z.t.Fatalf("malformed cursor in %q: %v", record, err)
+	}
+
+	state := zshLineState{
+		buffer:      fields[0],
+		cursor:      cursor,
+		postDisplay: fields[2],
+		lastWidget:  fields[3],
+		keymap:      fields[4],
+	}
+
+	if fields[5] != "" {
+		state.highlights = strings.Split(fields[5], "\x1d")
+	}
+
+	// A fetch result is applied with -f nolast, so it must never become LASTWIDGET.
+	if state.lastWidget == "__zgod_suggest_async_apply" {
+		z.t.Fatalf("async suggestion replaced LASTWIDGET: %v", state)
+	}
+
+	return state
+}
+
+func (z *zshPTY) waitFor(description string, ready func(zshLineState) bool) zshLineState {
+	z.t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		state := z.state()
+		if ready(state) {
+			return state
+		}
+
+		if time.Now().After(deadline) {
+			z.t.Fatalf(
+				"timed out waiting for %s; last state: %v\ntranscript:\n%q",
+				description,
+				state,
+				z.transcript(),
+			)
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (z *zshPTY) waitForGhost(buffer string, ghost string) zshLineState {
+	z.t.Helper()
+
+	state := z.waitFor(fmt.Sprintf("ghost %q after %q", ghost, buffer), func(s zshLineState) bool {
+		return s.buffer == buffer && s.postDisplay == ghost
+	})
+	z.assertGhostHighlight(state)
+
+	return state
+}
+
+// assertGhostHighlight checks the single zgod highlight spans exactly POSTDISPLAY, which zsh
+// places after BUFFER in character (not byte) offsets.
+func (z *zshPTY) assertGhostHighlight(state zshLineState) {
+	z.t.Helper()
+
+	entries := state.highlightsWithMemo("zgod-suggest")
+	if state.postDisplay == "" {
+		if len(entries) != 0 {
+			z.t.Fatalf("no ghost text but zgod highlights remain: %v", state)
+		}
+
+		return
+	}
+
+	start := utf8.RuneCountInString(state.buffer)
+	end := start + utf8.RuneCountInString(state.postDisplay)
+
+	if want := fmt.Sprintf(
+		"%d %d fg=8 memo=zgod-suggest",
+		start,
+		end,
+	); !slices.Equal(
+		entries,
+		[]string{want},
+	) {
+		z.t.Fatalf("zgod highlights = %q, want [%q]; state: %v", entries, want, state)
+	}
+}
+
+func (z *zshPTY) assertNoJobNotices() {
+	z.t.Helper()
+
+	transcript := z.transcript()
+	if notice := regexp.MustCompile(`\[\d+\]\s+[+-]?\s*\d+|terminated|done\s+\S`).
+		FindString(transcript); notice != "" {
+		z.t.Fatalf("terminal shows job-control output %q\ntranscript:\n%q", notice, transcript)
+	}
+}
+
+// sendAndWaitForPrompt sends keys that end the line and waits for the next prompt, since zsh
+// discards typeahead when a line is interrupted.
+func (z *zshPTY) sendAndWaitForPrompt(keys string) {
+	z.t.Helper()
+
+	mark := len(z.transcript())
+	z.send(keys)
+	z.waitForOutput(mark, "\x1b[J> ")
+}
+
+var sgrSequence = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// waitForOutput waits for text to be drawn after offset since, ignoring color changes, and
+// returns the transcript length to continue from.
+func (z *zshPTY) waitForOutput(since int, text string) int {
+	z.t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		transcript := z.transcript()
+		if strings.Contains(sgrSequence.ReplaceAllString(transcript[since:], ""), text) {
+			return len(transcript)
+		}
+
+		if time.Now().After(deadline) {
+			z.t.Fatalf("terminal never showed %q\ntranscript:\n%q", text, transcript[since:])
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (z *zshPTY) suggestPrefixes() []string {
+	z.t.Helper()
+
+	data, err := os.ReadFile(filepath.Join(z.dir, "suggest.log"))
+	if err != nil && !os.IsNotExist(err) {
+		z.t.Fatal(err)
+	}
+
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+func TestZshAutosuggestShowsAsyncGhostTextWithoutBlocking(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history:    []string{"git status --short", "echo héllo wörld-foo bar"},
+		slowPrefix: "git s",
+	})
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+
+	// The fetch for "git s" never answers, so the ghost text must come from narrowing the
+	// previous suggestion, and the dump key must still be handled while it is in flight.
+	z.send("t s")
+
+	state := z.state()
+	if state.buffer != "git s" || state.postDisplay != "tatus --short" {
+		t.Fatalf("narrowed state = %v, want ghost %q", state, "tatus --short")
+	}
+
+	z.assertGhostHighlight(state)
+
+	slowPID := z.waitForFetchPID("slow.pid")
+
+	z.send(keyCtrlU + "echo h")
+	z.waitForGhost("echo h", "éllo wörld-foo bar")
+	z.assertFetchStopped(slowPID)
+	z.assertNoJobNotices()
+}
+
+// waitForFetchPID returns the pid a stalling fake fetch wrote to name once it has started.
+func (z *zshPTY) waitForFetchPID(name string) int {
+	z.t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		data, err := os.ReadFile(filepath.Join(z.dir, name))
+		if err == nil && strings.HasSuffix(string(data), "\n") {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				z.t.Fatalf("malformed fetch pid %q in %s", data, name)
+			}
+
+			return pid
+		}
+
+		if time.Now().After(deadline) {
+			z.t.Fatalf("%s: fetch never started; prefixes: %q", name, z.suggestPrefixes())
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// assertFetchStopped checks a canceled fetch was killed and reaped rather than left
+// running or as a zombie.
+func (z *zshPTY) assertFetchStopped(pid int) {
+	z.t.Helper()
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+		if os.IsNotExist(err) {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			z.t.Fatalf("canceled fetch %d still exists: %s", pid, stat)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestZshAutosuggestAcceptKeysOnlyAcceptAtEndOfLine(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{history: []string{"git status --short"}})
+
+	for _, key := range []struct {
+		name     string
+		sequence string
+	}{
+		{"right arrow", keyRight},
+		{"right arrow (application mode)", "\x1bOC"},
+		{"end", "\x1b[F"},
+		{"end (application mode)", "\x1bOF"},
+		{"ctrl+e", "\x05"},
+	} {
+		z.send(keyCtrlU + "gi")
+		z.waitForGhost("gi", "t status --short")
+
+		z.send(keyLeft + key.sequence)
+
+		state := z.state()
+		if state.buffer != "gi" || state.cursor != 2 || state.postDisplay != "t status --short" {
+			t.Fatalf(
+				"%s before the end of the line: state = %v, want cursor moved to 2 and ghost kept",
+				key.name,
+				state,
+			)
+		}
+
+		z.send(key.sequence)
+
+		state = z.state()
+		if state.buffer != "git status --short" || state.cursor != len("git status --short") ||
+			state.postDisplay != "" {
+			t.Fatalf(
+				"%s at the end of the line: state = %v, want the full suggestion accepted",
+				key.name,
+				state,
+			)
+		}
+
+		z.assertGhostHighlight(state)
+	}
+}
+
+func TestZshAutosuggestPartialAcceptFollowsWordchars(t *testing.T) {
+	history := []string{"echo héllo wörld-foo bar"}
+
+	t.Run("default WORDCHARS", func(t *testing.T) {
+		z := startZshPTY(t, zshPTYOptions{history: history})
+
+		z.send("ec")
+		z.waitForGhost("ec", "ho héllo wörld-foo bar")
+
+		for _, step := range []struct {
+			key    string
+			buffer string
+			ghost  string
+		}{
+			{"\x1bf", "echo ", "héllo wörld-foo bar"},
+			{"\x1b[1;5C", "echo héllo ", "wörld-foo bar"},
+			{"\x1b[1;3C", "echo héllo wörld-foo ", "bar"},
+			{"\x1bF", "echo héllo wörld-foo bar", ""},
+		} {
+			z.send(step.key)
+
+			state := z.state()
+			if state.buffer != step.buffer || state.cursor != utf8.RuneCountInString(step.buffer) ||
+				state.postDisplay != step.ghost {
+				t.Fatalf(
+					"after %q: state = %v, want buffer %q and ghost %q",
+					step.key,
+					state,
+					step.buffer,
+					step.ghost,
+				)
+			}
+
+			z.assertGhostHighlight(state)
+		}
+
+		z.send(keyLeft + keyLeft + "\x1bf")
+
+		if state := z.state(); state.cursor != utf8.RuneCountInString("echo héllo wörld-foo bar") {
+			t.Fatalf("partial accept without ghost text should move forward a word: %v", state)
+		}
+	})
+
+	t.Run("empty WORDCHARS", func(t *testing.T) {
+		z := startZshPTY(t, zshPTYOptions{history: history, rcAfter: "WORDCHARS=''"})
+
+		z.send("echo héllo ")
+		z.waitForGhost("echo héllo ", "wörld-foo bar")
+		z.send("\x1bf")
+
+		state := z.state()
+		if state.buffer != "echo héllo wörld-" || state.postDisplay != "foo bar" {
+			t.Fatalf("state = %v, want the word to stop at '-'", state)
+		}
+
+		z.assertGhostHighlight(state)
+	})
+}
+
+func TestZshAutosuggestNeverRunsGhostText(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"print -r -- one two"},
+		rcAfter: `preexec_functions+=(__test_preexec)
+__test_preexec() { print -r -- "$1" >> "$ZDOTDIR/executed" }`,
+	})
+
+	z.send("print -r -- one")
+	z.waitForGhost("print -r -- one", " two")
+	z.sendAndWaitForPrompt(keyEnter)
+
+	state := z.state()
+	if state.buffer != "" || state.postDisplay != "" {
+		t.Fatalf("after enter: state = %v, want an empty line", state)
+	}
+
+	z.assertGhostHighlight(state)
+
+	z.send("print -r -- on")
+	z.waitForGhost("print -r -- on", "e two")
+	z.sendAndWaitForPrompt(keyCtrlC)
+
+	state = z.state()
+	if state.buffer != "" || state.postDisplay != "" {
+		t.Fatalf("after ctrl+c: state = %v, want an empty line", state)
+	}
+
+	z.assertGhostHighlight(state)
+
+	executed, err := os.ReadFile(filepath.Join(z.dir, "executed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(executed); got != "print -r -- one\n" {
+		t.Fatalf("executed commands = %q, want only the typed command", got)
+	}
+
+	if strings.Contains(z.transcript(), "one two\r\n") {
+		t.Fatalf("ghost text reached command output\ntranscript:\n%q", z.transcript())
+	}
+}
+
+func TestZshAutosuggestUpArrowClearsGhostAndNavigates(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{history: []string{"ls -la", "ls -l"}})
+
+	z.send("ls")
+	z.waitForGhost("ls", " -la")
+	z.send(keyUp)
+
+	state := z.state()
+	if state.buffer != "ls -la" || state.postDisplay != "" {
+		t.Fatalf("after up: state = %v, want first match without ghost text", state)
+	}
+
+	z.assertGhostHighlight(state)
+
+	z.send(keyCtrlU + "ls")
+	z.waitForGhost("ls", " -la")
+	z.send(keyUp + keyUp)
+
+	state = z.state()
+	if state.buffer != "ls -l" || state.postDisplay != "" ||
+		state.lastWidget != "__zgod_up_widget" {
+		t.Fatalf("after up twice: state = %v, want second match without ghost text", state)
+	}
+
+	z.assertGhostHighlight(state)
+	z.assertNoJobNotices()
+}
+
+func TestZshAutosuggestPreservesOtherHighlighters(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short"},
+		rcBefore: `autoload -Uz add-zle-hook-widget
+__test_hl() {
+    region_highlight=(${region_highlight:#*memo=zsh-hl})
+    [[ -n $BUFFER ]] && region_highlight+=("0 1 bold,memo=zsh-hl")
+}
+zle -N __test_hl
+add-zle-hook-widget line-pre-redraw __test_hl`,
+	})
+
+	const otherHighlight = "0 1 bold memo=zsh-hl"
+
+	z.send("gi")
+
+	state := z.waitForGhost("gi", "t status --short")
+	if got := state.highlightsWithMemo("zsh-hl"); !slices.Equal(got, []string{otherHighlight}) {
+		t.Fatalf("zsh-hl highlights with ghost text = %q, want [%q]", got, otherHighlight)
+	}
+
+	z.send("x")
+
+	state = z.waitFor("ghost text cleared", func(s zshLineState) bool {
+		return s.buffer == "gix" && s.postDisplay == ""
+	})
+	z.assertGhostHighlight(state)
+
+	if got := state.highlightsWithMemo("zsh-hl"); !slices.Equal(got, []string{otherHighlight}) {
+		t.Fatalf("zsh-hl highlights after clearing = %q, want [%q]", got, otherHighlight)
+	}
+}
+
+// The dump key is itself a widget and would reset the kill state, so this test watches the
+// terminal for each fetch result instead.
+func TestZshAutosuggestKeepsKillAndYankState(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{history: []string{"aaa xyz", "aaa bbb ccc"}})
+
+	mark := len(z.transcript())
+
+	z.send("zzz" + keyCtrlU + "aaa bbb")
+	mark = z.waitForOutput(mark, " ccc")
+	z.send(keyCtrlW)
+	mark = z.waitForOutput(mark, "xyz")
+	z.send(keyCtrlW + keyCtrlY)
+	z.waitForOutput(mark, " ccc")
+	z.send(keyAltY)
+
+	if state := z.state(); state.buffer != "zzz" {
+		t.Fatalf(
+			"kills split or yank-pop refused after fetch results: state = %v, want the earlier kill",
+			state,
+		)
+	}
+}
+
+// A miss with no ghost text on screen must not run a widget, which would reset the kill
+// state of user widgets zgod cannot carry it over for.
+func TestZshAutosuggestMissKeepsCustomKillState(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		rcAfter: `__test_kill() { zle backward-kill-word; zle -f kill }
+zle -N __test_kill
+bindkey '^Xk' __test_kill`,
+	})
+
+	z.send("aaa bbb ccc" + "\x18k")
+	z.waitForFetchOf("aaa bbb ")
+	z.send("\x18k" + keyCtrlY)
+
+	if state := z.state(); state.buffer != "aaa bbb ccc" {
+		t.Fatalf(
+			"consecutive kills split by a fetch miss: state = %v, want %q",
+			state,
+			"aaa bbb ccc",
+		)
+	}
+}
+
+func TestZshAutosuggestWaitsForCompleteReplyWithoutBlocking(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		tail  string
+		ghost string
+	}{
+		{"line completed after a stall", "Z\n", "XYZ"},
+		{"closed without a newline", "Z", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			z := startZshPTY(t, zshPTYOptions{
+				partialPrefix: "ab",
+				partialHead:   "abXY",
+				partialTail:   test.tail,
+			})
+
+			z.send("ab")
+			pid := z.waitForFetchPID("partial.pid")
+
+			// The fetch has written half a line and stalls, so keys must still be handled
+			// and the fragment must not be shown.
+			if state := z.state(); state.buffer != "ab" || state.postDisplay != "" {
+				t.Fatalf("while the reply is partial: state = %v, want no ghost text", state)
+			}
+
+			if err := os.WriteFile(filepath.Join(z.dir, "release"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			z.assertFetchStopped(pid)
+
+			if test.ghost != "" {
+				z.waitForGhost("ab", test.ghost)
+				return
+			}
+
+			state := z.state()
+			if state.buffer != "ab" || state.postDisplay != "" {
+				t.Fatalf("after an unterminated reply: state = %v, want no ghost text", state)
+			}
+
+			z.assertGhostHighlight(state)
+			z.send("c")
+
+			if typed := z.state(); typed.buffer != "abc" {
+				t.Fatalf("typing after an unterminated reply: state = %v, want %q", typed, "abc")
+			}
+		})
+	}
+}
+
+func TestZshAutosuggestLeavesForeignPostdisplayAlone(t *testing.T) {
+	const foreign = " [foreign]"
+
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short"},
+		rcAfter: `__test_foreign() { POSTDISPLAY=" [foreign]" }
+zle -N __test_foreign
+bindkey '^Xf' __test_foreign`,
+	})
+
+	assertForeign := func(step string, buffer string) {
+		t.Helper()
+
+		state := z.state()
+		if state.buffer != buffer || state.postDisplay != foreign {
+			t.Fatalf(
+				"%s: state = %v, want buffer %q and the foreign POSTDISPLAY",
+				step,
+				state,
+				buffer,
+			)
+		}
+
+		if entries := state.highlightsWithMemo("zgod-suggest"); len(entries) != 0 {
+			t.Fatalf("%s: foreign POSTDISPLAY styled as ghost text: %v", step, state)
+		}
+	}
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+	z.send("\x18f")
+	assertForeign("after another widget set it", "gi")
+
+	for _, key := range []struct {
+		name     string
+		sequence string
+	}{
+		{"right arrow", keyRight},
+		{"ctrl+e", "\x05"},
+		{"alt+f", "\x1bf"},
+	} {
+		z.send(key.sequence)
+		assertForeign(key.name+" at the end of the line", "gi")
+	}
+
+	// "git" has a matching suggestion and "gitx" does not.
+	for _, buffer := range []string{"git", "gitx"} {
+		z.send(buffer[len(buffer)-1:])
+		z.waitForFetchOf(buffer)
+		assertForeign("after the fetch for "+strconv.Quote(buffer), buffer)
+	}
+
+	z.send("\x12")
+	assertForeign("after the search widget cleared suggestions", "gitx")
+}
+
+// waitForFetchOf waits until a fetch for prefix has run, then gives its reply time to land.
+func (z *zshPTY) waitForFetchOf(prefix string) {
+	z.t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for !slices.Contains(z.suggestPrefixes(), prefix) {
+		if time.Now().After(deadline) {
+			z.t.Fatalf("no fetch for %q; prefixes: %q", prefix, z.suggestPrefixes())
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+}
+
+func TestZshAutosuggestResumesAfterViCommandMode(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history:  []string{"git status --short"},
+		rcBefore: "bindkey -v",
+	})
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+	z.send("\x1b")
+
+	state := z.waitFor("vi command mode", func(s zshLineState) bool {
+		return s.keymap == "vicmd"
+	})
+	if state.buffer != "gi" || state.postDisplay != "" {
+		t.Fatalf("in vi command mode: state = %v, want no ghost text", state)
+	}
+
+	z.assertGhostHighlight(state)
+
+	// Appending returns to insert mode without editing the line.
+	z.send("A")
+	z.waitForGhost("gi", "t status --short")
+}
+
+func TestZshAutosuggestResumesAfterRegionDeactivates(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short"},
+		rcAfter: "bindkey '^Xr' deactivate-region",
+	})
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+	z.send("\x00")
+
+	state := z.state()
+	if state.buffer != "gi" || state.postDisplay != "" {
+		t.Fatalf("with an active region: state = %v, want no ghost text", state)
+	}
+
+	z.assertGhostHighlight(state)
+	z.send("\x18r")
+	z.waitForGhost("gi", "t status --short")
+}
+
+// Keys typed during incremental search end the search, so a redraw hook records the line
+// editor state instead of the dump key.
+func TestZshAutosuggestStaysHiddenDuringIncrementalSearch(t *testing.T) {
+	const searched = "print -r -- git stash"
+
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short", searched + " list"},
+		rcAfter: `__test_redraw() {
+    print -rn -- "$BUFFER"$'\x1f'"$POSTDISPLAY"$'\x1e' >> "$ZDOTDIR/redraws"
+}
+zle -N __test_redraw
+add-zle-hook-widget line-pre-redraw __test_redraw
+bindkey '^Xs' history-incremental-search-backward`,
+	})
+
+	z.sendAndWaitForPrompt(searched + keyEnter)
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+
+	fetches := len(z.suggestPrefixes())
+	start := len(z.redraws())
+
+	z.send("\x18s" + "stash")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(z.redraws()[start:], [2]string{searched, ""}) &&
+		!slices.Contains(z.redraws()[start:], [2]string{searched, " list"}) {
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"incremental search never matched %q; redraws: %q",
+				searched,
+				z.redraws()[start:],
+			)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Leave time for a fetch of the matched line to answer before ending the search.
+	time.Sleep(300 * time.Millisecond)
+
+	during := z.redraws()[start:]
+
+	z.send("\x07")
+	z.waitForGhost("gi", "t status --short")
+
+	for _, redraw := range during {
+		if redraw[1] != "" {
+			t.Fatalf("ghost text during incremental search: redraws %q", during)
+		}
+	}
+
+	if prefixes := z.suggestPrefixes()[fetches:]; slices.Contains(prefixes, searched) {
+		t.Fatalf("fetched suggestions during incremental search: %q", prefixes)
+	}
+}
+
+func (z *zshPTY) redraws() [][2]string {
+	z.t.Helper()
+
+	data, err := os.ReadFile(filepath.Join(z.dir, "redraws"))
+	if err != nil && !os.IsNotExist(err) {
+		z.t.Fatal(err)
+	}
+
+	var redraws [][2]string
+
+	for record := range strings.SplitSeq(string(data), "\x1e") {
+		if buffer, postDisplay, ok := strings.Cut(record, "\x1f"); ok {
+			redraws = append(redraws, [2]string{buffer, postDisplay})
+		}
+	}
+
+	return redraws
+}
+
+var zshErrorText = regexp.MustCompile(
+	`zsh:|zle:|not found|no such|add-zle-hook-widget|bad (option|pattern|math)`,
+)
+
+func TestZshAutosuggestStaysOffWhenDisabledOrUnsupported(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		opts zshPTYOptions
+	}{
+		{"disabled by config", zshPTYOptions{init: InitOptions{DisableAutosuggest: true}}},
+		{"zsh older than 5.9", zshPTYOptions{rcBefore: "ZSH_VERSION=5.8"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.opts.history = []string{"git status --short"}
+			z := startZshPTY(t, test.opts)
+
+			z.sendAndWaitForPrompt(
+				`print -r -- ${+widgets[__zgod_suggest_pre_redraw]} ${+functions[__zgod_suggest_fetch]} > hooks` +
+					keyEnter,
+			)
+
+			hooks, err := os.ReadFile(filepath.Join(z.dir, "hooks"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := string(hooks); got != "0 0\n" {
+				t.Fatalf("autosuggest widget and functions defined = %q, want %q", got, "0 0\n")
+			}
+
+			z.send("gi")
+
+			if state := z.state(); state.buffer != "gi" || state.postDisplay != "" {
+				t.Fatalf("after typing: state = %v, want no ghost text", state)
+			}
+
+			z.send(keyUp)
+
+			if state := z.state(); state.buffer != "git status --short" {
+				t.Fatalf("up arrow: state = %v, want the history match", state)
+			}
+
+			if prefixes := z.suggestPrefixes(); !slices.Equal(prefixes, []string{"gi"}) {
+				t.Fatalf("suggest calls = %q, want only the up arrow lookup", prefixes)
+			}
+
+			if problem := zshErrorText.FindString(z.transcript()); problem != "" {
+				t.Fatalf("terminal shows error %q\ntranscript:\n%q", problem, z.transcript())
+			}
+		})
 	}
 }
 

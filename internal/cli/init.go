@@ -32,9 +32,11 @@ func registerInitCommand(root *cobra.Command) {
 			}
 
 			opts := shell.InitOptions{
-				ConfigPath:     flagString(cmd, "config"),
-				BinPath:        shell.CurrentExecutablePath(),
-				DisableUpArrow: !cfg.Suggest.EnableUpArrow,
+				ConfigPath:         flagString(cmd, "config"),
+				BinPath:            shell.CurrentExecutablePath(),
+				DisableUpArrow:     !cfg.Suggest.EnableUpArrow,
+				DisableAutosuggest: !cfg.Suggest.EnableAutosuggest,
+				SuggestMaxLength:   cfg.Suggest.MaxLength,
 			}
 
 			script, err := shell.InitScript(s, opts)

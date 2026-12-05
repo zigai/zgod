@@ -23,6 +23,10 @@ type InitOptions struct {
 	BinPath    string
 	//exhaustruct:optional
 	DisableUpArrow bool
+	//exhaustruct:optional
+	DisableAutosuggest bool
+	// SuggestMaxLength is the longest line that gets ghost text; 0 disables the limit.
+	SuggestMaxLength int
 }
 
 func InitScript(s Shell, opts InitOptions) (string, error) {

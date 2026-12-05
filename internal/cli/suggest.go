@@ -64,10 +64,6 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	if err := drainPendingRecordsForSearch(dbPath); err != nil {
-		return err
-	}
-
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -104,8 +100,11 @@ func openSuggestDatabase(dbPath string) (*sql.DB, error) {
 }
 
 func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) {
+	// Shells run suggest while the user types in any directory, so an untrusted
+	// ./.zgod.toml must not redirect it to another database.
 	opts := configOptions(cmd)
 	opts.NoCreate = true
+	opts.NoLocalConfig = true
 
 	cfg, err := config.LoadWithOptions(opts)
 	if err != nil {
