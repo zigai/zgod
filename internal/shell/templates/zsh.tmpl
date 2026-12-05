@@ -241,57 +241,91 @@ typeset -g __zgod_suggest_enabled=0
 # Ghost text relies on zle -f nolast and region_highlight memos, both new in zsh 5.9.
 if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     __zgod_suggest_enabled=1
-    autoload -Uz add-zle-hook-widget
+    autoload -Uz add-zle-hook-widget add-zsh-hook
 
     typeset -g ZGOD_SUGGEST_STYLE="${ZGOD_SUGGEST_STYLE:-fg=8}"
     typeset -g ZGOD_SUGGEST_MAXLENGTH="${ZGOD_SUGGEST_MAXLENGTH:-{{.SuggestMaxLength}}}"
     typeset -g __zgod_suggest_paused="${__zgod_suggest_paused:-0}"
-    typeset -g __zgod_suggest_fd=""
-    typeset -g __zgod_suggest_pid=""
-    typeset -g __zgod_suggest_reply=""
+    # Re-sourcing keeps a running server and its pipes.
+    typeset -g __zgod_suggest_in_fd="${__zgod_suggest_in_fd-}"
+    typeset -g __zgod_suggest_out_fd="${__zgod_suggest_out_fd-}"
+    typeset -g __zgod_suggest_pid="${__zgod_suggest_pid-}"
+    typeset -g __zgod_suggest_reply="${__zgod_suggest_reply-}"
+    typeset -gi __zgod_suggest_seq="${__zgod_suggest_seq:-0}"
+    typeset -gi __zgod_suggest_sent="${__zgod_suggest_sent:-0}"
+    typeset -gi __zgod_suggest_busy="${__zgod_suggest_busy:-0}"
     typeset -g __zgod_suggest_req_buf=""
+    typeset -g __zgod_suggest_req_cwd=""
     typeset -g __zgod_suggest_last_buf=""
     typeset -g __zgod_suggest_text=""
     typeset -g __zgod_suggest_owned=""
     typeset -g __zgod_suggest_cwd=""
 
-    # A fetch writes its pid line, then one newline-terminated suggestion. Reads never
-    # wait, so a stalled fetch cannot block the line editor.
-    __zgod_suggest_read() {
-        local chunk
-        sysread -t 0 -s 4096 -i "$__zgod_suggest_fd" chunk || return
-        __zgod_suggest_reply+="$chunk"
-    }
-
-    __zgod_suggest_take_pid() {
-        [[ -z "$__zgod_suggest_pid" && "$__zgod_suggest_reply" == *$'\n'* ]] || return 0
-        __zgod_suggest_pid="${__zgod_suggest_reply%%$'\n'*}"
-        __zgod_suggest_reply="${__zgod_suggest_reply#*$'\n'}"
-    }
-
-    __zgod_suggest_release() {
-        if [[ -n "$__zgod_suggest_fd" ]]; then
-            zle -F "$__zgod_suggest_fd" 2>/dev/null
-            { exec {__zgod_suggest_fd}<&-; } 2>/dev/null
+    # One `zgod suggest --serve` coproc answers every fetch, started on the first one. Requests
+    # are "S <seq> <cwd bytes> <buffer bytes>\n<cwd><buffer>" and replies "R <seq> <text>\n".
+    __zgod_suggest_stop() {
+        if [[ -n "$__zgod_suggest_out_fd" ]]; then
+            zle -F "$__zgod_suggest_out_fd" 2>/dev/null
+            { exec {__zgod_suggest_out_fd}<&-; } 2>/dev/null
         fi
-        __zgod_suggest_fd=""
+        if [[ -n "$__zgod_suggest_in_fd" ]]; then
+            { exec {__zgod_suggest_in_fd}>&-; } 2>/dev/null
+        fi
+        __zgod_suggest_in_fd=""
+        __zgod_suggest_out_fd=""
         __zgod_suggest_pid=""
         __zgod_suggest_reply=""
+        __zgod_suggest_busy=0
     }
 
-    # Only a fetch whose pipe is still open is signaled: once it reaches EOF its pid may
-    # already be reaped and reused.
-    __zgod_suggest_cancel() {
+    # Starting a coproc replaces the shell's previous one, so the server's pipes move to
+    # numbered fds and a no-op coproc takes the coproc slot. Both jobs are disowned so the
+    # prompt never reports them.
+    __zgod_suggest_start() {
         emulate -L zsh
-        if [[ -n "$__zgod_suggest_fd" ]]; then
-            __zgod_suggest_read
-            local rc=$?
-            __zgod_suggest_take_pid
-            if (( rc == 0 || rc == 4 )) && [[ -n "$__zgod_suggest_pid" ]]; then
-                kill "$__zgod_suggest_pid" 2>/dev/null
-            fi
+        setopt NO_MONITOR NO_NOTIFY
+        [[ -n "$__zgod_suggest_in_fd" ]] && return 0
+        __zgod_has_command || return 1
+        coproc "$__zgod_bin" suggest --serve --limit 1 --skip-exact --single-line --exclude-global 2>/dev/null
+        __zgod_suggest_pid=$!
+        exec {__zgod_suggest_in_fd}>&p {__zgod_suggest_out_fd}<&p
+        disown %+ 2>/dev/null
+        coproc : 2>/dev/null
+        disown %+ 2>/dev/null
+        zle -F "$__zgod_suggest_out_fd" __zgod_suggest_async_cb 2>/dev/null || {
+            __zgod_suggest_stop
+            return 1
+        }
+    }
+
+    # The server answers in order, so at most one request is in flight: a pipe it stops
+    # reading can never fill and block the line editor. Later fetches wait in req_buf.
+    __zgod_suggest_send() {
+        local -i cwd_bytes buf_bytes
+        () {
+            local LC_ALL=C
+            cwd_bytes=${#__zgod_suggest_req_cwd}
+            buf_bytes=${#__zgod_suggest_req_buf}
+        }
+        print -rn -u "$__zgod_suggest_in_fd" -- \
+            "S $__zgod_suggest_seq $cwd_bytes $buf_bytes"$'\n'"$__zgod_suggest_req_cwd$__zgod_suggest_req_buf" \
+            2>/dev/null || return 1
+        __zgod_suggest_sent=$__zgod_suggest_seq
+        __zgod_suggest_busy=1
+    }
+
+    __zgod_suggest_exit() {
+        if [[ -n "$__zgod_suggest_in_fd" ]]; then
+            print -rn -u "$__zgod_suggest_in_fd" -- $'Q\n' 2>/dev/null
         fi
-        __zgod_suggest_release
+        __zgod_suggest_stop
+    }
+
+    # A newer sequence number makes any reply still in flight stale, so canceling never
+    # signals or restarts the server.
+    __zgod_suggest_cancel() {
+        (( ++__zgod_suggest_seq ))
+        __zgod_suggest_req_buf=""
     }
 
     __zgod_suggest_reset() {
@@ -363,24 +397,18 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         __zgod_suggest_last_buf=""
     }
 
+    # A write fails once the server has exited, so restart it once and resend.
     __zgod_suggest_fetch() {
         emulate -L zsh
-        setopt NO_MONITOR NO_NOTIFY
-        __zgod_suggest_cancel
-        __zgod_has_command || return 0
+        (( ++__zgod_suggest_seq ))
         __zgod_suggest_req_buf="$BUFFER"
-        # zsh leaves $! unset for this process substitution, so the child reports its pid.
-        exec {__zgod_suggest_fd}< <(
-            print -r -- "${sysparams[pid]}"
-            exec "$__zgod_bin" suggest \
-                --cwd "$PWD" \
-                --prefix "$BUFFER" \
-                --limit 1 \
-                --skip-exact \
-                --single-line \
-                --exclude-global </dev/null 2>/dev/null
-        )
-        zle -F "$__zgod_suggest_fd" __zgod_suggest_async_cb 2>/dev/null || __zgod_suggest_release
+        __zgod_suggest_req_cwd="$PWD"
+        (( __zgod_suggest_busy )) && return 0
+        __zgod_suggest_start && __zgod_suggest_send && return 0
+        __zgod_suggest_stop
+        __zgod_suggest_start && __zgod_suggest_send && return 0
+        __zgod_suggest_stop
+        __zgod_suggest_req_buf=""
     }
 
     # A plain fd handler rather than a -w widget, and a -f nolast widget call, so a
@@ -389,27 +417,44 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     __zgod_suggest_async_cb() {
         emulate -L zsh
         local fd="$1"
-        if [[ "$fd" != "$__zgod_suggest_fd" ]]; then
+        if [[ "$fd" != "$__zgod_suggest_out_fd" ]]; then
             zle -F "$fd" 2>/dev/null
             { exec {fd}<&-; } 2>/dev/null
             return 0
         fi
 
-        local rc=2
-        if [[ -z "$2" || "$2" == hup ]]; then
-            __zgod_suggest_read
+        # Reads never wait, so a stalled or partial reply cannot block the line editor.
+        local chunk
+        local -i rc
+        while true; do
+            sysread -t 0 -s 4096 -i "$fd" chunk
             rc=$?
-        fi
-        (( rc == 4 )) && return 0
-        if (( rc == 0 )); then
-            __zgod_suggest_take_pid
-            [[ -n "$__zgod_suggest_pid" && "$__zgod_suggest_reply" == *$'\n'* ]] || return 0
-        fi
+            (( rc == 0 )) || break
+            __zgod_suggest_reply+="$chunk"
+        done
 
-        # EOF or a read error before a complete suggestion line discards the fragment.
-        local result=""
-        (( rc == 0 )) && result="${__zgod_suggest_reply%%$'\n'*}"
-        __zgod_suggest_release
+        local line result="" found=0
+        while [[ "$__zgod_suggest_reply" == *$'\n'* ]]; do
+            line="${__zgod_suggest_reply%%$'\n'*}"
+            __zgod_suggest_reply="${__zgod_suggest_reply#*$'\n'}"
+            [[ "$line" == "R "* ]] || continue
+            __zgod_suggest_busy=0
+            line="${line#R }"
+            [[ "${line%% *}" == "$__zgod_suggest_seq" ]] || continue
+            found=1
+            result=""
+            [[ "$line" == *" "* ]] && result="${line#* }"
+        done
+
+        # EOF or a read error drops any partial reply; the next fetch starts a new server.
+        if (( rc != 4 )); then
+            __zgod_suggest_stop
+        elif (( ! __zgod_suggest_busy && __zgod_suggest_sent != __zgod_suggest_seq )) \
+            && [[ -n "$__zgod_suggest_req_buf" ]]; then
+            __zgod_suggest_send || __zgod_suggest_stop
+        fi
+        (( found )) || return 0
+
         [[ "$result" == "$__zgod_suggest_req_buf"?* ]] || result=""
 
         # Every widget call resets the kill and yank state, so skip replies that change
@@ -604,6 +649,7 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     add-zle-hook-widget line-pre-redraw __zgod_suggest_pre_redraw
     add-zle-hook-widget line-finish __zgod_suggest_invalidate
     add-zle-hook-widget isearch-update __zgod_suggest_invalidate
+    add-zsh-hook zshexit __zgod_suggest_exit
 
     for _zgod_w in forward-char end-of-line vi-forward-char vi-end-of-line vi-add-eol; do
         __zgod_suggest_wrap_widget "$_zgod_w" __zgod_suggest_widget_accept

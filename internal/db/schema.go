@@ -156,8 +156,8 @@ func ValidateHistorySchema(db *sql.DB) error {
 	return nil
 }
 
-func ValidateSupportedSchemaVersion(db *sql.DB) error {
-	_, err := validateSupportedSchemaVersion(context.Background(), db)
+func ValidateSupportedSchemaVersion(ctx context.Context, db *sql.DB) error {
+	_, err := validateSupportedSchemaVersion(ctx, db)
 	return err
 }
 

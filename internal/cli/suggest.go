@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -28,7 +29,8 @@ func registerSuggestCommand(root *cobra.Command) {
 			"git repository root, and global history.",
 		Example: "  zgod suggest --prefix 'git '\n" +
 			"  zgod suggest --cwd /path/to/repo --limit 50 --null\n" +
-			"  zgod suggest --prefix 'cargo ' --limit 1 --skip-exact --single-line --exclude-global",
+			"  zgod suggest --prefix 'cargo ' --limit 1 --skip-exact --single-line --exclude-global\n" +
+			"  zgod suggest --serve --skip-exact --exclude-global",
 	}
 	suggestCmd.Flags().
 		String("cwd", "", "Directory to prioritize (defaults to current working directory)")
@@ -46,6 +48,9 @@ func registerSuggestCommand(root *cobra.Command) {
 		Bool("exclude-global", false, "Apply suggest.exclude_global globs to global fallback results")
 	suggestCmd.Flags().
 		Bool("null", false, "Separate suggestions with NUL bytes instead of newlines")
+	suggestCmd.Flags().
+		Bool("serve", false, "Answer single-line suggestion requests from stdin until Q or EOF "+
+			"(for shell integrations)")
 	root.AddCommand(suggestCmd)
 }
 
@@ -55,10 +60,35 @@ func validateSuggest(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: --limit must be between 1 and %d", errUsage, maxSuggestLimit)
 	}
 
+	if !flagBool(cmd, "serve") {
+		return nil
+	}
+
+	if cmd.Flags().Changed("limit") && limit != 1 {
+		return fmt.Errorf(
+			"%w: --serve answers one suggestion per request; omit --limit or use 1",
+			errUsage,
+		)
+	}
+
+	for _, name := range []string{"cwd", "repo-root", "prefix", "session", "include-last-fail", "null"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("%w: --%s cannot be combined with --serve", errUsage, name)
+		}
+	}
+
+	if cmd.Flags().Changed("single-line") && !flagBool(cmd, "single-line") {
+		return fmt.Errorf("%w: --serve always omits multiline commands", errUsage)
+	}
+
 	return nil
 }
 
 func runSuggest(cmd *cobra.Command, _ []string) error {
+	if flagBool(cmd, "serve") {
+		return runSuggestServer(cmd)
+	}
+
 	dbPath, suggestOpts, err := buildSuggestRequest(cmd)
 	if err != nil {
 		return err
@@ -68,7 +98,7 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	database, err := openSuggestDatabase(dbPath)
+	database, err := openSuggestDatabase(cmd.Context(), dbPath)
 	if err != nil {
 		return err
 	}
@@ -85,13 +115,13 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 
 // openSuggestDatabase skips the history column check that search does: suggest runs on
 // every keystroke, and a missing or malformed history table fails its query loudly.
-func openSuggestDatabase(dbPath string) (*sql.DB, error) {
+func openSuggestDatabase(ctx context.Context, dbPath string) (*sql.DB, error) {
 	database, err := db.OpenReadOnly(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("opening suggest database read-only %q: %w", dbPath, err)
 	}
 
-	if err = db.ValidateSupportedSchemaVersion(database); err != nil {
+	if err = db.ValidateSupportedSchemaVersion(ctx, database); err != nil {
 		_ = database.Close()
 		return nil, fmt.Errorf("validating history schema version: %w", err)
 	}
@@ -100,15 +130,9 @@ func openSuggestDatabase(dbPath string) (*sql.DB, error) {
 }
 
 func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) {
-	// Shells run suggest while the user types in any directory, so an untrusted
-	// ./.zgod.toml must not redirect it to another database.
-	opts := configOptions(cmd)
-	opts.NoCreate = true
-	opts.NoLocalConfig = true
-
-	cfg, err := config.LoadWithOptions(opts)
+	cfg, dbPath, err := loadSuggestConfig(cmd)
 	if err != nil {
-		return "", db.SuggestOptions{}, fmt.Errorf("loading configuration: %w", err)
+		return "", db.SuggestOptions{}, err
 	}
 
 	cwd := flagString(cmd, "cwd")
@@ -124,14 +148,43 @@ func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) 
 		repoRoot = findGitRoot(cwd)
 	}
 
-	dbPath, err := cfg.DatabasePath()
+	limit, _ := cmd.Flags().GetInt("limit")
+	suggestOpts := suggestFilterOptions(cmd, cfg, limit, flagBool(cmd, "single-line"))
+	suggestOpts.CWD = cwd
+	suggestOpts.RepoRoot = repoRoot
+	suggestOpts.Prefix = flagString(cmd, "prefix")
+	suggestOpts.SessionID = flagString(cmd, "session")
+	suggestOpts.IncludeLastFail = flagBool(cmd, "include-last-fail")
+
+	return dbPath, suggestOpts, nil
+}
+
+func loadSuggestConfig(cmd *cobra.Command) (config.Config, string, error) {
+	// Shells run suggest while the user types in any directory, so an untrusted
+	// ./.zgod.toml must not redirect it to another database.
+	opts := configOptions(cmd)
+	opts.NoCreate = true
+	opts.NoLocalConfig = true
+
+	cfg, err := config.LoadWithOptions(opts)
 	if err != nil {
-		return "", db.SuggestOptions{}, fmt.Errorf("resolving database: %w", err)
+		return config.Config{}, "", fmt.Errorf("loading configuration: %w", err)
 	}
 
-	limit, _ := cmd.Flags().GetInt("limit")
-	singleLine := flagBool(cmd, "single-line")
+	dbPath, err := cfg.DatabasePath()
+	if err != nil {
+		return config.Config{}, "", fmt.Errorf("resolving database: %w", err)
+	}
 
+	return cfg, dbPath, nil
+}
+
+func suggestFilterOptions(
+	cmd *cobra.Command,
+	cfg config.Config,
+	limit int,
+	singleLine bool,
+) db.SuggestOptions {
 	maxLength := 0
 	if singleLine {
 		maxLength = cfg.Suggest.MaxLength
@@ -142,18 +195,13 @@ func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) 
 		excludeGlobal = cfg.Suggest.ExcludeGlobal
 	}
 
-	return dbPath, db.SuggestOptions{
-		CWD:             cwd,
-		RepoRoot:        repoRoot,
-		Prefix:          flagString(cmd, "prefix"),
-		SessionID:       flagString(cmd, "session"),
-		Limit:           limit,
-		IncludeLastFail: flagBool(cmd, "include-last-fail"),
-		SkipExact:       flagBool(cmd, "skip-exact"),
-		SingleLine:      singleLine,
-		MaxLength:       maxLength,
-		ExcludeGlobal:   excludeGlobal,
-	}, nil
+	return db.SuggestOptions{
+		Limit:         limit,
+		SkipExact:     flagBool(cmd, "skip-exact"),
+		SingleLine:    singleLine,
+		MaxLength:     maxLength,
+		ExcludeGlobal: excludeGlobal,
+	}
 }
 
 func writeSuggestions(cmd *cobra.Command, results []string, nullDelimited bool) error {

@@ -1,0 +1,315 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/charmbracelet/x/term"
+	"github.com/spf13/cobra"
+
+	"github.com/zigai/zgod/internal/db"
+)
+
+var (
+	errMalformedSuggestRequest = errors.New("malformed suggest request")
+	errSuggestDatabaseMissing  = errors.New("suggest database does not exist")
+)
+
+type suggestServer struct {
+	dbPath      string
+	opts        db.SuggestOptions
+	useRepoRoot bool
+
+	//exhaustruct:optional
+	database *sql.DB
+	//exhaustruct:optional
+	dbFile os.FileInfo
+
+	//exhaustruct:optional
+	rootCWD string
+	//exhaustruct:optional
+	rootCWDInfo os.FileInfo
+	//exhaustruct:optional
+	root string
+}
+
+type suggestRequest struct {
+	seq    string
+	cwd    string
+	prefix string
+}
+
+func runSuggestServer(cmd *cobra.Command) error {
+	cfg, dbPath, err := loadSuggestConfig(cmd)
+	if err != nil {
+		return err
+	}
+
+	// A server run by hand stays in the foreground so it can read the terminal.
+	if file, ok := cmd.InOrStdin().(*os.File); ok && !term.IsTerminal(file.Fd()) {
+		leaveTerminalProcessGroup()
+	}
+
+	server := &suggestServer{
+		dbPath:      dbPath,
+		opts:        suggestFilterOptions(cmd, cfg, 1, true),
+		useRepoRoot: cfg.Suggest.UseRepoRoot,
+	}
+	defer server.closeDatabase()
+
+	return server.serve(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+}
+
+func (s *suggestServer) serve(
+	ctx context.Context,
+	input io.Reader,
+	output io.Writer,
+	diagnostics io.Writer,
+) error {
+	reader := bufio.NewReader(input)
+	writer := bufio.NewWriter(output)
+
+	var (
+		payload []byte
+		reply   []byte
+	)
+
+	for {
+		request, ok, err := readSuggestRequest(reader, &payload)
+		if err != nil || !ok {
+			return err
+		}
+
+		suggestion, err := s.suggest(ctx, request.cwd, request.prefix)
+		if err != nil {
+			// A failed lookup answers with no suggestion so the shell keeps its server.
+			if _, writeErr := fmt.Fprintf(
+				diagnostics,
+				"zgod suggest --serve: %v\n",
+				err,
+			); writeErr != nil {
+				return fmt.Errorf("writing diagnostics: %w", writeErr)
+			}
+		}
+
+		reply = append(reply[:0], "R "...)
+		reply = append(reply, request.seq...)
+
+		if suggestion != "" {
+			reply = append(reply, ' ')
+			reply = append(reply, suggestion...)
+		}
+
+		reply = append(reply, '\n')
+
+		if _, err = writer.Write(reply); err != nil {
+			return fmt.Errorf("writing suggestion: %w", err)
+		}
+
+		if err = writer.Flush(); err != nil {
+			return fmt.Errorf("writing suggestion: %w", err)
+		}
+	}
+}
+
+func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, bool, error) {
+	for {
+		line, err := reader.ReadSlice('\n')
+		if errors.Is(err, io.EOF) {
+			return suggestRequest{}, false, nil
+		}
+
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return suggestRequest{}, false, fmt.Errorf(
+				"%w: header longer than %d bytes",
+				errMalformedSuggestRequest,
+				reader.Size(),
+			)
+		}
+
+		if err != nil {
+			return suggestRequest{}, false, fmt.Errorf("reading suggest request: %w", err)
+		}
+
+		header := string(line[:len(line)-1])
+		switch header {
+		case "":
+			continue
+		case "Q":
+			return suggestRequest{}, false, nil
+		}
+
+		// Without a valid header the payload length is unknown, so the stream cannot resync.
+		seq, cwdBytes, prefixBytes, err := parseSuggestRequestHeader(header)
+		if err != nil {
+			return suggestRequest{}, false, err
+		}
+
+		*payload = slices.Grow((*payload)[:0], cwdBytes+prefixBytes)[:cwdBytes+prefixBytes]
+		if _, err = io.ReadFull(reader, *payload); err != nil {
+			// A client that disconnects partway through a request ends the session cleanly.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return suggestRequest{}, false, nil
+			}
+
+			return suggestRequest{}, false, fmt.Errorf("reading suggest request: %w", err)
+		}
+
+		return suggestRequest{
+			seq:    seq,
+			cwd:    string((*payload)[:cwdBytes]),
+			prefix: string((*payload)[cwdBytes:]),
+		}, true, nil
+	}
+}
+
+func parseSuggestRequestHeader(header string) (string, int, int, error) {
+	fields := strings.Split(header, " ")
+	if len(fields) != 4 || fields[0] != "S" {
+		return "", 0, 0, fmt.Errorf("%w: %q", errMalformedSuggestRequest, header)
+	}
+
+	if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
+		return "", 0, 0, fmt.Errorf("%w: sequence %q", errMalformedSuggestRequest, fields[1])
+	}
+
+	cwdBytes, cwdErr := strconv.Atoi(fields[2])
+	prefixBytes, prefixErr := strconv.Atoi(fields[3])
+
+	if cwdErr != nil || prefixErr != nil || cwdBytes < 0 || prefixBytes < 0 ||
+		cwdBytes > maxCommandBytes || prefixBytes > maxCommandBytes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: lengths must be 0 to %d bytes in %q",
+			errMalformedSuggestRequest,
+			maxCommandBytes,
+			header,
+		)
+	}
+
+	return fields[1], cwdBytes, prefixBytes, nil
+}
+
+func (s *suggestServer) suggest(ctx context.Context, cwd string, prefix string) (string, error) {
+	opts := s.opts
+	opts.CWD = cwd
+	opts.Prefix = prefix
+	opts.RepoRoot = s.repoRoot(cwd)
+
+	results, err := s.query(ctx, opts)
+	if err != nil && !errors.Is(err, errSuggestDatabaseMissing) {
+		// The handle may outlive its file, so a failed lookup retries once on a fresh one.
+		s.closeDatabase()
+		results, err = s.query(ctx, opts)
+	}
+
+	if errors.Is(err, errSuggestDatabaseMissing) {
+		return "", nil
+	}
+
+	if err != nil {
+		s.closeDatabase()
+		return "", err
+	}
+
+	if len(results) == 0 {
+		return "", nil
+	}
+
+	return results[0], nil
+}
+
+func (s *suggestServer) query(ctx context.Context, opts db.SuggestOptions) ([]string, error) {
+	database, err := s.currentDatabase(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := db.NewHistoryRepo(database).Suggest(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("suggesting history: %w", err)
+	}
+
+	return results, nil
+}
+
+func (s *suggestServer) currentDatabase(ctx context.Context) (*sql.DB, error) {
+	info, err := os.Stat(s.dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		s.closeDatabase()
+		return nil, fmt.Errorf("%w: %q", errSuggestDatabaseMissing, s.dbPath)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("stating database %q: %w", s.dbPath, err)
+	}
+
+	// A restore or atomic rename puts a different file at the path the open handle came from.
+	if s.database != nil && os.SameFile(s.dbFile, info) {
+		return s.database, nil
+	}
+
+	s.closeDatabase()
+
+	database, err := openSuggestDatabase(ctx, s.dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	s.database = database
+	s.dbFile = info
+
+	return database, nil
+}
+
+func (s *suggestServer) closeDatabase() {
+	if s.database != nil {
+		_ = s.database.Close()
+	}
+
+	s.database = nil
+	s.dbFile = nil
+}
+
+func (s *suggestServer) repoRoot(cwd string) string {
+	if !s.useRepoRoot || cwd == "" {
+		return ""
+	}
+
+	info, err := os.Stat(cwd)
+	if err != nil {
+		s.rootCWDInfo = nil
+		return findGitRoot(cwd)
+	}
+
+	// Creating .git in cwd changes its modification time, and removing the found root's .git
+	// is checked directly, so typing in one directory repeats neither lookup walk.
+	if s.rootCWDInfo != nil && cwd == s.rootCWD && os.SameFile(info, s.rootCWDInfo) &&
+		info.ModTime().Equal(s.rootCWDInfo.ModTime()) && s.rootStillExists() {
+		return s.root
+	}
+
+	s.rootCWD = cwd
+	s.rootCWDInfo = info
+	s.root = findGitRoot(cwd)
+
+	return s.root
+}
+
+func (s *suggestServer) rootStillExists() bool {
+	if s.root == "" {
+		return true
+	}
+
+	_, err := os.Stat(filepath.Join(s.root, ".git"))
+
+	return err == nil
+}

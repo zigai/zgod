@@ -12,6 +12,9 @@ import (
 	"unicode/utf8"
 )
 
+// SuggestOptions selects history suggestions. Zero fields turn their filter or ranking off.
+//
+//exhaustruct:optional
 type SuggestOptions struct {
 	CWD             string
 	RepoRoot        string

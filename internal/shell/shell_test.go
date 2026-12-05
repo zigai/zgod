@@ -1176,43 +1176,86 @@ REPLY=; __zgod_get_time_ms; print -r -- "$REPLY"
 	}
 }
 
-// zshSuggestFakeZgod answers suggest calls from $ZGOD_TEST_HISTORY in file order and never
-// answers the prefix in $ZGOD_TEST_SLOW_PREFIX, so tests can hold a fetch in flight. For the
-// prefix in $ZGOD_TEST_PARTIAL_PREFIX it writes $ZGOD_TEST_PARTIAL_HEAD, stalls until
-// $ZDOTDIR/release exists, then writes $ZGOD_TEST_PARTIAL_TAIL and exits.
+// zshSuggestFakeZgod answers suggest calls from $ZGOD_TEST_HISTORY in file order. Its --serve
+// server logs its pid to serve.pids and ignores SIGHUP. $ZGOD_TEST_SLOW_PREFIX stalls until
+// $ZDOTDIR/release exists, then answers $ZGOD_TEST_SLOW_REPLY if set. $ZGOD_TEST_PARTIAL_PREFIX
+// writes half a reply, stalls the same way, then writes $ZGOD_TEST_PARTIAL_TAIL and exits
+// unless it ends the line. $ZGOD_TEST_CRASH_PREFIX exits; $ZGOD_TEST_DEAF_PREFIX closes stdin
+// and answers, so the next write fails before EOF arrives.
 const zshSuggestFakeZgod = `#!/bin/sh
 [ "$1" = suggest ] || exit 0
 shift
-prefix= null=0
+
+lookup() {
+    while IFS= read -r candidate; do
+        case $candidate in
+            "$1"?*) printf '%s\n' "$candidate"; return ;;
+        esac
+    done < "$ZGOD_TEST_HISTORY"
+}
+
+wait_for_release() {
+    printf '%s\n' "$$" > "$ZDOTDIR/$1.pid"
+    while [ ! -e "$ZDOTDIR/release" ]; do sleep 0.02; done
+}
+
+serve() {
+    trap '' HUP
+    printf '%s\n' "$$" >> "$ZDOTDIR/serve.pids"
+    while IFS= read -r header; do
+        [ -n "$header" ] || continue
+        [ "$header" = Q ] && { : > "$ZDOTDIR/quit"; exit 0; }
+        set -- $header
+        [ "$1" = S ] || exit 1
+        seq=$2
+        dd bs=1 count="$3" of=/dev/null 2>/dev/null
+        prefix=$(dd bs=1 count="$4" 2>/dev/null)
+        printf '%s\n' "$prefix" >> "$ZGOD_TEST_SUGGEST_LOG"
+        if [ "$prefix" = "$ZGOD_TEST_CRASH_PREFIX" ]; then
+            exit 3
+        fi
+        if [ "$prefix" = "$ZGOD_TEST_PARTIAL_PREFIX" ]; then
+            printf 'R %s %s' "$seq" "$ZGOD_TEST_PARTIAL_HEAD"
+            wait_for_release partial
+            printf '%s' "$ZGOD_TEST_PARTIAL_TAIL"
+            case $ZGOD_TEST_PARTIAL_TAIL in
+                *"
+") continue ;;
+            esac
+            exit 0
+        fi
+        suggestion=$(lookup "$prefix")
+        if [ "$prefix" = "$ZGOD_TEST_SLOW_PREFIX" ]; then
+            wait_for_release slow
+            suggestion=${ZGOD_TEST_SLOW_REPLY:-$suggestion}
+        fi
+        if [ "$prefix" = "$ZGOD_TEST_DEAF_PREFIX" ]; then
+            exec 0<&-
+            printf '%s\n' "$$" > "$ZDOTDIR/deaf.pid"
+            printf 'R %s %s\n' "$seq" "$suggestion"
+            exec sleep 30
+        fi
+        if [ -n "$suggestion" ]; then
+            printf 'R %s %s\n' "$seq" "$suggestion"
+        else
+            printf 'R %s\n' "$seq"
+        fi
+    done
+}
+
+case " $* " in
+    *" --serve "*) serve; exit 0 ;;
+esac
+
+prefix=
 while [ $# -gt 0 ]; do
-    case $1 in
-        --prefix) prefix=$2; shift ;;
-        --null) null=1 ;;
-    esac
+    [ "$1" = --prefix ] && { prefix=$2; shift; }
     shift
 done
 printf '%s\n' "$prefix" >> "$ZGOD_TEST_SUGGEST_LOG"
-if [ -n "$ZGOD_TEST_SLOW_PREFIX" ] && [ "$prefix" = "$ZGOD_TEST_SLOW_PREFIX" ]; then
-    printf '%s\n' "$$" > "$ZDOTDIR/slow.pid"
-    exec sleep 10
-fi
-if [ -n "$ZGOD_TEST_PARTIAL_PREFIX" ] && [ "$prefix" = "$ZGOD_TEST_PARTIAL_PREFIX" ]; then
-    printf '%s' "$ZGOD_TEST_PARTIAL_HEAD"
-    printf '%s\n' "$$" > "$ZDOTDIR/partial.pid"
-    while [ ! -e "$ZDOTDIR/release" ]; do sleep 0.02; done
-    printf '%s' "$ZGOD_TEST_PARTIAL_TAIL"
-    exit 0
-fi
 while IFS= read -r candidate; do
     case $candidate in
-        "$prefix"?*)
-            if [ "$null" = 1 ]; then
-                printf '%s\0' "$candidate"
-            else
-                printf '%s\n' "$candidate"
-                exit 0
-            fi
-            ;;
+        "$prefix"?*) printf '%s\0' "$candidate" ;;
     esac
 done < "$ZGOD_TEST_HISTORY"
 `
@@ -1276,14 +1319,20 @@ type zshPTYOptions struct {
 	rcBefore      string
 	rcAfter       string
 	slowPrefix    string
+	slowReply     string
 	partialPrefix string
 	partialHead   string
 	partialTail   string
+	crashPrefix   string
+	deafPrefix    string
+	realZgod      string
 }
 
 type zshPTY struct {
 	t      *testing.T
 	dir    string
+	cmd    *exec.Cmd
+	exited chan struct{}
 	pty    *os.File
 	mu     sync.Mutex
 	output bytes.Buffer
@@ -1307,6 +1356,18 @@ func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
 	files := map[string]string{
 		"zgod":    zshSuggestFakeZgod,
 		"history": strings.Join(opts.history, "\n") + "\n",
+	}
+
+	env := os.Environ()
+
+	if opts.realZgod != "" {
+		bin = opts.realZgod
+		opts.init.ConfigPath = filepath.Join(dir, "zgod.toml")
+		files["zgod.toml"] = fmt.Sprintf("[db]\npath = %q\n", filepath.Join(dir, "history.db"))
+		env = slices.DeleteFunc(env, func(entry string) bool {
+			return strings.HasPrefix(entry, "ZGOD_") || strings.HasPrefix(entry, "XDG_")
+		})
+		env = append(env, "XDG_CONFIG_HOME="+dir, "XDG_DATA_HOME="+dir)
 	}
 
 	opts.init.BinPath = bin
@@ -1336,8 +1397,8 @@ func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
 
 	cmd := exec.CommandContext(t.Context(), "zsh", "-f", "-i")
 	cmd.Dir = dir
-	cmd.Env = append(
-		os.Environ(),
+	env = append(
+		env,
 		"HOME="+dir,
 		"ZDOTDIR="+dir,
 		"TERM=xterm-256color",
@@ -1345,18 +1406,28 @@ func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
 		"ZGOD_TEST_HISTORY="+filepath.Join(dir, "history"),
 		"ZGOD_TEST_SUGGEST_LOG="+filepath.Join(dir, "suggest.log"),
 		"ZGOD_TEST_SLOW_PREFIX="+opts.slowPrefix,
+		"ZGOD_TEST_SLOW_REPLY="+opts.slowReply,
 		"ZGOD_TEST_PARTIAL_PREFIX="+opts.partialPrefix,
 		"ZGOD_TEST_PARTIAL_HEAD="+opts.partialHead,
 		"ZGOD_TEST_PARTIAL_TAIL="+opts.partialTail,
+		"ZGOD_TEST_CRASH_PREFIX="+opts.crashPrefix,
+		"ZGOD_TEST_DEAF_PREFIX="+opts.deafPrefix,
 	)
+	cmd.Env = env
 
 	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 160})
 	if err != nil {
 		t.Fatalf("starting zsh in a pty: %v", err)
 	}
 
-	session := &zshPTY{t: t, dir: dir, pty: terminal}
+	session := &zshPTY{t: t, dir: dir, cmd: cmd, exited: make(chan struct{}), pty: terminal}
 	readerDone := make(chan struct{})
+
+	go func() {
+		defer close(session.exited)
+
+		_ = cmd.Wait()
+	}()
 
 	go func() {
 		defer close(readerDone)
@@ -1377,7 +1448,9 @@ func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
 
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+
+		<-session.exited
+
 		_ = terminal.Close()
 
 		<-readerDone
@@ -1597,8 +1670,8 @@ func TestZshAutosuggestShowsAsyncGhostTextWithoutBlocking(t *testing.T) {
 	z.send("gi")
 	z.waitForGhost("gi", "t status --short")
 
-	// The fetch for "git s" never answers, so the ghost text must come from narrowing the
-	// previous suggestion, and the dump key must still be handled while it is in flight.
+	// The fetch for "git s" stalls, so the ghost text must come from narrowing the previous
+	// suggestion, and the dump key must still be handled while it is in flight.
 	z.send("t s")
 
 	state := z.state()
@@ -1610,15 +1683,229 @@ func TestZshAutosuggestShowsAsyncGhostTextWithoutBlocking(t *testing.T) {
 
 	slowPID := z.waitForFetchPID("slow.pid")
 
+	// The next fetch waits behind the stalled one and is answered once the server catches up.
 	z.send(keyCtrlU + "echo h")
+
+	if state = z.state(); state.buffer != "echo h" || state.postDisplay != "" {
+		t.Fatalf("while a fetch stalls: state = %v, want no ghost text", state)
+	}
+
+	z.release()
 	z.waitForGhost("echo h", "éllo wörld-foo bar")
-	z.assertFetchStopped(slowPID)
+
+	if pids := z.serverPIDs(); !slices.Equal(pids, []int{slowPID}) {
+		t.Fatalf("suggest servers = %v, want only %d kept across canceled fetches", pids, slowPID)
+	}
+
 	z.assertNoJobNotices()
 
-	// Closing fetch fds must never redirect the shell's own stderr to /dev/null.
+	z.assertStderrReachesTerminal()
+}
+
+func (z *zshPTY) assertStderrReachesTerminal() {
+	z.t.Helper()
+
+	// Closing server fds must never redirect the shell's own stderr to /dev/null. The printed
+	// text differs from the typed line the terminal echoes.
 	mark := len(z.transcript())
-	z.sendAndWaitForPrompt(keyCtrlU + "print -u2 STDERR_OK" + keyEnter)
-	z.waitForOutput(mark, "STDERR_OK")
+	z.sendAndWaitForPrompt(keyCtrlU + "print -u2 STDERR_$((40 + 2))" + keyEnter)
+	z.waitForOutput(mark, "STDERR_42")
+}
+
+func (z *zshPTY) release() {
+	z.t.Helper()
+
+	if err := os.WriteFile(filepath.Join(z.dir, "release"), nil, 0o600); err != nil {
+		z.t.Fatal(err)
+	}
+}
+
+func (z *zshPTY) serverPIDs() []int {
+	z.t.Helper()
+
+	data, err := os.ReadFile(filepath.Join(z.dir, "serve.pids"))
+	if err != nil && !os.IsNotExist(err) {
+		z.t.Fatal(err)
+	}
+
+	var pids []int
+
+	for field := range strings.FieldsSeq(string(data)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			z.t.Fatalf("malformed server pid %q", field)
+		}
+
+		pids = append(pids, pid)
+	}
+
+	return pids
+}
+
+func (z *zshPTY) waitForServers(count int) []int {
+	z.t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		if pids := z.serverPIDs(); len(pids) >= count {
+			return pids
+		}
+
+		if time.Now().After(deadline) {
+			z.t.Fatalf("started %d suggest servers, want %d", len(z.serverPIDs()), count)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A stale reply that would still fit the current line must not be shown, so the slow fetch
+// answers with text that also extends the newer buffer. Keys typed while it stalls queue only
+// the latest line.
+func TestZshAutosuggestDiscardsStaleReplies(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history:    []string{"git status --short"},
+		slowPrefix: "gi",
+		slowReply:  "git stale",
+	})
+
+	z.send("gi")
+	z.waitForFetchPID("slow.pid")
+
+	for _, step := range []struct {
+		key    string
+		buffer string
+	}{{"t", "git"}, {" ", "git "}, {"\x7f", "git"}} {
+		z.send(step.key)
+
+		if state := z.state(); state.buffer != step.buffer || state.postDisplay != "" {
+			t.Fatalf(
+				"while a fetch stalls: state = %v, want %q without ghost text",
+				state,
+				step.buffer,
+			)
+		}
+	}
+
+	z.release()
+	z.waitForGhost("git", " status --short")
+
+	if transcript := z.transcript(); strings.Contains(transcript, "stale") {
+		t.Fatalf("stale reply was drawn\ntranscript:\n%q", transcript)
+	}
+
+	if prefixes := z.suggestPrefixes(); !slices.Equal(prefixes, []string{"gi", "git"}) {
+		t.Fatalf("fetches = %q, want the stalled one and only the latest buffer after it", prefixes)
+	}
+}
+
+func TestZshAutosuggestRestartsServerAfterItDies(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history:     []string{"git status --short", "ls -la"},
+		crashPrefix: "gix",
+	})
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+
+	first := z.waitForServers(1)[0]
+
+	z.send("x")
+	z.assertFetchStopped(first)
+	z.send(keyCtrlU + "l")
+	z.waitForGhost("l", "s -la")
+
+	second := z.waitForServers(2)[1]
+
+	process, err := os.FindProcess(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+
+	z.assertFetchStopped(second)
+	z.send("s")
+	z.waitForGhost("ls", " -la")
+
+	if pids := z.waitForServers(3); len(pids) != 3 {
+		t.Fatalf("suggest servers = %v, want one restart per death", pids)
+	}
+
+	z.assertNoJobNotices()
+
+	z.assertStderrReachesTerminal()
+}
+
+// A server that stops reading fails the next write before its exit is noticed, and that same
+// keystroke must restart it and still get its suggestion.
+func TestZshAutosuggestRestartsServerWhenRequestWriteFails(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history:    []string{"gi deaf", "git status --short"},
+		deafPrefix: "gi",
+	})
+
+	z.send("gi")
+	z.waitForGhost("gi", " deaf")
+
+	deaf := z.waitForFetchPID("deaf.pid")
+
+	t.Cleanup(func() {
+		if process, err := os.FindProcess(deaf); err == nil {
+			_ = process.Kill()
+		}
+	})
+
+	z.send("t")
+	z.waitForGhost("git", " status --short")
+
+	if pids := z.serverPIDs(); len(pids) != 2 {
+		t.Fatalf("suggest servers = %v, want a restart after the failed write", pids)
+	}
+
+	z.assertNoJobNotices()
+	z.assertStderrReachesTerminal()
+}
+
+func TestZshAutosuggestServerExitsWithShell(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{history: []string{"git status --short"}})
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+
+	server := z.waitForServers(1)[0]
+
+	// A background job inherits the server's input pipe, so only the quit request ends it.
+	z.sendAndWaitForPrompt(keyCtrlU + "sleep 30 &! print -r -- $! > sleep.pid" + keyEnter)
+
+	sleeper := z.waitForFetchPID("sleep.pid")
+
+	t.Cleanup(func() {
+		if process, err := os.FindProcess(sleeper); err == nil {
+			_ = process.Kill()
+		}
+	})
+
+	z.send("exit" + keyEnter)
+
+	select {
+	case <-z.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("zsh did not exit\ntranscript:\n%q", z.transcript())
+	}
+
+	z.assertFetchStopped(server)
+
+	if _, err := os.Stat(filepath.Join(z.dir, "quit")); err != nil {
+		t.Fatalf("server never received a quit request: %v", err)
+	}
+
+	if strings.Contains(z.transcript(), "running jobs") {
+		t.Fatalf("exit warned about jobs\ntranscript:\n%q", z.transcript())
+	}
 }
 
 // waitForFetchPID returns the pid a stalling fake fetch wrote to name once it has started.
@@ -1968,15 +2255,17 @@ bindkey '^Xk' __test_kill`,
 
 func TestZshAutosuggestWaitsForCompleteReplyWithoutBlocking(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		tail  string
-		ghost string
+		name    string
+		tail    string
+		ghost   string
+		servers int
 	}{
-		{"line completed after a stall", "Z\n", "XYZ"},
-		{"closed without a newline", "Z", ""},
+		{"line completed after a stall", "Z\n", "XYZ", 1},
+		{"server exited without a newline", "Z", "", 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			z := startZshPTY(t, zshPTYOptions{
+				history:       []string{"abc def"},
 				partialPrefix: "ab",
 				partialHead:   "abXY",
 				partialTail:   test.tail,
@@ -1985,33 +2274,32 @@ func TestZshAutosuggestWaitsForCompleteReplyWithoutBlocking(t *testing.T) {
 			z.send("ab")
 			pid := z.waitForFetchPID("partial.pid")
 
-			// The fetch has written half a line and stalls, so keys must still be handled
+			// The server has written half a line and stalls, so keys must still be handled
 			// and the fragment must not be shown.
 			if state := z.state(); state.buffer != "ab" || state.postDisplay != "" {
 				t.Fatalf("while the reply is partial: state = %v, want no ghost text", state)
 			}
 
-			if err := os.WriteFile(filepath.Join(z.dir, "release"), nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			z.assertFetchStopped(pid)
+			z.release()
 
 			if test.ghost != "" {
 				z.waitForGhost("ab", test.ghost)
-				return
+			} else {
+				z.assertFetchStopped(pid)
+
+				state := z.state()
+				if state.buffer != "ab" || state.postDisplay != "" {
+					t.Fatalf("after an unterminated reply: state = %v, want no ghost text", state)
+				}
+
+				z.assertGhostHighlight(state)
 			}
 
-			state := z.state()
-			if state.buffer != "ab" || state.postDisplay != "" {
-				t.Fatalf("after an unterminated reply: state = %v, want no ghost text", state)
-			}
-
-			z.assertGhostHighlight(state)
 			z.send("c")
+			z.waitForGhost("abc", " def")
 
-			if typed := z.state(); typed.buffer != "abc" {
-				t.Fatalf("typing after an unterminated reply: state = %v, want %q", typed, "abc")
+			if pids := z.serverPIDs(); len(pids) != test.servers {
+				t.Fatalf("suggest servers = %v, want %d", pids, test.servers)
 			}
 		})
 	}
@@ -2278,6 +2566,86 @@ func (z *zshPTY) redraws() [][2]string {
 var zshErrorText = regexp.MustCompile(
 	`zsh:|zle:|not found|no such|add-zle-hook-widget|bad (option|pattern|math)`,
 )
+
+// The real server must see commands the shell records after it started, rank by a cwd with
+// spaces and multibyte characters, and exit with the shell.
+func TestZshAutosuggestWithRealZgodServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix terminal")
+	}
+
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("zsh not available")
+	}
+
+	bin := filepath.Join(t.TempDir(), "zgod")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "github.com/zigai/zgod").
+		CombinedOutput(); err != nil {
+		t.Fatalf("building zgod: %v\n%s", err, out)
+	}
+
+	z := startZshPTY(t, zshPTYOptions{realZgod: bin})
+
+	// The first eligible redraw starts the server, before any command is recorded.
+	z.send("zz")
+	z.state()
+	z.sendAndWaitForPrompt(keyCtrlU + "print -r -- $__zgod_suggest_pid > server.pid" + keyEnter)
+
+	server := z.waitForFetchPID("server.pid")
+
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", server))
+	if err != nil || !strings.Contains(string(cmdline), "suggest\x00--serve\x00") {
+		t.Fatalf("server %d cmdline = %q (%v), want zgod suggest --serve", server, cmdline, err)
+	}
+
+	for _, line := range []string{
+		"mkdir -p 'a dir/é ü' other && cd 'a dir/é ü'",
+		"print -r -- héllo wörld",
+		"cd ../../other",
+		"print -r -- héllo zebra",
+		"cd '../a dir/é ü'",
+	} {
+		z.sendAndWaitForPrompt(line + keyEnter)
+	}
+
+	z.send("print -r -- hé")
+	z.waitForGhost("print -r -- hé", "llo wörld")
+	z.send(keyCtrlU + "print -r -- héllo z")
+	z.waitForGhost("print -r -- héllo z", "ebra")
+
+	// Terminal signals meant for the line or a foreground shell loop must not reach the server.
+	z.sendAndWaitForPrompt(keyCtrlC)
+
+	mark := len(z.transcript())
+	z.send(`while :; do print -r -- "$((40 + 2))" > "$ZDOTDIR/loop"; done` + keyEnter)
+	z.waitForFetchPID("loop")
+	z.send("\x1a\x1c" + keyCtrlC)
+	z.waitForOutput(mark, "\x1b[J> ")
+	z.send("print -r -- hé")
+	z.waitForGhost("print -r -- hé", "llo wörld")
+	z.send(keyCtrlU)
+
+	z.assertNoJobNotices()
+	z.assertStderrReachesTerminal()
+
+	z.sendAndWaitForPrompt(
+		`print -r -- $__zgod_suggest_pid > "$ZDOTDIR/server-after.pid"` + keyEnter,
+	)
+
+	if after := z.waitForFetchPID("server-after.pid"); after != server {
+		t.Fatalf("server pid changed from %d to %d; want one server for the session", server, after)
+	}
+
+	z.send("exit" + keyEnter)
+
+	select {
+	case <-z.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("zsh did not exit\ntranscript:\n%q", z.transcript())
+	}
+
+	z.assertFetchStopped(server)
+}
 
 func TestZshAutosuggestStaysOffWhenDisabledOrUnsupported(t *testing.T) {
 	for _, test := range []struct {

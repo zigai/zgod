@@ -313,7 +313,7 @@ func openSearchDatabase(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("opening search database read-only %q: %w", dbPath, err)
 	}
 
-	if err = db.ValidateSupportedSchemaVersion(database); err != nil {
+	if err = db.ValidateSupportedSchemaVersion(context.Background(), database); err != nil {
 		_ = database.Close()
 		return nil, fmt.Errorf("validating history schema version: %w", err)
 	}
