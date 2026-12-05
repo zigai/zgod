@@ -327,8 +327,8 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     __zgod_suggest_eligible() {
         (( ! __zgod_suggest_paused && ! REGION_ACTIVE )) \
             && [[ -n "$BUFFER" && "$BUFFER" != *$'\n'* && -z "$PREBUFFER" ]] \
-            && [[ "$CONTEXT" == start && "$KEYMAP" != vicmd ]] \
-            && [[ "$LASTWIDGET" != (zle-isearch-update|*complete*|*list*|*menu*|__zgod_up_widget|__zgod_down_widget) ]] \
+            && [[ "$CONTEXT" == start ]] \
+            && [[ "$LASTWIDGET" != (zle-isearch-update|menu-select|__zgod_up_widget|__zgod_down_widget|up-line-or-history|down-line-or-history|history-search-forward|history-search-backward|history-beginning-search-forward|history-beginning-search-backward|history-beginning-search-forward-end|history-beginning-search-backward-end|history-substring-search-up|history-substring-search-down|up-line-or-beginning-search|down-line-or-beginning-search|copy-earlier-word) ]] \
             && (( ZGOD_SUGGEST_MAXLENGTH <= 0 || ${#BUFFER} <= ZGOD_SUGGEST_MAXLENGTH ))
     }
 
@@ -446,6 +446,16 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
             return 0
         fi
 
+        if (( PENDING > 0 || KEYS_QUEUED_COUNT > 0 )); then
+            if __zgod_suggest_matches; then
+                __zgod_suggest_show
+            else
+                __zgod_suggest_text=""
+                __zgod_suggest_hide
+            fi
+            return 0
+        fi
+
         __zgod_suggest_last_buf="$BUFFER"
         __zgod_suggest_cwd="$PWD"
         if __zgod_suggest_matches; then
@@ -457,57 +467,99 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         __zgod_suggest_fetch
     }
 
+    __zgod_suggest_invoke_orig() {
+        local orig="$1"
+        shift
+        if (( $+widgets[__zgod_orig_$orig] )); then
+            zle "__zgod_orig_$orig" -- "$@"
+        else
+            zle ".$orig" -- "$@"
+        fi
+    }
+
     __zgod_suggest_accept() {
         emulate -L zsh
         __zgod_suggest_visible || return 0
-        BUFFER+="$POSTDISPLAY"
-        CURSOR=${#BUFFER}
+        local accepted="$POSTDISPLAY"
         __zgod_suggest_clear
+        BUFFER+="$accepted"
+        if [[ "$KEYMAP" == vicmd ]]; then
+            CURSOR=$(( ${#BUFFER} - 1 ))
+        else
+            CURSOR=${#BUFFER}
+        fi
         __zgod_suggest_last_buf="$BUFFER"
     }
 
-    __zgod_suggest_accept_or_forward_char() {
+    __zgod_suggest_widget_accept() {
         emulate -L zsh
-        if __zgod_suggest_visible && (( CURSOR == ${#BUFFER} )); then
-            __zgod_suggest_accept
-        else
-            zle forward-char
+        local -i max_cursor_pos=${#BUFFER}
+        [[ "$KEYMAP" == vicmd ]] && (( max_cursor_pos > 0 )) && (( max_cursor_pos-- ))
+        if ! __zgod_suggest_visible || (( CURSOR != max_cursor_pos )); then
+            __zgod_suggest_invoke_orig "$WIDGET" "$@"
+            return
         fi
+        local accepted="$POSTDISPLAY"
+        __zgod_suggest_clear
+        BUFFER+="$accepted"
+        __zgod_suggest_invoke_orig "$WIDGET" "$@"
+        local -i retval=$?
+        if [[ "$KEYMAP" == vicmd ]]; then
+            CURSOR=$(( ${#BUFFER} - 1 ))
+        else
+            CURSOR=${#BUFFER}
+        fi
+        __zgod_suggest_last_buf="$BUFFER"
+        return $retval
     }
 
-    __zgod_suggest_accept_or_end_of_line() {
+    # Moves ghost text into BUFFER so the original motion widget applies the user's word
+    # rules, then keeps everything up to the new cursor position if it crossed into ghost text.
+    __zgod_suggest_widget_partial_accept() {
         emulate -L zsh
-        if __zgod_suggest_visible && (( CURSOR == ${#BUFFER} )); then
-            __zgod_suggest_accept
-        else
-            zle end-of-line
-        fi
-    }
-
-    # Moves the ghost text into RBUFFER so forward-word applies the user's word rules.
-    __zgod_suggest_partial_accept_or_forward_word() {
-        emulate -L zsh
-        if ! __zgod_suggest_visible || (( CURSOR != ${#BUFFER} )); then
-            zle forward-word
+        if ! __zgod_suggest_visible; then
+            __zgod_suggest_invoke_orig "$WIDGET" "$@"
             return
         fi
         __zgod_suggest_cancel
-        local typed="$BUFFER"
-        BUFFER="$typed$POSTDISPLAY"
+        local orig_buf="$BUFFER"
+        BUFFER="$orig_buf$POSTDISPLAY"
         POSTDISPLAY=""
         __zgod_suggest_owned=""
-        CURSOR=${#typed}
-        zle forward-word
-        BUFFER="$LBUFFER"
-        CURSOR=${#BUFFER}
-        __zgod_suggest_last_buf="$BUFFER"
-        __zgod_suggest_req_buf=""
-        if __zgod_suggest_matches; then
-            __zgod_suggest_show
+        __zgod_suggest_invoke_orig "$WIDGET" "$@"
+        local -i retval=$?
+        local -i cursor_loc=$CURSOR
+        [[ "$KEYMAP" == vicmd ]] && (( cursor_loc++ ))
+        if (( cursor_loc > ${#orig_buf} )); then
+            BUFFER="${BUFFER[1,$cursor_loc]}"
+            if [[ "$KEYMAP" == vicmd ]]; then
+                CURSOR=$(( ${#BUFFER} - 1 ))
+            else
+                CURSOR=${#BUFFER}
+            fi
+            __zgod_suggest_last_buf="$BUFFER"
+            __zgod_suggest_req_buf=""
+            if __zgod_suggest_matches; then
+                __zgod_suggest_show
+            else
+                __zgod_suggest_text=""
+                __zgod_suggest_hide
+            fi
         else
-            __zgod_suggest_text=""
-            __zgod_suggest_hide
+            BUFFER="$orig_buf"
+            __zgod_suggest_show
         fi
+        return $retval
+    }
+
+    __zgod_suggest_wrap_widget() {
+        local w="$1" handler="$2"
+        (( $+widgets[$w] )) || return 0
+        case "${widgets[$w]}" in
+            user:__zgod_suggest_*) return 0 ;;
+            user:*) zle -A "$w" "__zgod_orig_$w" ;;
+        esac
+        zle -N "$w" "$handler"
     }
 
     zle -N __zgod_suggest_clear
@@ -515,25 +567,16 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     zle -N __zgod_suggest_async_apply
     zle -N __zgod_suggest_pre_redraw
     zle -N __zgod_suggest_accept
-    zle -N __zgod_suggest_accept_or_forward_char
-    zle -N __zgod_suggest_accept_or_end_of_line
-    zle -N __zgod_suggest_partial_accept_or_forward_word
     add-zle-hook-widget line-pre-redraw __zgod_suggest_pre_redraw
     add-zle-hook-widget line-finish __zgod_suggest_invalidate
-    add-zle-hook-widget keymap-select __zgod_suggest_invalidate
     add-zle-hook-widget isearch-update __zgod_suggest_invalidate
 
-    for _zgod_map in emacs viins; do
-        bindkey -M "$_zgod_map" '^[[C' __zgod_suggest_accept_or_forward_char
-        bindkey -M "$_zgod_map" '^[OC' __zgod_suggest_accept_or_forward_char
-        bindkey -M "$_zgod_map" '^E' __zgod_suggest_accept_or_end_of_line
-        bindkey -M "$_zgod_map" '^[[F' __zgod_suggest_accept_or_end_of_line
-        bindkey -M "$_zgod_map" '^[OF' __zgod_suggest_accept_or_end_of_line
-        bindkey -M "$_zgod_map" '^[f' __zgod_suggest_partial_accept_or_forward_word
-        bindkey -M "$_zgod_map" '^[F' __zgod_suggest_partial_accept_or_forward_word
-        bindkey -M "$_zgod_map" '^[[1;5C' __zgod_suggest_partial_accept_or_forward_word
-        bindkey -M "$_zgod_map" '^[[1;3C' __zgod_suggest_partial_accept_or_forward_word
+    for _zgod_w in forward-char end-of-line vi-forward-char vi-end-of-line vi-add-eol; do
+        __zgod_suggest_wrap_widget "$_zgod_w" __zgod_suggest_widget_accept
     done
-    unset _zgod_map
+    for _zgod_w in forward-word emacs-forward-word vi-forward-word vi-forward-word-end vi-forward-blank-word vi-forward-blank-word-end vi-find-next-char vi-find-next-char-skip; do
+        __zgod_suggest_wrap_widget "$_zgod_w" __zgod_suggest_widget_partial_accept
+    done
+    unset _zgod_w
 fi
 {{- end}}

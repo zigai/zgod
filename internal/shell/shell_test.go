@@ -1668,7 +1668,11 @@ func (z *zshPTY) assertFetchStopped(pid int) {
 }
 
 func TestZshAutosuggestAcceptKeysOnlyAcceptAtEndOfLine(t *testing.T) {
-	z := startZshPTY(t, zshPTYOptions{history: []string{"git status --short"}})
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short"},
+		rcAfter: `bindkey '^[[F' end-of-line
+bindkey '^[OF' end-of-line`,
+	})
 
 	for _, key := range []struct {
 		name     string
@@ -1676,6 +1680,7 @@ func TestZshAutosuggestAcceptKeysOnlyAcceptAtEndOfLine(t *testing.T) {
 	}{
 		{"right arrow", keyRight},
 		{"right arrow (application mode)", "\x1bOC"},
+		{"ctrl+f", "\x06"},
 		{"end", "\x1b[F"},
 		{"end (application mode)", "\x1bOF"},
 		{"ctrl+e", "\x05"},
@@ -1714,7 +1719,13 @@ func TestZshAutosuggestPartialAcceptFollowsWordchars(t *testing.T) {
 	history := []string{"echo héllo wörld-foo bar"}
 
 	t.Run("default WORDCHARS", func(t *testing.T) {
-		z := startZshPTY(t, zshPTYOptions{history: history})
+		z := startZshPTY(t, zshPTYOptions{
+			history: history,
+			rcAfter: `stty eof undef 2>/dev/null || true
+bindkey '^D' forward-word
+bindkey '^[[1;5C' forward-word
+bindkey '^[[1;3C' forward-word`,
+		})
 
 		z.send("ec")
 		z.waitForGhost("ec", "ho héllo wörld-foo bar")
@@ -1727,7 +1738,7 @@ func TestZshAutosuggestPartialAcceptFollowsWordchars(t *testing.T) {
 			{"\x1bf", "echo ", "héllo wörld-foo bar"},
 			{"\x1b[1;5C", "echo héllo ", "wörld-foo bar"},
 			{"\x1b[1;3C", "echo héllo wörld-foo ", "bar"},
-			{"\x1bF", "echo héllo wörld-foo bar", ""},
+			{"\x04", "echo héllo wörld-foo bar", ""},
 		} {
 			z.send(step.key)
 
@@ -1751,6 +1762,38 @@ func TestZshAutosuggestPartialAcceptFollowsWordchars(t *testing.T) {
 		if state := z.state(); state.cursor != utf8.RuneCountInString("echo héllo wörld-foo bar") {
 			t.Fatalf("partial accept without ghost text should move forward a word: %v", state)
 		}
+	})
+
+	t.Run("mid-line cursor crossing into ghost text", func(t *testing.T) {
+		z := startZshPTY(t, zshPTYOptions{history: history})
+
+		z.send("echo h")
+		z.waitForGhost("echo h", "éllo wörld-foo bar")
+
+		// Move back to the start of the line: first forward-word stays inside BUFFER.
+		z.send("\x01\x1bf")
+
+		state := z.state()
+		if state.buffer != "echo h" || state.cursor != 5 ||
+			state.postDisplay != "éllo wörld-foo bar" {
+			t.Fatalf("mid-line word within buffer: state = %v, want cursor 5 and ghost kept", state)
+		}
+
+		// Second forward-word crosses from "h" into ghost text and accepts up to the word end.
+		z.send("\x1bf")
+
+		state = z.state()
+		if state.buffer != "echo héllo " || state.cursor != utf8.RuneCountInString("echo héllo ") ||
+			state.postDisplay != "wörld-foo bar" {
+			t.Fatalf(
+				"mid-line word crossing into ghost: state = %v, want %q + %q",
+				state,
+				"echo héllo ",
+				"wörld-foo bar",
+			)
+		}
+
+		z.assertGhostHighlight(state)
 	})
 
 	t.Run("empty WORDCHARS", func(t *testing.T) {
@@ -2042,7 +2085,7 @@ func (z *zshPTY) waitForFetchOf(prefix string) {
 	time.Sleep(200 * time.Millisecond)
 }
 
-func TestZshAutosuggestResumesAfterViCommandMode(t *testing.T) {
+func TestZshAutosuggestWorksInViCommandMode(t *testing.T) {
 	z := startZshPTY(t, zshPTYOptions{
 		history:  []string{"git status --short"},
 		rcBefore: "bindkey -v",
@@ -2055,15 +2098,61 @@ func TestZshAutosuggestResumesAfterViCommandMode(t *testing.T) {
 	state := z.waitFor("vi command mode", func(s zshLineState) bool {
 		return s.keymap == "vicmd"
 	})
-	if state.buffer != "gi" || state.postDisplay != "" {
-		t.Fatalf("in vi command mode: state = %v, want no ghost text", state)
+	if state.buffer != "gi" || state.cursor != 1 || state.postDisplay != "t status --short" {
+		t.Fatalf("in vi command mode: state = %v, want ghost kept", state)
 	}
 
 	z.assertGhostHighlight(state)
 
-	// Appending returns to insert mode without editing the line.
+	// Moving left keeps ghost; '$' moves to end without accepting; second '$' accepts.
+	z.send("h$")
+
+	state = z.state()
+	if state.buffer != "gi" || state.cursor != 1 || state.postDisplay != "t status --short" {
+		t.Fatalf("vi '$' before end: state = %v, want cursor 1 and ghost kept", state)
+	}
+
+	z.send("w")
+
+	state = z.state()
+	if state.buffer != "git s" || state.postDisplay != "tatus --short" {
+		t.Fatalf("vi 'w' partial accept: state = %v, want %q + %q", state, "git s", "tatus --short")
+	}
+
+	// 'A' accepts the rest and enters insert mode at EOL.
 	z.send("A")
-	z.waitForGhost("gi", "t status --short")
+
+	state = z.state()
+	if state.buffer != "git status --short" || state.postDisplay != "" || state.keymap != "main" {
+		t.Fatalf("vi 'A' accept: state = %v, want full command in insert mode", state)
+	}
+
+	z.assertGhostHighlight(state)
+}
+
+func TestZshAutosuggestHistoryClearAndPostCompletion(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git checkout master"},
+		rcAfter: `__test_complete() { LBUFFER="git check"; CURSOR=${#LBUFFER} }
+zle -N __test_complete
+bindkey '^Xt' __test_complete`,
+	})
+
+	// Run a command so up-line-or-history (^P) has a history item to recall.
+	z.sendAndWaitForPrompt("print -r -- prev" + keyEnter)
+	z.send("git c")
+	z.waitForGhost("git c", "heckout master")
+
+	z.send("\x10")
+
+	state := z.state()
+	if state.buffer != "print -r -- prev" || state.postDisplay != "" {
+		t.Fatalf("after ^P (up-line-or-history): state = %v, want ghost cleared", state)
+	}
+
+	// Completing a prefix via a *complete* widget must still allow ghost text immediately after.
+	z.send(keyCtrlU + "\x18t")
+	z.waitForGhost("git check", "out master")
 }
 
 func TestZshAutosuggestResumesAfterRegionDeactivates(t *testing.T) {
