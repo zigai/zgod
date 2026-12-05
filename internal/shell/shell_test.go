@@ -2133,9 +2133,17 @@ func TestZshAutosuggestWorksInViCommandMode(t *testing.T) {
 func TestZshAutosuggestHistoryClearAndPostCompletion(t *testing.T) {
 	z := startZshPTY(t, zshPTYOptions{
 		history: []string{"git checkout master"},
-		rcAfter: `__test_complete() { LBUFFER="git check"; CURSOR=${#LBUFFER} }
-zle -N __test_complete
-bindkey '^Xt' __test_complete`,
+		rcBefore: `expand-or-complete() {
+    LBUFFER="git check"
+    CURSOR=${#LBUFFER}
+}
+zle -N expand-or-complete
+fzf-tab-complete() {
+    print -r -- "during:$POSTDISPLAY" > "$ZDOTDIR/during_complete"
+    zle expand-or-complete
+}
+zle -N fzf-tab-complete`,
+		rcAfter: `bindkey '^Xt' fzf-tab-complete`,
 	})
 
 	// Run a command so up-line-or-history (^P) has a history item to recall.
@@ -2150,9 +2158,20 @@ bindkey '^Xt' __test_complete`,
 		t.Fatalf("after ^P (up-line-or-history): state = %v, want ghost cleared", state)
 	}
 
-	// Completing a prefix via a *complete* widget must still allow ghost text immediately after.
-	z.send(keyCtrlU + "\x18t")
+	// Completing via fzf-tab-complete clears ghost text before running, then resumes after.
+	z.send(keyCtrlU + "git c")
+	z.waitForGhost("git c", "heckout master")
+	z.send("\x18t")
 	z.waitForGhost("git check", "out master")
+
+	during, err := os.ReadFile(filepath.Join(z.dir, "during_complete"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := strings.TrimSpace(string(during)); got != "during:" {
+		t.Fatalf("POSTDISPLAY during fzf-tab-complete = %q, want empty", got)
+	}
 }
 
 func TestZshAutosuggestResumesAfterRegionDeactivates(t *testing.T) {

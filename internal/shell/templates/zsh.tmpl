@@ -99,7 +99,14 @@ __zgod_precmd() {
 __zgod_search_widget() {
     emulate -L zsh
 {{- if not .DisableAutosuggest}}
-    (( __zgod_suggest_enabled )) && __zgod_suggest_clear
+    if (( __zgod_suggest_enabled )); then
+        if __zgod_suggest_owns_postdisplay; then
+            __zgod_suggest_clear
+            zle -R
+        else
+            __zgod_suggest_clear
+        fi
+    fi
 {{- end}}
     if ! __zgod_has_command; then
         zle reset-prompt
@@ -467,16 +474,6 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         __zgod_suggest_fetch
     }
 
-    __zgod_suggest_invoke_orig() {
-        local orig="$1"
-        shift
-        if (( $+widgets[__zgod_orig_$orig] )); then
-            zle "__zgod_orig_$orig" -- "$@"
-        else
-            zle ".$orig" -- "$@"
-        fi
-    }
-
     __zgod_suggest_accept() {
         emulate -L zsh
         __zgod_suggest_visible || return 0
@@ -493,16 +490,18 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
 
     __zgod_suggest_widget_accept() {
         emulate -L zsh
+        local target="$1"
+        shift
         local -i max_cursor_pos=${#BUFFER}
         [[ "$KEYMAP" == vicmd ]] && (( max_cursor_pos > 0 )) && (( max_cursor_pos-- ))
         if ! __zgod_suggest_visible || (( CURSOR != max_cursor_pos )); then
-            __zgod_suggest_invoke_orig "$WIDGET" "$@"
+            zle "$target" -- "$@"
             return
         fi
         local accepted="$POSTDISPLAY"
         __zgod_suggest_clear
         BUFFER+="$accepted"
-        __zgod_suggest_invoke_orig "$WIDGET" "$@"
+        zle "$target" -- "$@"
         local -i retval=$?
         if [[ "$KEYMAP" == vicmd ]]; then
             CURSOR=$(( ${#BUFFER} - 1 ))
@@ -517,8 +516,10 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     # rules, then keeps everything up to the new cursor position if it crossed into ghost text.
     __zgod_suggest_widget_partial_accept() {
         emulate -L zsh
+        local target="$1"
+        shift
         if ! __zgod_suggest_visible; then
-            __zgod_suggest_invoke_orig "$WIDGET" "$@"
+            zle "$target" -- "$@"
             return
         fi
         __zgod_suggest_cancel
@@ -526,7 +527,7 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         BUFFER="$orig_buf$POSTDISPLAY"
         POSTDISPLAY=""
         __zgod_suggest_owned=""
-        __zgod_suggest_invoke_orig "$WIDGET" "$@"
+        zle "$target" -- "$@"
         local -i retval=$?
         local -i cursor_loc=$CURSOR
         [[ "$KEYMAP" == vicmd ]] && (( cursor_loc++ ))
@@ -552,14 +553,47 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         return $retval
     }
 
+    __zgod_suggest_clear_now() {
+        emulate -L zsh
+        if __zgod_suggest_owns_postdisplay; then
+            __zgod_suggest_clear
+            zle -R
+        else
+            __zgod_suggest_clear
+        fi
+        __zgod_suggest_last_buf=""
+    }
+
+    __zgod_suggest_widget_clear_before() {
+        local target="$1"
+        shift
+        __zgod_suggest_clear_now
+        zle "$target" -- "$@"
+    }
+
+    # Passes the original target explicitly instead of trusting $WIDGET, because callers
+    # like fzf-tab and fzf-completion invoke nested widgets without zle -w.
     __zgod_suggest_wrap_widget() {
-        local w="$1" handler="$2"
+        local w="$1" handler="$2" target=""
         (( $+widgets[$w] )) || return 0
         case "${widgets[$w]}" in
-            user:__zgod_suggest_*) return 0 ;;
-            user:*) zle -A "$w" "__zgod_orig_$w" ;;
+            user:__zgod_bound_*) return 0 ;;
+            user:*)
+                target="__zgod_orig_$w"
+                zle -N -- "$target" "${widgets[$w]#user:}"
+                ;;
+            completion:*)
+                target="__zgod_orig_$w"
+                local -a parts=(${(s.:.)widgets[$w]})
+                zle -C -- "$target" "$parts[2]" "$parts[3]"
+                ;;
+            builtin)
+                target=".$w"
+                ;;
+            *) return 0 ;;
         esac
-        zle -N "$w" "$handler"
+        eval "__zgod_bound_${(q)w}() { ${handler} ${(q)target} \"\$@\"; }"
+        zle -N -- "$w" "__zgod_bound_${w}"
     }
 
     zle -N __zgod_suggest_clear
@@ -576,6 +610,9 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     done
     for _zgod_w in forward-word emacs-forward-word vi-forward-word vi-forward-word-end vi-forward-blank-word vi-forward-blank-word-end vi-find-next-char vi-find-next-char-skip; do
         __zgod_suggest_wrap_widget "$_zgod_w" __zgod_suggest_widget_partial_accept
+    done
+    for _zgod_w in expand-or-complete complete-word fzf-tab-complete fzf-file-widget fzf-cd-widget; do
+        __zgod_suggest_wrap_widget "$_zgod_w" __zgod_suggest_widget_clear_before
     done
     unset _zgod_w
 fi
