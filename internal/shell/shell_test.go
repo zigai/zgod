@@ -1614,6 +1614,11 @@ func TestZshAutosuggestShowsAsyncGhostTextWithoutBlocking(t *testing.T) {
 	z.waitForGhost("echo h", "éllo wörld-foo bar")
 	z.assertFetchStopped(slowPID)
 	z.assertNoJobNotices()
+
+	// Closing fetch fds must never redirect the shell's own stderr to /dev/null.
+	mark := len(z.transcript())
+	z.sendAndWaitForPrompt(keyCtrlU + "print -u2 STDERR_OK" + keyEnter)
+	z.waitForOutput(mark, "STDERR_OK")
 }
 
 // waitForFetchPID returns the pid a stalling fake fetch wrote to name once it has started.

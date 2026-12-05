@@ -272,7 +272,7 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     __zgod_suggest_release() {
         if [[ -n "$__zgod_suggest_fd" ]]; then
             zle -F "$__zgod_suggest_fd" 2>/dev/null
-            exec {__zgod_suggest_fd}<&- 2>/dev/null
+            { exec {__zgod_suggest_fd}<&-; } 2>/dev/null
         fi
         __zgod_suggest_fd=""
         __zgod_suggest_pid=""
@@ -391,7 +391,7 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         local fd="$1"
         if [[ "$fd" != "$__zgod_suggest_fd" ]]; then
             zle -F "$fd" 2>/dev/null
-            exec {fd}<&- 2>/dev/null
+            { exec {fd}<&-; } 2>/dev/null
             return 0
         fi
 
