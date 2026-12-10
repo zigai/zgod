@@ -90,6 +90,10 @@ func (s *suggestServer) serve(
 		}
 
 		suggestion, err := s.suggest(ctx, request.cwd, request.prefix)
+		if !keepDatabaseOpenBetweenRequests {
+			s.closeDatabase()
+		}
+
 		if err != nil {
 			// A failed lookup answers with no suggestion so the shell keeps its server.
 			if _, writeErr := fmt.Fprintf(
