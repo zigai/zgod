@@ -142,9 +142,13 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 	userPath := setTestHomes(t, dir)
 	t.Chdir(dir)
 
+	userDB := filepath.Join(dir, "user", "history.db")
+	localDB := filepath.Join(dir, "local", "history.db")
+	explicitDB := filepath.Join(dir, "explicit", "history.db")
+
 	if err := os.WriteFile(
 		userPath,
-		[]byte("[db]\npath=\"/user/history.db\"\n[display]\ncwd_boost=10\n"),
+		[]byte("[db]\npath='"+userDB+"'\n[display]\ncwd_boost=10\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
@@ -162,7 +166,7 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 	for name, content := range map[string]string{
 		"broken":      "invalid = [",
 		"unknown key": "[display]\nunknown=true\n",
-		"redirecting": "[db]\npath=\"/local/history.db\"\n[filters]\ncommand_glob=[\"*\"]\n",
+		"redirecting": "[db]\npath='" + localDB + "'\n[filters]\ncommand_glob=[\"*\"]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(localPath, []byte(content), 0o600); err != nil {
@@ -174,7 +178,7 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 			_ = os.Unsetenv("ZGOD_DISPLAY_CWD_BOOST")
 
 			cfg := loadTestConfiguration(t, opts)
-			if cfg.DB.Path != "/user/history.db" || cfg.Display.CWDBoost != 10 ||
+			if cfg.DB.Path != userDB || cfg.Display.CWDBoost != 10 ||
 				len(cfg.Filters.CommandGlob) != len(Default().Filters.CommandGlob) {
 				t.Fatalf("local config was applied: %+v", cfg)
 			}
@@ -188,7 +192,7 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 			explicitPath := filepath.Join(dir, "explicit.toml")
 			if err := os.WriteFile(
 				explicitPath,
-				[]byte("[db]\npath=\"/explicit/history.db\"\n"),
+				[]byte("[db]\npath='"+explicitDB+"'\n"),
 				0o600,
 			); err != nil {
 				t.Fatal(err)
@@ -197,7 +201,7 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 			explicit := opts
 			explicit.Path = explicitPath
 
-			if cfg = loadTestConfiguration(t, explicit); cfg.DB.Path != "/explicit/history.db" {
+			if cfg = loadTestConfiguration(t, explicit); cfg.DB.Path != explicitDB {
 				t.Fatalf("explicit config ignored: %+v", cfg.DB)
 			}
 		})
@@ -205,14 +209,14 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 
 	if err := os.WriteFile(
 		localPath,
-		[]byte("[db]\npath=\"/local/history.db\"\n"),
+		[]byte("[db]\npath='"+localDB+"'\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
 	}
 
 	opts.NoLocalConfig = false
-	if cfg := loadTestConfiguration(t, opts); cfg.DB.Path != "/local/history.db" {
+	if cfg := loadTestConfiguration(t, opts); cfg.DB.Path != localDB {
 		t.Fatalf("default discovery ignored ./.zgod.toml: %+v", cfg.DB)
 	}
 }
