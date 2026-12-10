@@ -446,9 +446,13 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
             [[ "$line" == *" "* ]] && result="${line#* }"
         done
 
-        # EOF or a read error drops any partial reply; the next fetch starts a new server.
+        # EOF or a read error drops any partial reply. A fetch queued behind the lost reply
+        # starts a new server now, since no later keystroke may come to retry it.
         if (( rc != 4 )); then
             __zgod_suggest_stop
+            if (( __zgod_suggest_sent != __zgod_suggest_seq )) && [[ -n "$__zgod_suggest_req_buf" ]]; then
+                __zgod_suggest_start && __zgod_suggest_send || __zgod_suggest_stop
+            fi
         elif (( ! __zgod_suggest_busy && __zgod_suggest_sent != __zgod_suggest_seq )) \
             && [[ -n "$__zgod_suggest_req_buf" ]]; then
             __zgod_suggest_send || __zgod_suggest_stop
