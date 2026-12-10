@@ -42,9 +42,15 @@ __zgod_get_time_ms() {
         local sec=${EPOCHREALTIME%%[!0-9]*}
         local frac=${EPOCHREALTIME##*[!0-9]}000
         printf '%s%s' "$sec" "${frac:0:3}"
-    else
-        printf '%s000' "$(date +%s)"
+        return
     fi
+
+    # Bash before 5.0 has no EPOCHREALTIME, and the date on macOS has no sub-second format.
+    if command -v perl &>/dev/null && perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null; then
+        return
+    fi
+
+    printf '%s000' "$(date +%s)"
 }
 
 __zgod_extract_history_command() {

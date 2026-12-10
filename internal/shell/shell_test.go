@@ -3587,7 +3587,30 @@ func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
 	t.Run("without EPOCHREALTIME", func(t *testing.T) {
 		result := runBashInitScript(t, bashCaptureOptions{
 			prelude: "unset EPOCHREALTIME",
-			command: "true",
+			command: "sleep 0.3",
+		})
+
+		if len(result.records) != 1 {
+			t.Fatalf("records = %+v, want one", result.records)
+		}
+
+		assertBashRecordNearNow(t, result.records[0])
+
+		if _, err := exec.LookPath("perl"); err != nil {
+			return
+		}
+
+		if duration, _ := strconv.Atoi(result.records[0].duration); duration < 300 ||
+			duration >= 1000 {
+			t.Fatalf("duration = %sms, want the 300ms the command ran", result.records[0].duration)
+		}
+	})
+
+	t.Run("without EPOCHREALTIME or a working perl", func(t *testing.T) {
+		result := runBashInitScript(t, bashCaptureOptions{
+			prelude:     "unset EPOCHREALTIME",
+			command:     "true",
+			executables: map[string]string{"perl": "#!/bin/sh\nexit 1\n"},
 		})
 
 		if len(result.records) != 1 {
