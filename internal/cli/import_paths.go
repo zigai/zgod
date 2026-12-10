@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -63,6 +64,15 @@ var (
 	numericSlashPattern = regexp.MustCompile(`^\d[\d./:-]*$`)
 
 	redirectionOperators = []string{"<<<", "<<-", "<<", "<>", "<&", "<", ">>", ">|", ">&", ">"}
+
+	shellDevicePaths = []string{
+		"/dev/null",
+		"/dev/tty",
+		"/dev/stdin",
+		"/dev/stdout",
+		"/dev/stderr",
+	}
+	shellDevicePathPrefixes = []string{"/dev/fd/", "/dev/tcp/", "/dev/udp/"}
 
 	argumentSpecs = newArgumentSpecs()
 )
@@ -279,6 +289,10 @@ func (c *commandPathChecker) checkCandidate(
 	candidate pathCandidate,
 	location shellLocation,
 ) (bool, error) {
+	if isShellDevicePath(candidate.value) {
+		return true, nil
+	}
+
 	resolvedPath, resolved, err := resolveCandidatePath(candidate, location)
 	if err != nil {
 		return false, fmt.Errorf("resolving path candidate %q: %w", candidate.value, err)
@@ -981,7 +995,25 @@ func expandCommandPathVariables(value string) (string, bool) {
 }
 
 func isAbsoluteCommandPath(path string) bool {
-	return strings.HasPrefix(path, "~") || hasWindowsDrivePrefix(path) || filepath.IsAbs(path)
+	return strings.HasPrefix(path, "~") || isRootedCommandPath(path)
+}
+
+// Windows treats a leading separator as the root of the current drive, which
+// [filepath.IsAbs] rejects because it lacks a volume name.
+func isRootedCommandPath(path string) bool {
+	return hasWindowsDrivePrefix(path) || filepath.IsAbs(path) ||
+		(path != "" && os.IsPathSeparator(path[0]))
+}
+
+// Shells provide these names in redirections even where no such file exists on disk.
+func isShellDevicePath(path string) bool {
+	if slices.Contains(shellDevicePaths, path) {
+		return true
+	}
+
+	return slices.ContainsFunc(shellDevicePathPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(path, prefix)
+	})
 }
 
 func isPathLike(path string) bool {
@@ -1696,6 +1728,10 @@ func resolveCommandPath(pathCandidate string, workingDirectory string) (string, 
 		return filepath.Clean(expandedPath), nil
 	}
 
+	if isRootedCommandPath(expandedPath) {
+		return filepath.Clean(filepath.VolumeName(workingDirectory) + expandedPath), nil
+	}
+
 	if workingDirectory == "" {
 		workingDirectory = "."
 	}
@@ -1728,7 +1764,7 @@ func commandPathExists(path string) (bool, error) {
 		return true, nil
 	}
 
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || isInvalidPathNameError(err) {
 		return false, nil
 	}
 
