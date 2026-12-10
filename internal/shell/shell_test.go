@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1938,25 +1939,42 @@ func (z *zshPTY) waitForFetchPID(name string) int {
 func (z *zshPTY) assertFetchStopped(pid int) {
 	z.t.Helper()
 
-	if runtime.GOOS != "linux" {
-		return
-	}
-
 	deadline := time.Now().Add(5 * time.Second)
 
 	for {
-		_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
-		if os.IsNotExist(err) {
+		// Signal 0 still reaches a zombie, so only a reaped process reports done.
+		if !processExists(z.t, pid) {
 			return
 		}
 
 		if time.Now().After(deadline) {
-			stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-			z.t.Fatalf("canceled fetch %d still exists: %s", pid, stat)
+			z.t.Fatalf("canceled fetch %d still exists", pid)
 		}
 
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func processExists(t *testing.T, pid int) bool {
+	t.Helper()
+
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = process.Release() }()
+
+	err = process.Signal(syscall.Signal(0))
+	if errors.Is(err, os.ErrProcessDone) {
+		return false
+	}
+
+	if err != nil {
+		t.Fatalf("checking process %d: %v", pid, err)
+	}
+
+	return true
 }
 
 func TestZshAutosuggestAcceptKeysOnlyAcceptAtEndOfLine(t *testing.T) {
@@ -2593,8 +2611,9 @@ func TestZshAutosuggestWithRealZgodServer(t *testing.T) {
 
 	server := z.waitForFetchPID("server.pid")
 
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", server))
-	if err != nil || !strings.Contains(string(cmdline), "suggest\x00--serve\x00") {
+	cmdline, err := exec.CommandContext(t.Context(), "ps", "-o", "args=", "-p", strconv.Itoa(server)).
+		Output()
+	if err != nil || !strings.Contains(string(cmdline), " suggest --serve ") {
 		t.Fatalf("server %d cmdline = %q (%v), want zgod suggest --serve", server, cmdline, err)
 	}
 
@@ -3715,7 +3734,12 @@ func TestBashInitScriptPassesCommandsThroughStdin(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{command: tt.command})
+			// Readline in some bash builds, such as 3.2, takes minutes to echo a 200 KiB line
+			// on a dumb terminal, and this check of how commands reach zgod does not need it.
+			got := runBashInitScriptCommandCaptures(t, bashCaptureOptions{
+				command:   tt.command,
+				noEditing: true,
+			})
 			if !slices.Equal(got, []string{tt.command}) {
 				t.Fatalf("recorded commands = %.200q, want %.200q", got, tt.command)
 			}
@@ -4029,6 +4053,7 @@ type bashCaptureOptions struct {
 	env           []string
 	files         map[string]string
 	executables   map[string]string
+	noEditing     bool
 }
 
 type bashRecord struct {
@@ -4119,7 +4144,13 @@ func runBashInitScript(t *testing.T, opts bashCaptureOptions) bashRunResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--rcfile", rcPath, "-i")
+	// Bash accepts long options only before single-character ones.
+	args := []string{"--noprofile"}
+	if opts.noEditing {
+		args = append(args, "--noediting")
+	}
+
+	cmd := exec.CommandContext(ctx, "bash", append(args, "--rcfile", rcPath, "-i")...)
 	cmd.Dir = tempDir
 	cmd.Env = append(
 		os.Environ(),
