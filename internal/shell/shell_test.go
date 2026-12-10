@@ -3626,10 +3626,10 @@ func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
 	})
 
 	t.Run("without EPOCHREALTIME or a working perl", func(t *testing.T) {
+		// A function shadows perl on every platform, whatever PATH lookup the shell uses.
 		result := runBashInitScript(t, bashCaptureOptions{
-			prelude:     "unset EPOCHREALTIME",
-			command:     "true",
-			executables: map[string]string{"perl": "#!/bin/sh\nexit 1\n"},
+			prelude: "unset EPOCHREALTIME; perl() { return 1; }",
+			command: "true",
 		})
 
 		if len(result.records) != 1 {
