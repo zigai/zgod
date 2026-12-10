@@ -3,12 +3,13 @@
 package cli
 
 import (
-	"errors"
-
-	"golang.org/x/sys/windows"
+	"path/filepath"
+	"strings"
 )
 
-// Names with characters Windows forbids, such as '|', cannot exist as files.
-func isInvalidPathNameError(err error) bool {
-	return errors.Is(err, windows.ERROR_INVALID_NAME)
+// No file name on Windows can contain these characters, so a path with one cannot exist.
+func hasForbiddenNameCharacter(path string) bool {
+	return strings.ContainsFunc(path[len(filepath.VolumeName(path)):], func(r rune) bool {
+		return r < ' ' || strings.ContainsRune(`<>"|`, r)
+	})
 }

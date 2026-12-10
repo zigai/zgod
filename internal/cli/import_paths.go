@@ -1759,12 +1759,16 @@ func commandPathExists(path string) (bool, error) {
 		return len(matches) > 0, nil
 	}
 
+	if hasForbiddenNameCharacter(path) {
+		return false, nil
+	}
+
 	_, err := os.Stat(path)
 	if err == nil {
 		return true, nil
 	}
 
-	if errors.Is(err, os.ErrNotExist) || isInvalidPathNameError(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 

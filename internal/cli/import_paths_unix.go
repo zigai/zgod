@@ -2,6 +2,6 @@
 
 package cli
 
-func isInvalidPathNameError(error) bool {
+func hasForbiddenNameCharacter(string) bool {
 	return false
 }
