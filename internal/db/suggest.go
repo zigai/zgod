@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -249,17 +248,10 @@ func (r *HistoryRepo) collectRepoSuggestions(
 	prefix string,
 	collector *suggestCollector,
 ) error {
-	cleanRoot := filepath.Clean(repoRoot)
-	childPrefix, childUpper := directorySubtreeBounds(cleanRoot)
+	subtreeClause, subtreeArgs := directorySubtreeClause(repoRoot)
 
-	var (
-		clauses []string
-		args    []any
-	)
-
-	clauses = append(clauses, "exit_code = 0")
-	clauses = append(clauses, "(directory = ? OR (directory >= ? AND directory < ?))")
-	args = append(args, cleanRoot, childPrefix, childUpper)
+	clauses := []string{"exit_code = 0", subtreeClause}
+	args := subtreeArgs
 
 	if excludeDir != "" {
 		clauses = append(clauses, "directory != ?")
@@ -343,13 +335,21 @@ func (r *HistoryRepo) scanSuggestions(
 	return nil
 }
 
-func directorySubtreeBounds(root string) (string, string) {
-	sep := string(filepath.Separator)
-	if strings.HasSuffix(root, sep) {
-		return root, root[:len(root)-1] + string(filepath.Separator+1)
+// Directories are stored as the shell reported them, so on Windows either separator
+// can follow the root and the root is matched without rewriting its separators.
+func directorySubtreeClause(root string) (string, []any) {
+	base := strings.TrimRight(root, pathSeparators)
+	clauses := make([]string, 0, 1+len(pathSeparators))
+	clauses = append(clauses, "directory = ?")
+	args := make([]any, 0, 1+2*len(pathSeparators))
+	args = append(args, base)
+
+	for _, sep := range pathSeparators {
+		clauses = append(clauses, "(directory >= ? AND directory < ?)")
+		args = append(args, base+string(sep), base+string(sep+1))
 	}
 
-	return root + sep, root + string(filepath.Separator+1)
+	return "(" + strings.Join(clauses, " OR ") + ")", args
 }
 
 func utf8PrefixUpperBound(prefix string) (string, bool) {
