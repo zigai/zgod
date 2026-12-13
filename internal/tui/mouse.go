@@ -143,73 +143,28 @@ func (m *Model) moveCursor(delta int) {
 }
 
 func (m *Model) mouseBodyPosition(ev tea.MouseEvent) (int, int, bool) {
-	viewY := ev.Y - m.viewOriginY()
-	bodyY := viewY - panelBorderH/2 - panelPaddingY
-	bodyX := ev.X - panelBorderW/2 - panelPaddingX
+	layout := m.panelLayout()
+	viewY := ev.Y - layout.originY
+	bodyY := viewY - layout.bodyOriginY
+	bodyX := ev.X - layout.bodyOriginX
 
-	if bodyX < 0 || bodyX >= m.width || bodyY < 0 || bodyY >= m.bodyHeight() {
+	if bodyX < 0 || bodyX >= layout.width || bodyY < 0 || bodyY >= layout.bodyHeight() {
 		return 0, 0, false
 	}
 
 	return bodyX, bodyY, true
 }
 
-func (m *Model) viewOriginY() int {
-	if m.terminalHeight <= 0 {
-		return 0
-	}
-
-	return max(m.terminalHeight-m.viewHeight(), 0)
-}
-
-func (m *Model) viewHeight() int {
-	return m.bodyHeight() + panelBorderH + (panelPaddingY * 2)
-}
-
-func (m *Model) bodyHeight() int {
-	return m.inputRows() + m.resultsHeight() + m.previewPaneRows() + m.footerRows()
-}
-
-func (m *Model) resultsHeight() int {
-	if len(m.displayEntries) == 0 {
-		return 1
-	}
-
-	return m.height
-}
-
-func (m *Model) inputRows() int {
-	if m.isMerged() {
-		return 1
-	}
-
-	return 2
-}
-
-func (m *Model) previewPaneRows() int {
-	if m.cfg.Display.MultilinePreview == "preview_pane" {
-		return previewPaneHeight
-	}
-
-	return 0
-}
-
-func (m *Model) footerRows() int {
-	if m.cfg.Display.ShowHints {
-		return 1
-	}
-
-	return 0
-}
-
 func (m *Model) resultIndexAtBodyY(bodyY int) (int, bool) {
-	resultY := bodyY - m.inputRows()
-	if resultY < 0 || resultY >= m.height {
+	layout := m.panelLayout()
+	resultY := bodyY - layout.resultsStartY
+
+	if resultY < 0 || resultY >= layout.resultsRows {
 		return 0, false
 	}
 
 	headerRows := resultsHeaderRows
-	if m.height <= resultsHeaderRows {
+	if layout.resultsRows <= resultsHeaderRows {
 		headerRows = 0
 	}
 
@@ -224,10 +179,10 @@ func (m *Model) resultIndexAtBodyY(bodyY int) (int, bool) {
 
 	row := headerRows
 
-	for idx := start; idx < end && row < m.height; idx++ {
+	for idx := start; idx < end && row < layout.resultsRows; idx++ {
 		rowCount := 1
 		if m.expandsResult(idx) {
-			rowCount = m.expandedResultRowCount(idx, m.height-row)
+			rowCount = m.expandedResultRowCount(idx, layout.resultsRows-row)
 		}
 
 		if resultY >= row && resultY < row+rowCount {
@@ -443,11 +398,12 @@ func (m *Model) setHoveredFooterAction(action footerShortcutAction) {
 }
 
 func (m *Model) footerBodyY() int {
-	if !m.cfg.Display.ShowHints {
+	layout := m.panelLayout()
+	if layout.footerRows == 0 {
 		return -1
 	}
 
-	return m.inputRows() + m.resultsHeight() + m.previewPaneRows()
+	return layout.footerStartY
 }
 
 func (m *Model) footerShortcutLineWidth() int {

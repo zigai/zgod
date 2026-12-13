@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -675,5 +676,88 @@ func TestRecordIgnoresWorkingDirectoryConfig(t *testing.T) {
 
 	if _, err = os.Stat(localDB); !os.IsNotExist(err) {
 		t.Fatalf("working directory config redirected history: %v", err)
+	}
+}
+
+func TestParseTimestampMSRespectsExplicitUnits(t *testing.T) {
+	t.Parallel()
+
+	const nowMS = int64(1_700_000_000_000)
+
+	tests := []struct {
+		raw  string
+		want int64
+	}{
+		{raw: "now", want: nowMS},
+		{raw: "3", want: 3},
+		{raw: "3s", want: 3000},
+		{raw: "1000000", want: 1_000_000},
+		{raw: "1000s", want: 1_000_000},
+		{raw: "1700000000000", want: 1_700_000_000_000},
+	}
+
+	for _, tt := range tests {
+		got, err := parseTimestampMS(tt.raw, nowMS)
+		if err != nil {
+			t.Fatalf("parseTimestampMS(%q) error: %v", tt.raw, err)
+		}
+
+		if got != tt.want {
+			t.Fatalf("parseTimestampMS(%q) = %d, want %d", tt.raw, got, tt.want)
+		}
+	}
+}
+
+func TestRecordQuarantinesCorruptDatabaseAndPreservesHistory(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "history.db")
+
+	if err := os.WriteFile(dbPath, []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	queued := db.HistoryEntry{TimestampMS: 100, Command: "echo from-pending", Directory: "/src"}
+	if err := queuePendingRecord(dbPath, queued); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, diagnostics bytes.Buffer
+	executeSuccessfully(
+		t,
+		[]string{
+			"record",
+			"--no-config",
+			"--set", fmt.Sprintf("db.path=%q", dbPath),
+			"--command", "echo recovered",
+			"--directory", "/src",
+			"--ts", "200",
+		},
+		"",
+		&out,
+		&diagnostics,
+	)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	quarantined := false
+
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "history.db.corrupt-") {
+			quarantined = true
+			break
+		}
+	}
+
+	if !quarantined {
+		t.Fatalf("corrupt database was not quarantined in %s", dir)
+	}
+
+	historyRows := readPropertyHistory(t, openPropertyHistory(t, dbPath))
+	if len(historyRows) != 2 || historyRows[0].Command != "echo from-pending" ||
+		historyRows[1].Command != "echo recovered" {
+		t.Fatalf("history after corrupt recovery = %#v", historyRows)
 	}
 }

@@ -137,6 +137,7 @@ zle -N __zgod_search_widget
 
 typeset -ga __zgod_hist_items=()
 typeset -g __zgod_hist_index=0
+typeset -g __zgod_hist_active="${__zgod_hist_active:-0}"
 typeset -g __zgod_hist_orig=""
 typeset -g __zgod_hist_prefix=""
 
@@ -146,16 +147,20 @@ __zgod_up_widget() {
     (( __zgod_suggest_enabled )) && __zgod_suggest_clear
 {{- end}}
     if ! __zgod_has_command; then
+        __zgod_hist_active=0
+        __zgod_hist_index=0
+        __zgod_hist_items=()
         zle up-line-or-history
         return
     fi
 
     local continuing=0
-    if [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
+    if (( __zgod_hist_active )) && [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
         continuing=1
     fi
 
     if (( ! continuing )) && [[ "$LBUFFER" == *$'\n'* ]]; then
+        __zgod_hist_active=0
         zle up-line
         return
     fi
@@ -178,6 +183,14 @@ __zgod_up_widget() {
         done < <("$__zgod_bin" "${args[@]}" 2>/dev/null)
     fi
 
+    if (( ${#__zgod_hist_items} == 0 )); then
+        __zgod_hist_active=0
+        __zgod_hist_index=0
+        zle up-line-or-history
+        return
+    fi
+
+    __zgod_hist_active=1
     if (( __zgod_hist_index < ${#__zgod_hist_items} )); then
         (( __zgod_hist_index++ ))
         BUFFER="${__zgod_hist_items[$__zgod_hist_index]}"
@@ -190,29 +203,41 @@ __zgod_down_widget() {
 {{- if not .DisableAutosuggest}}
     (( __zgod_suggest_enabled )) && __zgod_suggest_clear
 {{- end}}
+    if ! __zgod_has_command; then
+        __zgod_hist_active=0
+        __zgod_hist_index=0
+        __zgod_hist_items=()
+        zle down-line-or-history
+        return
+    fi
+
     local continuing=0
-    if [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
+    if (( __zgod_hist_active )) && [[ "$LASTWIDGET" == "__zgod_up_widget" || "$LASTWIDGET" == "__zgod_down_widget" ]]; then
         continuing=1
     fi
 
     if (( ! continuing )) && [[ "$RBUFFER" == *$'\n'* ]]; then
+        __zgod_hist_active=0
         zle down-line
         return
     fi
 
-    if (( continuing )); then
+    if (( continuing )) && (( ${#__zgod_hist_items} > 0 )); then
         if (( __zgod_hist_index > 1 )); then
             (( __zgod_hist_index-- ))
             BUFFER="${__zgod_hist_items[$__zgod_hist_index]}"
             CURSOR=${#BUFFER}
+            return
         elif (( __zgod_hist_index == 1 )); then
             __zgod_hist_index=0
+            __zgod_hist_active=0
             BUFFER="$__zgod_hist_orig"
             CURSOR=${#BUFFER}
+            return
         fi
-        return
     fi
 
+    __zgod_hist_active=0
     zle down-line-or-history
 }
 

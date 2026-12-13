@@ -2193,6 +2193,71 @@ func TestZshAutosuggestUpArrowClearsGhostAndNavigates(t *testing.T) {
 	z.assertNoJobNotices()
 }
 
+func TestZshAutosuggestUpDownFallsBackToNativeHistory(t *testing.T) {
+	t.Run("missing binary falls back to native history", func(t *testing.T) {
+		z := startZshPTY(t, zshPTYOptions{
+			rcAfter: `print -s "native one"
+print -s "native two"
+__zgod_bin="$PWD/no-such-zgod"`,
+		})
+
+		z.send(keyUp)
+
+		state := z.state()
+		if state.buffer != "native two" || state.lastWidget != "__zgod_up_widget" {
+			t.Fatalf("after first up: state = %v, want native two", state)
+		}
+
+		z.send(keyUp)
+
+		state = z.state()
+		if state.buffer != "native one" {
+			t.Fatalf("after second up: state = %v, want native one", state)
+		}
+
+		z.send(keyDown)
+
+		state = z.state()
+		if state.buffer != "native two" || state.lastWidget != "__zgod_down_widget" {
+			t.Fatalf("after down: state = %v, want native two", state)
+		}
+
+		z.assertNoJobNotices()
+	})
+
+	t.Run("empty zgod suggestions fall back to native history", func(t *testing.T) {
+		z := startZshPTY(t, zshPTYOptions{
+			history: []string{"ls -la"},
+			rcAfter: `print -s "other first"
+print -s "other second"`,
+		})
+
+		z.send("other")
+		z.send(keyUp)
+
+		state := z.state()
+		if state.buffer != "other second" || state.lastWidget != "__zgod_up_widget" {
+			t.Fatalf("after first up: state = %v, want other second", state)
+		}
+
+		z.send(keyUp)
+
+		state = z.state()
+		if state.buffer != "other first" {
+			t.Fatalf("after second up: state = %v, want other first", state)
+		}
+
+		z.send(keyDown)
+
+		state = z.state()
+		if state.buffer != "other second" || state.lastWidget != "__zgod_down_widget" {
+			t.Fatalf("after down: state = %v, want other second", state)
+		}
+
+		z.assertNoJobNotices()
+	})
+}
+
 func TestZshAutosuggestPreservesOtherHighlighters(t *testing.T) {
 	z := startZshPTY(t, zshPTYOptions{
 		history: []string{"git status --short"},
@@ -3377,6 +3442,140 @@ func TestInstallFishDetectsLegacyConfigFishInstall(t *testing.T) {
 	}
 }
 
+func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	work := t.TempDir()
+	t.Chdir(work)
+
+	rcPath := filepath.Join(home, ".bashrc")
+
+	initialRC := "# user start\nexport FOO=bar\n"
+	if err := os.WriteFile(rcPath, []byte(initialRC), 0o644); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
+	}
+
+	oldBin := filepath.Join(t.TempDir(), "zgod-old")
+	t.Setenv("ZGOD_BIN", oldBin)
+
+	if err := Install(Bash, "rel/old.toml"); err != nil {
+		t.Fatalf("first Install error: %v", err)
+	}
+
+	absOldCfg := filepath.Join(work, "rel", "old.toml")
+
+	firstContent := mustReadFile(t, rcPath)
+	if !strings.Contains(string(firstContent), setupLineWithBin(Bash, absOldCfg, oldBin)) {
+		t.Fatalf(
+			"first install did not resolve relative config path %q:\n%s",
+			absOldCfg,
+			firstContent,
+		)
+	}
+
+	if err := os.WriteFile(
+		rcPath,
+		append(firstContent, []byte("# user end\n")...),
+		0o644,
+	); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
+	}
+
+	newBin := filepath.Join(t.TempDir(), "zgod-new")
+	newCfg := filepath.Join(t.TempDir(), "new.toml")
+	t.Setenv("ZGOD_BIN", newBin)
+
+	if err := Install(Bash, newCfg); err != nil {
+		t.Fatalf("second Install error: %v", err)
+	}
+
+	content := string(mustReadFile(t, rcPath))
+	if count := strings.Count(content, "# zgod shell integration"); count != 1 {
+		t.Fatalf("managed block count = %d, want 1\n%s", count, content)
+	}
+
+	if strings.Contains(content, oldBin) || strings.Contains(content, absOldCfg) {
+		t.Fatalf("stale bin or config remained in rc:\n%s", content)
+	}
+
+	wantSetup := setupLineWithBin(Bash, newCfg, newBin)
+	if !strings.Contains(content, wantSetup) {
+		t.Fatalf("updated setup line %q missing from rc:\n%s", wantSetup, content)
+	}
+
+	if !strings.Contains(content, "# user start\nexport FOO=bar\n") ||
+		!strings.Contains(content, "# user end\n") {
+		t.Fatalf("surrounding rc content not preserved:\n%s", content)
+	}
+}
+
+func TestInstallZshUsesZDOTDIR(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	zdotdir := filepath.Join(t.TempDir(), "zsh")
+	t.Setenv("ZDOTDIR", zdotdir)
+
+	bin := filepath.Join(t.TempDir(), "zgod")
+	t.Setenv("ZGOD_BIN", bin)
+
+	if err := Install(Zsh, ""); err != nil {
+		t.Fatalf("Install(Zsh) error: %v", err)
+	}
+
+	zshrc := filepath.Join(zdotdir, ".zshrc")
+	if !strings.Contains(string(mustReadFile(t, zshrc)), setupLineWithBin(Zsh, "", bin)) {
+		t.Fatalf("%q missing zsh setup line", zshrc)
+	}
+
+	if _, err := os.Stat(filepath.Join(home, ".zshrc")); !os.IsNotExist(err) {
+		t.Fatalf("home .zshrc should not be created when ZDOTDIR is set, err = %v", err)
+	}
+}
+
+func TestInstallFishUsesXDGConfigHomeAndIgnoresRelative(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	xdgDir := filepath.Join(t.TempDir(), "xdg")
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+
+	bin := filepath.Join(t.TempDir(), "zgod")
+	t.Setenv("ZGOD_BIN", bin)
+
+	if err := Install(Fish, ""); err != nil {
+		t.Fatalf("Install(Fish) error: %v", err)
+	}
+
+	xdgFish := filepath.Join(xdgDir, "fish", "conf.d", "zgod.fish")
+	if !strings.Contains(string(mustReadFile(t, xdgFish)), setupLineWithBin(Fish, "", bin)) {
+		t.Fatalf("%q missing fish setup line", xdgFish)
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", "relative/xdg")
+
+	if err := Install(Fish, ""); err != nil {
+		t.Fatalf("Install(Fish) with relative XDG error: %v", err)
+	}
+
+	homeFish := filepath.Join(home, ".config", "fish", "conf.d", "zgod.fish")
+	if !strings.Contains(string(mustReadFile(t, homeFish)), setupLineWithBin(Fish, "", bin)) {
+		t.Fatalf("%q missing fish setup line", homeFish)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+
+	return data
+}
+
 func TestBashInitScriptRecordsFullCommandLine(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
@@ -3762,6 +3961,25 @@ func TestBashInitScriptRecordsZgodCommands(t *testing.T) {
 	}
 }
 
+func TestBashInitScriptWithNounset(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	result := runBashInitScript(t, bashCaptureOptions{
+		prelude: "set -u",
+		command: "echo nounset-ok\n__zgod_search\necho after-search",
+	})
+	if strings.Contains(result.output, "unbound variable") {
+		t.Fatalf("unexpected unbound variable with set -u:\n%s", result.output)
+	}
+
+	want := []string{"echo nounset-ok", "echo after-search"}
+	if !slices.Equal(result.recorded, want) {
+		t.Fatalf("recorded commands = %q, want %q\n%s", result.recorded, want, result.output)
+	}
+}
+
 func TestBashInitScriptHistoryControl(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
@@ -3789,19 +4007,25 @@ func TestBashInitScriptHistoryControl(t *testing.T) {
 			name:    "ignoreboth repeated pipeline",
 			prelude: "HISTCONTROL=ignoreboth",
 			command: "echo one | cat\necho one | cat",
-			want:    []string{"echo one | cat", "echo one | cat"},
+			want:    []string{"echo one | cat"},
 		},
 		{
 			name:    "ignoreboth leading space between duplicates",
 			prelude: "HISTCONTROL=ignoreboth",
 			command: "echo dup\n echo secret\necho dup",
-			want:    []string{"echo dup", "echo dup"},
+			want:    []string{"echo dup"},
 		},
 		{
 			name:    "ignorespace leading space with empty history",
 			prelude: "HISTCONTROL=ignorespace",
 			command: " echo secret\necho after",
 			want:    []string{"echo after"},
+		},
+		{
+			name:    "ignoreboth repeated leading space",
+			prelude: "HISTCONTROL=ignoreboth",
+			command: "echo secret\n echo secret\necho visible",
+			want:    []string{"echo secret", "echo visible"},
 		},
 		{
 			name:    "histignore",
@@ -4307,4 +4531,7 @@ func setTestHome(t *testing.T, home string) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOMEDRIVE", "")
 	t.Setenv("HOMEPATH", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("ZDOTDIR", "")
 }

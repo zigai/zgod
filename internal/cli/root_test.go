@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"pgregory.net/rapid"
 
 	"github.com/zigai/zgod/internal/config"
@@ -593,5 +594,58 @@ func TestConfiguredRegexIsValidatedBeforeCreatingDefaults(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(base, "config")); !os.IsNotExist(err) {
 		t.Fatalf("invalid configured regex created config directory: %v", err)
+	}
+}
+
+func TestUnknownCommandWithHelpExitsUsage(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "unknown root subcommand", args: []string{"nosuch"}},
+		{name: "unknown root subcommand with help", args: []string{"nosuch", "--help"}},
+		{
+			name: "unknown root subcommand after config flag with help",
+			args: []string{"--config", "zgod.toml", "nosuch", "--help"},
+		},
+		{name: "unknown nested subcommand with help", args: []string{"config", "nosuch", "--help"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+
+			code := execute(tt.args, strings.NewReader(""), &out, &diagnostics)
+			if code != 2 {
+				t.Fatalf(
+					"%v exit = %d, want 2 (out=%q err=%q)",
+					tt.args,
+					code,
+					out.String(),
+					diagnostics.String(),
+				)
+			}
+
+			if !strings.Contains(diagnostics.String(), "unknown command") {
+				t.Fatalf(
+					"%v stderr = %q, want unknown command diagnostic",
+					tt.args,
+					diagnostics.String(),
+				)
+			}
+		})
+	}
+
+	for _, validArgs := range [][]string{
+		{"--help"},
+		{"search", "--help"},
+		{"help", "search"},
+		{cobra.ShellCompRequestCmd, ""},
+		{cobra.ShellCompNoDescRequestCmd, "se"},
+	} {
+		var out, diagnostics bytes.Buffer
+		if code := execute(validArgs, strings.NewReader(""), &out, &diagnostics); code != 0 {
+			t.Fatalf("%v exit = %d, want 0 (err=%q)", validArgs, code, diagnostics.String())
+		}
 	}
 }

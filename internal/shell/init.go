@@ -11,7 +11,11 @@ import (
 	"runtime"
 	"strings"
 	"text/template"
+
+	"github.com/zigai/zgod/internal/paths"
 )
+
+const installBlockHeader = "# zgod shell integration"
 
 //go:embed templates/*.tmpl
 var templateFS embed.FS
@@ -60,6 +64,11 @@ func InitScript(s Shell, opts InitOptions) (string, error) {
 }
 
 func Install(s Shell, customConfigPath string) error {
+	resolvedConfigPath, err := resolveInstallConfigPath(customConfigPath)
+	if err != nil {
+		return err
+	}
+
 	configPath, err := ConfigFilePath(s)
 	if err != nil {
 		return err
@@ -69,17 +78,11 @@ func Install(s Shell, customConfigPath string) error {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
-	line := setupLineWithBin(s, customConfigPath, CurrentExecutablePath())
-	legacyLine := setupLine(s, customConfigPath)
+	line := setupLineWithBin(s, resolvedConfigPath, CurrentExecutablePath())
+	legacyLine := setupLine(s, resolvedConfigPath)
 
-	if err := ensureNoLegacyFishInstall(s, configPath, line); err != nil {
+	if err := ensureNoLegacyFishInstall(s, configPath, line, legacyLine); err != nil {
 		return err
-	}
-
-	if legacyLine != line {
-		if err := ensureNoLegacyFishInstall(s, configPath, legacyLine); err != nil {
-			return err
-		}
 	}
 
 	// #nosec G304 -- configPath is derived from known shell config locations
@@ -93,7 +96,7 @@ func Install(s Shell, customConfigPath string) error {
 		return fmt.Errorf("%w in %s", errAlreadyInstalled, configPath)
 	}
 
-	updated, err := updateSetupLine(configPath, contentText, legacyLine, line)
+	updated, err := updateSetupLine(s, configPath, contentText, legacyLine, line)
 	if err != nil {
 		return err
 	}
@@ -116,12 +119,37 @@ func Install(s Shell, customConfigPath string) error {
 }
 
 func ConfigFilePath(s Shell) (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("getting home directory: %w", err)
-	}
+	switch s {
+	case Bash:
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("getting home directory: %w", err)
+		}
 
-	return configFilePathForHome(home, s)
+		return filepath.Join(home, ".bashrc"), nil
+	case Zsh:
+		if zdotdir := os.Getenv("ZDOTDIR"); zdotdir != "" {
+			return filepath.Join(zdotdir, ".zshrc"), nil
+		}
+
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("getting home directory: %w", err)
+		}
+
+		return filepath.Join(home, ".zshrc"), nil
+	case Fish:
+		configRoot, err := paths.UserConfigRoot()
+		if err != nil {
+			return "", fmt.Errorf("getting config directory: %w", err)
+		}
+
+		return filepath.Join(configRoot, "fish", "conf.d", "zgod.fish"), nil
+	case PowerShell, Pwsh:
+		return powerShellProfilePath(s)
+	default:
+		return "", fmt.Errorf("%w: %s", errUnsupportedShell, s)
+	}
 }
 
 // CurrentExecutablePath returns the executable path shell integrations should run.
@@ -162,6 +190,42 @@ func templateName(s Shell) string {
 	return s.String()
 }
 
+func resolveInstallConfigPath(customConfigPath string) (string, error) {
+	if customConfigPath == "" {
+		return "", nil
+	}
+
+	expanded, err := paths.ExpandTilde(customConfigPath)
+	if err != nil {
+		return "", fmt.Errorf("expanding config path %q: %w", customConfigPath, err)
+	}
+
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", fmt.Errorf("resolving config path %q: %w", customConfigPath, err)
+	}
+
+	return abs, nil
+}
+
+func powerShellProfilePath(s Shell) (string, error) {
+	if runtime.GOOS == "windows" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("getting home directory: %w", err)
+		}
+
+		return powerShellProfilePathForHome(home, s, runtime.GOOS), nil
+	}
+
+	configRoot, err := paths.UserConfigRoot()
+	if err != nil {
+		return "", fmt.Errorf("getting config directory: %w", err)
+	}
+
+	return filepath.Join(configRoot, shellNamePowerShell, "Microsoft.PowerShell_profile.ps1"), nil
+}
+
 func powerShellProfilePathForHome(home string, s Shell, goos string) string {
 	if goos == "windows" {
 		if s == PowerShell {
@@ -177,21 +241,6 @@ func powerShellProfilePathForHome(home string, s Shell, goos string) string {
 	}
 
 	return filepath.Join(home, ".config", shellNamePowerShell, "Microsoft.PowerShell_profile.ps1")
-}
-
-func configFilePathForHome(home string, s Shell) (string, error) {
-	switch s {
-	case Bash:
-		return filepath.Join(home, ".bashrc"), nil
-	case Zsh:
-		return filepath.Join(home, ".zshrc"), nil
-	case Fish:
-		return filepath.Join(home, ".config", "fish", "conf.d", "zgod.fish"), nil
-	case PowerShell, Pwsh:
-		return powerShellProfilePathForHome(home, s, runtime.GOOS), nil
-	default:
-		return "", fmt.Errorf("%w: %s", errUnsupportedShell, s)
-	}
 }
 
 func absolutePathOrOriginal(path string) string {
@@ -371,24 +420,29 @@ func writeSetupLine(configPath string, content []byte, line string) error {
 		}
 	}
 
-	if _, err = f.WriteString("# zgod shell integration\n" + line + "\n"); err != nil {
+	if _, err = f.WriteString(installBlockHeader + "\n" + line + "\n"); err != nil {
 		return fmt.Errorf("writing to config file: %w", err)
 	}
 
 	return nil
 }
 
-func ensureNoLegacyFishInstall(s Shell, configPath string, line string) error {
+func ensureNoLegacyFishInstall(
+	s Shell,
+	configPath string,
+	line string,
+	legacyLine string,
+) error {
 	if s != Fish {
 		return nil
 	}
 
-	home, err := os.UserHomeDir()
+	configRoot, err := paths.UserConfigRoot()
 	if err != nil {
-		return fmt.Errorf("getting home directory: %w", err)
+		return fmt.Errorf("getting config directory: %w", err)
 	}
 
-	legacyPath := filepath.Join(home, ".config", "fish", "config.fish")
+	legacyPath := filepath.Join(configRoot, "fish", "config.fish")
 	if legacyPath == configPath {
 		return nil
 	}
@@ -402,7 +456,10 @@ func ensureNoLegacyFishInstall(s Shell, configPath string, line string) error {
 		return fmt.Errorf("reading config file: %w", err)
 	}
 
-	if strings.Contains(string(legacyContent), line) {
+	text := string(legacyContent)
+	if strings.Contains(text, line) ||
+		(legacyLine != line && strings.Contains(text, legacyLine)) ||
+		strings.Contains(text, installBlockHeader) {
 		return fmt.Errorf("%w in %s", errAlreadyInstalled, legacyPath)
 	}
 
@@ -410,22 +467,86 @@ func ensureNoLegacyFishInstall(s Shell, configPath string, line string) error {
 }
 
 func updateSetupLine(
+	s Shell,
 	configPath string,
 	contentText string,
 	oldLine string,
 	newLine string,
 ) (bool, error) {
-	if oldLine == newLine || !strings.Contains(contentText, oldLine) {
+	updated, replaced := replaceManagedSetupLine(s, contentText, oldLine, newLine)
+	if !replaced {
 		return false, nil
 	}
 
-	updated := strings.Replace(contentText, oldLine, newLine, 1)
 	// #nosec G306,G703 -- configPath is derived from known shell config locations
 	if err := os.WriteFile(configPath, []byte(updated), 0o644); err != nil {
 		return false, fmt.Errorf("updating config file: %w", err)
 	}
 
 	return true, nil
+}
+
+func replaceManagedSetupLine(
+	s Shell,
+	contentText string,
+	oldLine string,
+	newLine string,
+) (string, bool) {
+	if oldLine != newLine && strings.Contains(contentText, oldLine) {
+		return strings.Replace(contentText, oldLine, newLine, 1), true
+	}
+
+	lines := strings.Split(contentText, "\n")
+	for i := range lines {
+		trimmed := strings.TrimSuffix(lines[i], "\r")
+		if trimmed == installBlockHeader && i+1 < len(lines) &&
+			isShellSetupLine(strings.TrimSuffix(lines[i+1], "\r"), s) {
+			suffix := ""
+			if strings.HasSuffix(lines[i+1], "\r") {
+				suffix = "\r"
+			}
+
+			lines[i+1] = newLine + suffix
+
+			return strings.Join(lines, "\n"), true
+		}
+
+		if isShellSetupLine(trimmed, s) {
+			suffix := ""
+			if strings.HasSuffix(lines[i], "\r") {
+				suffix = "\r"
+			}
+
+			lines[i] = newLine + suffix
+
+			return strings.Join(lines, "\n"), true
+		}
+	}
+
+	return "", false
+}
+
+func isShellSetupLine(line string, s Shell) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return false
+	}
+
+	initToken := " init " + s.String()
+	if !strings.Contains(trimmed, initToken) {
+		return false
+	}
+
+	switch s {
+	case Bash, Zsh:
+		return strings.Contains(trimmed, `eval "$`)
+	case Fish:
+		return strings.Contains(trimmed, "| source")
+	case PowerShell, Pwsh:
+		return strings.Contains(trimmed, "Invoke-Expression")
+	default:
+		return false
+	}
 }
 
 func printRestartHint(s Shell, configPath string) {

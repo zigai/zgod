@@ -63,7 +63,28 @@ func TestEOFAndViewerQuitPreserveSearchTyping(t *testing.T) {
 	m.showHelp = true
 
 	_, command = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-	if command == nil || !m.Canceled() {
-		t.Fatal("q must exit a viewer")
+	if command != nil || m.quitting || m.Canceled() || m.showHelp {
+		t.Fatal("q must dismiss help overlay without canceling")
+	}
+
+	m.showPreview = true
+
+	_, command = m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if command != nil || m.quitting || m.Canceled() || m.showPreview {
+		t.Fatal("ctrl+d must dismiss preview overlay without canceling")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if m.showHelp || m.input.Value() != "q?" {
+		t.Fatalf(
+			"question mark must remain searchable text: showHelp=%v value=%q",
+			m.showHelp,
+			m.input.Value(),
+		)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyF1})
+	if !m.showHelp {
+		t.Fatal("f1 must open help overlay")
 	}
 }

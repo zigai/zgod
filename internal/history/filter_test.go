@@ -151,3 +151,20 @@ func TestFilterDirGlobMatchesWindowsDirectories(t *testing.T) {
 		t.Error("command in another Windows directory should be recorded")
 	}
 }
+
+func TestFilterMaxCommandLengthCountsRunes(t *testing.T) {
+	f, err := NewFilter(config.FilterConfig{MaxCommandLength: 20})
+	if err != nil {
+		t.Fatalf("NewFilter() error: %v", err)
+	}
+
+	shortRunes := "echo αβγδεζηθικλμ" // 17 runes, 29 bytes
+	if !f.ShouldRecord(shortRunes, 0, "/tmp") {
+		t.Errorf("17-rune command should not be filtered at MaxCommandLength=20")
+	}
+
+	tooLongRunes := "echo αβγδεζηθικλμ123456" // 23 runes
+	if f.ShouldRecord(tooLongRunes, 0, "/tmp") {
+		t.Errorf("23-rune command should be filtered at MaxCommandLength=20")
+	}
+}

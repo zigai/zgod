@@ -110,8 +110,8 @@ if (Get-Command zgod -ErrorAction SilentlyContinue) { Invoke-Expression (& zgod 
 | `alt+r`                       | Regex mode                                  |
 | `alt+g`                       | Glob mode                                   |
 | `alt+p`                       | Preview multiline command (popup mode only) |
-| `ctrl+1` … `ctrl+9`, `ctrl+0` | Accept visible result 1-10                  |
-| `?`                           | Help overlay                                |
+| `alt+1` … `alt+9`, `alt+0`    | Accept visible result 1-10                  |
+| `f1`                          | Help overlay                                |
 
 ## Configuration
 
@@ -136,7 +136,7 @@ command_glob = []         # command glob patterns to skip, e.g. ["cd *", "ls", "
 command_regex = []        # command regex patterns to skip, e.g. ["^sudo "]
 directory_glob = []       # directory glob patterns to skip, e.g. ["/tmp/**"]
 directory_regex = []      # directory regex patterns to skip, e.g. ["^/tmp"]
-max_command_length = 0    # skip commands longer than this (0 = disabled)
+max_command_length = 0    # skip commands longer than this in characters (0 = disabled)
 
 [theme]
 prompt = "> "
@@ -145,13 +145,13 @@ match_color = "yellow"
 match_bold = true
 match_underline = true
 match_bg = ""
-selected_bg = "4"
+selected_bg = "24"
 selected_fg = ""
 selection_bar_show = true
 selection_bar_char = "▌ "
 selection_bar_color = "14"
 selection_full_line = true
-mode_color = "8"
+mode_color = "240"
 border_color = ""
 
 [display]
@@ -189,17 +189,17 @@ page_up = "pgup"
 page_down = "pgdown"
 top = "home"
 bottom = "end"
-select_1 = "ctrl+1" # accept 1st visible result
-select_2 = "ctrl+2"
-select_3 = "ctrl+3"
-select_4 = "ctrl+4"
-select_5 = "ctrl+5"
-select_6 = "ctrl+6"
-select_7 = "ctrl+7"
-select_8 = "ctrl+8"
-select_9 = "ctrl+9"
-select_0 = "ctrl+0" # accept 10th visible result
-help = "?"
+select_1 = "alt+1" # accept 1st visible result
+select_2 = "alt+2"
+select_3 = "alt+3"
+select_4 = "alt+4"
+select_5 = "alt+5"
+select_6 = "alt+6"
+select_7 = "alt+7"
+select_8 = "alt+8"
+select_9 = "alt+9"
+select_0 = "alt+0" # accept 10th visible result
+help = "f1"
 preview_command = "alt+p"
 ```
 

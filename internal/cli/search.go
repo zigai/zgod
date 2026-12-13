@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -73,7 +75,7 @@ func runSearch(cmd *cobra.Command, _ []string) error {
 
 	exitCode, err := doSearch(cmd, cfg)
 	if err != nil {
-		if errors.Is(err, tea.ErrInterrupted) {
+		if errors.Is(err, tea.ErrInterrupted) || errors.Is(err, tea.ErrProgramKilled) {
 			return exitError{code: exitInterrupted}
 		}
 
@@ -94,11 +96,6 @@ func searchIsInteractive(cmd *cobra.Command) bool {
 
 	// Shell integration captures stdout but still needs the selection UI.
 	if flagBool(cmd, "shell") {
-		return true
-	}
-
-	// Legacy shell integrations redirected stdout to capture selection, while stdin is /dev/tty.
-	if inputIsTerminal(cmd) && (cmd.Flags().Changed("height") || cmd.Flags().Changed("query")) {
 		return true
 	}
 
@@ -128,23 +125,19 @@ func searchConfig(cmd *cobra.Command) (config.Config, error) {
 }
 
 func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
-	if cfg.Keys.ToggleCWD == "ctrl+d" {
-		if _, err := fmt.Fprintln(
-			cmd.ErrOrStderr(),
-			"Warning: keys.toggle_cwd=ctrl+d is deprecated; use alt+d. Ctrl-D on empty input now cancels search.",
-		); err != nil {
-			return 0, fmt.Errorf("writing keybinding migration warning: %w", err)
-		}
-	}
-
 	ctx, err := prepareSearchContext(cmd, cfg)
 	if err != nil {
 		return 0, err
 	}
 	defer ctx.cleanup()
 
+	sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
 	p := tea.NewProgram(
 		ctx.model,
+		tea.WithContext(sigCtx),
+		tea.WithoutSignalHandler(),
 		tea.WithInput(ctx.ttyIn),
 		tea.WithOutput(ctx.ttyOut),
 		tea.WithMouseCellMotion(),
@@ -201,14 +194,7 @@ func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext,
 	renderer.SetColorProfile(profile)
 	lipgloss.SetDefaultRenderer(renderer)
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		ttyCleanup()
-
-		_ = database.Close()
-
-		return searchContext{}, fmt.Errorf("getting current directory: %w", err)
-	}
+	cwd := currentWorkingDir(cmd.ErrOrStderr())
 
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -245,7 +231,11 @@ func detectColorProfile(cmd *cobra.Command, out *termenv.Output) termenv.Profile
 		return termenv.TrueColor
 	}
 
-	profile := out.ColorProfile()
+	if out.EnvNoColor() {
+		return termenv.Ascii
+	}
+
+	profile := out.EnvColorProfile()
 	if profile != termenv.Ascii {
 		return profile
 	}
@@ -263,7 +253,7 @@ func detectColorProfile(cmd *cobra.Command, out *termenv.Output) termenv.Profile
 		return termenv.ANSI256
 	}
 
-	return out.EnvColorProfile()
+	return termenv.Ascii
 }
 
 func drainPendingRecordsForSearch(dbPath string) error {

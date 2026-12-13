@@ -245,13 +245,13 @@ __zgod_preexec() {
     if [[ -n "$__zgod_in_hook" ]]; then
         return
     fi
-    if [[ -n "$COMP_LINE" ]]; then
+    if [[ -n "${COMP_LINE-}" ]]; then
         return
     fi
-    if [[ "$BASH_COMMAND" == "__zgod_prompt_command" ]]; then
+    if [[ "${BASH_COMMAND-}" == "__zgod_prompt_command" ]]; then
         return
     fi
-    if [[ "$BASH_COMMAND" == "__zgod_"* ]]; then
+    if [[ "${BASH_COMMAND-}" == "__zgod_"* ]]; then
         return
     fi
     __zgod_preexec_fired=1
@@ -260,20 +260,20 @@ __zgod_preexec() {
     local history_line
     local history_command
     if ! [[ -o history ]]; then
-        __zgod_command="$BASH_COMMAND"
+        __zgod_command="${BASH_COMMAND-}"
     else
         history_line=$(__zgod_get_history_line)
         history_command=$(__zgod_extract_history_command "$history_line")
         if [[ -n "$history_line" && "$history_line" != "$__zgod_last_history_line" ]]; then
             __zgod_command=$history_command
-        elif __zgod_is_repeated_command "$history_command" "$BASH_COMMAND"; then
-            # HISTCONTROL=ignoredups or erasedups kept the history entry unchanged.
-            __zgod_command=$history_command
         elif __zgod_history_ignores_space; then
             # BASH_COMMAND has lost the leading space that kept this command out of history.
             __zgod_command=""
+        elif __zgod_is_repeated_command "$history_command" "${BASH_COMMAND-}"; then
+            # HISTCONTROL=ignoredups or erasedups kept the history entry unchanged.
+            __zgod_command=$history_command
         else
-            __zgod_command="$BASH_COMMAND"
+            __zgod_command="${BASH_COMMAND-}"
         fi
     fi
     __zgod_start_ms=$(__zgod_get_time_ms)
@@ -287,7 +287,7 @@ __zgod_debug_trap() {
         return "$exit_code"
     fi
 
-    if [[ "$BASH_COMMAND" == "__zgod_capture_prompt_exit_code" ]]; then
+    if [[ "${BASH_COMMAND-}" == "__zgod_capture_prompt_exit_code" ]]; then
         __zgod_last_exit_code=$exit_code
     fi
 
@@ -333,7 +333,7 @@ __zgod_search() {
     local __zgod_selected
     local __zgod_search_status
     local __zgod_action=""
-    __zgod_selected=$("$__zgod_bin" search --shell --height 15 --query "$READLINE_LINE" </dev/tty; rc=$?; printf '.'; exit "$rc")
+    __zgod_selected=$("$__zgod_bin" search --shell --height 15 --query "${READLINE_LINE-}" </dev/tty; rc=$?; printf '.'; exit "$rc")
     __zgod_search_status=$?
     __zgod_selected=${__zgod_selected%.}
     if [[ $__zgod_search_status -eq 0 && "$__zgod_selected" == *$'\n'* ]]; then

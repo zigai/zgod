@@ -34,6 +34,10 @@ type suggestCollector struct {
 	results       []string
 }
 
+func ExceedsCommandLength(command string, maxChars int) bool {
+	return maxChars > 0 && utf8.RuneCountInString(command) > maxChars
+}
+
 func (c *suggestCollector) full() bool {
 	return len(c.results) >= c.opts.Limit
 }
@@ -51,7 +55,7 @@ func (c *suggestCollector) add(command string, global bool) {
 		return
 	}
 
-	if c.opts.MaxLength > 0 && len(command) > c.opts.MaxLength {
+	if ExceedsCommandLength(command, c.opts.MaxLength) {
 		return
 	}
 
@@ -295,6 +299,37 @@ func (r *HistoryRepo) collectGlobalSuggestions(
 		         FROM latest_command
 		         WHERE exit_code = 0 AND substr(command, 1, ?) = ?
 		         ORDER BY ts_ms DESC, history_id DESC`
+		args = []any{utf8.RuneCountInString(prefix), prefix}
+	}
+
+	err := r.scanSuggestions(ctx, query, args, true, collector)
+	if isMissingTableError(err, "latest_command") {
+		return r.collectGlobalSuggestionsFromHistory(ctx, prefix, collector)
+	}
+
+	return err
+}
+
+func (r *HistoryRepo) collectGlobalSuggestionsFromHistory(
+	ctx context.Context,
+	prefix string,
+	collector *suggestCollector,
+) error {
+	var (
+		query string
+		args  []any
+	)
+
+	if prefix == "" {
+		query = `SELECT command
+		         FROM history
+		         WHERE exit_code = 0
+		         ORDER BY ts_ms DESC, id DESC`
+	} else {
+		query = `SELECT command
+		         FROM history
+		         WHERE exit_code = 0 AND substr(command, 1, ?) = ?
+		         ORDER BY ts_ms DESC, id DESC`
 		args = []any{utf8.RuneCountInString(prefix), prefix}
 	}
 

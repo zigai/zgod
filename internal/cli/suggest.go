@@ -43,7 +43,7 @@ func registerSuggestCommand(root *cobra.Command) {
 		Bool("include-last-fail", false, "Prepend the latest command in --session when it failed")
 	suggestCmd.Flags().Bool("skip-exact", false, "Omit commands identical to --prefix")
 	suggestCmd.Flags().
-		Bool("single-line", false, "Omit multiline commands and enforce suggest.max_length")
+		Bool("single-line", false, "Omit multiline commands and enforce suggest.max_length (in characters)")
 	suggestCmd.Flags().
 		Bool("exclude-global", false, "Apply suggest.exclude_global globs to global fallback results")
 	suggestCmd.Flags().
@@ -116,7 +116,7 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 // openSuggestDatabase skips the history column check that search does: suggest runs on
 // every keystroke, and a missing or malformed history table fails its query loudly.
 func openSuggestDatabase(ctx context.Context, dbPath string) (*sql.DB, error) {
-	database, err := db.OpenReadOnly(dbPath)
+	database, err := db.OpenReadOnlyContext(ctx, dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("opening suggest database read-only %q: %w", dbPath, err)
 	}
@@ -137,10 +137,7 @@ func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) 
 
 	cwd := flagString(cmd, "cwd")
 	if cwd == "" {
-		cwd, err = os.Getwd()
-		if err != nil {
-			return "", db.SuggestOptions{}, fmt.Errorf("getting current directory: %w", err)
-		}
+		cwd = currentWorkingDir(cmd.ErrOrStderr())
 	}
 
 	repoRoot := flagString(cmd, "repo-root")

@@ -310,7 +310,7 @@ func (s *suggestServer) repoRoot(cwd string) string {
 
 func (s *suggestServer) rootStillExists() bool {
 	if s.root == "" {
-		return true
+		return false
 	}
 
 	_, err := os.Stat(filepath.Join(s.root, ".git"))

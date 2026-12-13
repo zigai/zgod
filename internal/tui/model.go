@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,6 +21,8 @@ const (
 	historySortNewest
 	historySortOldest
 )
+
+const historyBatchGrowthFactor = 2
 
 type historySortMode int
 
@@ -376,9 +379,23 @@ func (m *Model) handleHistoryBatchLoaded(msg historyBatchLoadedMsg) (tea.Model, 
 		return m, nil
 	}
 
-	cmd := m.loadEntriesCmd(0, true, msg.generation)
+	nextLimit, done := m.nextHistoryBatchLimit(len(msg.entries))
+	cmd := m.loadEntriesCmd(nextLimit, done, msg.generation)
 
 	return m, cmd
+}
+
+func (m *Model) nextHistoryBatchLimit(loaded int) (int, bool) {
+	step := max(m.startupLimit(), 1)
+	if loaded <= step {
+		return loaded + step, false
+	}
+
+	if loaded > math.MaxInt/historyBatchGrowthFactor {
+		return 0, true
+	}
+
+	return loaded * historyBatchGrowthFactor, false
 }
 
 func (m *Model) applyLoadedEntries(entries []db.HistoryEntry, err error, done bool) {
@@ -395,6 +412,13 @@ func (m *Model) applyLoadedEntries(entries []db.HistoryEntry, err error, done bo
 		return
 	}
 
+	var prevSelected db.HistoryEntry
+
+	hasSelection := m.cursor >= 0 && m.cursor < len(m.displayEntries)
+	if hasSelection {
+		prevSelected = m.displayEntries[m.cursor].Entry
+	}
+
 	m.loadingHistory = !done
 
 	entries = m.prepareEntries(entries)
@@ -408,6 +432,27 @@ func (m *Model) applyLoadedEntries(entries []db.HistoryEntry, err error, done bo
 	m.lastQuery = ""
 	m.lastEntryCount = len(m.candidates)
 	m.updateMatches()
+
+	if hasSelection {
+		m.restoreSelectedEntry(prevSelected)
+	}
+}
+
+func (m *Model) restoreSelectedEntry(target db.HistoryEntry) {
+	for i, entry := range m.displayEntries {
+		if sameHistoryEntry(entry.Entry, target) {
+			m.cursor = i
+			return
+		}
+	}
+}
+
+func sameHistoryEntry(a db.HistoryEntry, b db.HistoryEntry) bool {
+	if a.ID != 0 || b.ID != 0 {
+		return a.ID == b.ID
+	}
+
+	return a.TimestampMS == b.TimestampMS && a.Command == b.Command && a.Directory == b.Directory
 }
 
 func (m *Model) loadEntries() {
@@ -734,16 +779,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
-	if (matchKey(msg, "ctrl+d") && m.input.Value() == "") ||
-		((m.showHelp || m.showPreview) && matchKey(msg, "q")) {
+	if m.dismissTransientViews() {
+		return m, nil
+	}
+
+	if matchKey(msg, "ctrl+d") && m.input.Value() == "" {
 		m.quitting = true
 		m.canceled = true
 
 		return m, tea.Quit
-	}
-
-	if m.dismissTransientViews() {
-		return m, nil
 	}
 
 	if cmd, handled := m.handleControlKeys(msg); handled {

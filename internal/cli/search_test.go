@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
+	"github.com/muesli/termenv"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -260,5 +265,190 @@ func TestSearchConfigValidatesIncompleteQueriesOnlyForOutput(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSearchIsInteractiveRequiresOutputTTYOrShellFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix terminal")
+	}
+
+	ttyIn, slaveIn, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = ttyIn.Close()
+		_ = slaveIn.Close()
+	}()
+
+	ttyOut, slaveOut, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = ttyOut.Close()
+		_ = slaveOut.Close()
+	}()
+
+	for _, args := range [][]string{
+		{"search", "--height", "5"},
+		{"search", "--query", "git"},
+		{"search", "--height", "5", "--query", "git"},
+	} {
+		root := newRootCommand()
+
+		var out bytes.Buffer
+
+		root.SetIn(slaveIn)
+		root.SetOut(&out)
+
+		cmd, _, findErr := root.Find([]string{"search"})
+		if findErr != nil {
+			t.Fatal(findErr)
+		}
+
+		if parseErr := cmd.ParseFlags(args[1:]); parseErr != nil {
+			t.Fatal(parseErr)
+		}
+
+		if searchIsInteractive(cmd) {
+			t.Fatalf("%v treated redirected stdout as interactive", args)
+		}
+	}
+
+	root := newRootCommand()
+	root.SetIn(slaveIn)
+	root.SetOut(slaveOut)
+
+	cmd, _, err := root.Find([]string{"search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !searchIsInteractive(cmd) {
+		t.Fatal("TTY stdin + TTY stdout should be interactive")
+	}
+}
+
+func TestSearchAndSuggestWorkFromDeletedWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permits deleting the current working directory")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	executeSuccessfully(
+		t,
+		[]string{
+			"record",
+			"--no-config",
+			"--set",
+			fmt.Sprintf("db.path=%q", dbPath),
+			"--command",
+			"echo alive",
+		},
+		"",
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+	)
+
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.Mkdir(victim, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(victim)
+
+	if err := os.RemoveAll(victim); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, diagnostics bytes.Buffer
+	executeSuccessfully(
+		t,
+		[]string{"search", "--no-config", "--set", fmt.Sprintf("db.path=%q", dbPath)},
+		"",
+		&out,
+		&diagnostics,
+	)
+
+	if strings.TrimSpace(out.String()) != "echo alive" {
+		t.Fatalf("search output from deleted cwd = %q, want echo alive", out.String())
+	}
+
+	out.Reset()
+	diagnostics.Reset()
+	executeSuccessfully(
+		t,
+		[]string{
+			"suggest",
+			"--no-config",
+			"--set",
+			fmt.Sprintf("db.path=%q", dbPath),
+			"--prefix",
+			"echo",
+		},
+		"",
+		&out,
+		&diagnostics,
+	)
+
+	if strings.TrimSpace(out.String()) != "echo alive" {
+		t.Fatalf("suggest output from deleted cwd = %q, want echo alive", out.String())
+	}
+}
+
+func TestDetectColorProfileHonorsNoColorEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty tests need a Unix terminal")
+	}
+
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = master.Close()
+		_ = slave.Close()
+	}()
+
+	root := newRootCommand()
+
+	cmd, _, err := root.Find([]string{"search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("COLORTERM", "truecolor")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("CLICOLOR", "")
+
+	out := termenv.NewOutput(slave)
+	if got := detectColorProfile(cmd, out); got == termenv.Ascii {
+		t.Fatalf("expected color profile without NO_COLOR, got Ascii")
+	}
+
+	t.Setenv("NO_COLOR", "1")
+
+	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.Ascii {
+		t.Fatalf("NO_COLOR=1 profile = %v, want Ascii", got)
+	}
+
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("CLICOLOR", "0")
+
+	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.Ascii {
+		t.Fatalf("CLICOLOR=0 profile = %v, want Ascii", got)
+	}
+
+	t.Setenv("NO_COLOR", "1")
+
+	if err = cmd.ParseFlags([]string{"--color"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.TrueColor {
+		t.Fatalf("--color with NO_COLOR=1 profile = %v, want TrueColor", got)
 	}
 }

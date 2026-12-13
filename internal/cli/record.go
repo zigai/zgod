@@ -22,13 +22,12 @@ import (
 )
 
 const (
-	recordMillisecondsPerSecond       int64 = 1000
-	recordUnixMillisecondsCutoffValue int64 = 1_000_000_000_000
-	recordBusyRetryAttempts                 = 5
-	recordBusyRetryBackoff                  = 250 * time.Millisecond
-	recordPendingNameAttempts               = 100
-	recordPendingFileExtension              = ".json"
-	recordPendingTempPrefix                 = ".tmp-"
+	recordMillisecondsPerSecond int64 = 1000
+	recordBusyRetryAttempts           = 5
+	recordBusyRetryBackoff            = 250 * time.Millisecond
+	recordPendingNameAttempts         = 100
+	recordPendingFileExtension        = ".json"
+	recordPendingTempPrefix           = ".tmp-"
 )
 
 var (
@@ -148,25 +147,11 @@ func insertRecordWithRetry(dbPath string, entry db.HistoryEntry) error {
 	defer cancel()
 
 	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
-		pendingPaths, listErr := pendingRecordPaths(dbPath)
-
-		return withRecordDatabase(dbPath, func(database *sql.DB) error {
-			drainErr := errors.Join(listErr, drainPendingRecordsLocked(database, pendingPaths))
-			if isRecordWriterContention(drainErr) {
-				return drainErr
-			}
-
-			// A stuck pending file must not cost the current command; search reports drain failures.
-			if err := insertRecordLocked(database, entry, ""); err != nil {
-				return errors.Join(err, drainErr)
-			}
-
-			return nil
-		})
+		return insertRecordWithQuarantine(dbPath, entry)
 	})
-	if isRecordWriterContention(err) {
-		if err := queuePendingRecord(dbPath, entry); err != nil {
-			return fmt.Errorf("queueing history record after writer contention: %w", err)
+	if shouldQueuePendingRecord(err) {
+		if queueErr := queuePendingRecord(dbPath, entry); queueErr != nil {
+			return fmt.Errorf("queueing history record after database failure: %w", queueErr)
 		}
 
 		return nil
@@ -177,6 +162,52 @@ func insertRecordWithRetry(dbPath string, entry db.HistoryEntry) error {
 	}
 
 	return nil
+}
+
+func insertRecordWithQuarantine(dbPath string, entry db.HistoryEntry) error {
+	err := insertRecordTransaction(dbPath, entry)
+	if !db.IsCorruptError(err) {
+		return err
+	}
+
+	if quarantineErr := quarantineCorruptDatabase(dbPath); quarantineErr != nil {
+		return errors.Join(err, quarantineErr)
+	}
+
+	return insertRecordTransaction(dbPath, entry)
+}
+
+func insertRecordTransaction(dbPath string, entry db.HistoryEntry) error {
+	pendingPaths, listErr := pendingRecordPaths(dbPath)
+
+	return withRecordDatabase(dbPath, func(database *sql.DB) error {
+		drainErr := errors.Join(listErr, drainPendingRecordsLocked(database, pendingPaths))
+		if isRecordWriterContention(drainErr) {
+			return drainErr
+		}
+
+		// A stuck pending file must not cost the current command; search reports drain failures.
+		if err := insertRecordLocked(database, entry, ""); err != nil {
+			return errors.Join(err, drainErr)
+		}
+
+		return nil
+	})
+}
+
+func quarantineCorruptDatabase(dbPath string) error {
+	suffix := fmt.Sprintf(".corrupt-%d", time.Now().UnixNano())
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Rename(path, path+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("quarantining corrupt database file %q: %w", path, err)
+		}
+	}
+
+	return nil
+}
+
+func shouldQueuePendingRecord(err error) bool {
+	return isRecordWriterContention(err) || db.IsCorruptError(err)
 }
 
 func isRecordWriterContention(err error) bool {
@@ -527,7 +558,7 @@ func parseTimestampMS(value string, nowMS int64) (int64, error) {
 		return 0, fmt.Errorf("%w: --ts requires now or a nonnegative Unix timestamp", errUsage)
 	}
 
-	if seconds || parsed < recordUnixMillisecondsCutoffValue {
+	if seconds {
 		if parsed > math.MaxInt64/recordMillisecondsPerSecond {
 			return 0, fmt.Errorf("%w: --ts seconds overflow milliseconds", errUsage)
 		}

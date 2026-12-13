@@ -59,7 +59,8 @@ func LoadWithOptions(opts LoadOptions) (Config, error) {
 	}
 
 	if createPath != "" && !opts.NoCreate {
-		if err := saveConfigFile(createPath, Default(), false); err != nil {
+		if err := saveConfigFile(createPath, Default(), false); err != nil &&
+			!isUnwritableConfigError(err) {
 			return cfg, err
 		}
 	}
@@ -77,7 +78,11 @@ func EnsureDefault(opts LoadOptions) error {
 		return err
 	}
 
-	return saveConfigFile(path, Default(), false)
+	if err = saveConfigFile(path, Default(), false); err != nil && !isUnwritableConfigError(err) {
+		return err
+	}
+
+	return nil
 }
 
 func ValidateOverrides(assignments []string) error {
@@ -94,6 +99,10 @@ func ValidateOverrides(assignments []string) error {
 	}
 
 	return nil
+}
+
+func isUnwritableConfigError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || isReadOnlyFSError(err)
 }
 
 func mergeConfigSources(cfg *Config, opts LoadOptions) (string, error) {

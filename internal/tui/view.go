@@ -66,6 +66,32 @@ type resultLayout struct {
 	showDir     bool
 }
 
+type overlayBoxConfig struct {
+	title        string
+	lines        []string
+	boxWidth     int
+	contentWidth int
+	padY         int
+	padX         int
+	sep          string
+	budget       int
+}
+
+type panelLayout struct {
+	originY       int
+	bodyOriginY   int
+	bodyOriginX   int
+	width         int
+	inputRows     int
+	resultsRows   int
+	previewRows   int
+	footerRows    int
+	panelHeight   int
+	resultsStartY int
+	previewStartY int
+	footerStartY  int
+}
+
 func failToggleIndicator(mode db.FailFilterMode) indicatorPill {
 	indicator := indicatorPill{label: "fails", bg: "", active: false, action: indicatorToggleFails}
 
@@ -80,6 +106,52 @@ func failToggleIndicator(mode db.FailFilterMode) indicatorPill {
 	}
 
 	return indicator
+}
+
+func (m *Model) panelLayout() panelLayout {
+	inputRows := 2
+	if m.isMerged() {
+		inputRows = 1
+	}
+
+	resultsRows := max(m.height, 1)
+
+	previewRows := 0
+	if m.cfg.Display.MultilinePreview == "preview_pane" {
+		previewRows = previewPaneHeight
+	}
+
+	footerRows := 0
+	if m.cfg.Display.ShowHints {
+		footerRows = 1
+	}
+
+	bodyHeight := inputRows + resultsRows + previewRows + footerRows
+	panelHeight := bodyHeight + panelBorderH + (panelPaddingY * 2)
+
+	originY := 0
+	if m.terminalHeight > 0 {
+		originY = max(m.terminalHeight-panelHeight, 0)
+	}
+
+	return panelLayout{
+		originY:       originY,
+		bodyOriginY:   panelBorderH/2 + panelPaddingY,
+		bodyOriginX:   panelBorderW/2 + panelPaddingX,
+		width:         m.width,
+		inputRows:     inputRows,
+		resultsRows:   resultsRows,
+		previewRows:   previewRows,
+		footerRows:    footerRows,
+		panelHeight:   panelHeight,
+		resultsStartY: inputRows,
+		previewStartY: inputRows + resultsRows,
+		footerStartY:  inputRows + resultsRows + previewRows,
+	}
+}
+
+func (l panelLayout) bodyHeight() int {
+	return l.inputRows + l.resultsRows + l.previewRows + l.footerRows
 }
 
 func (m *Model) View() string {
@@ -99,24 +171,32 @@ func (m *Model) View() string {
 		return m.renderHelp()
 	}
 
+	layout := m.panelLayout()
+
 	sections := make([]string, 0, 4)
 	sections = append(sections, m.renderInputBar())
 	sections = append(sections, m.renderResults())
 
-	if m.cfg.Display.MultilinePreview == "preview_pane" {
+	if layout.previewRows > 0 {
 		sections = append(sections, m.renderPreviewPane())
 	}
 
-	if m.cfg.Display.ShowHints {
+	if layout.footerRows > 0 {
 		sections = append(sections, m.renderFooter())
 	}
 
 	body := strings.Join(sections, "\n")
 
-	return m.styles.Border.
+	panel := m.styles.Border.
 		Width(m.width+panelPaddingX*2).
 		Padding(panelPaddingY, panelPaddingX).
 		Render(body)
+
+	if layout.originY > 0 {
+		return strings.Repeat("\n", layout.originY) + panel
+	}
+
+	return panel
 }
 
 func (m *Model) renderIndicators() string {
@@ -703,12 +783,9 @@ func (m *Model) renderExpandedFirstLineAt(
 	layout resultLayout,
 	fullLineBg bool,
 	cmdLine string,
+	matchInfo *match.Match,
 	now time.Time,
 ) string {
-	matchInfo := &entry.MatchInfo
-	matchInfo = m.ensureRenderMatchRanges(cmdLine, matchInfo)
-	cmdLine, matchInfo = truncateWithRanges(cmdLine, matchInfo, layout.cmdWidth)
-
 	cmdStyle, matchStyle := m.styles.SelectedCmd, m.styles.Match
 	if fullLineBg {
 		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
@@ -760,13 +837,14 @@ func (m *Model) renderExpandedContinuationLine(
 	layout resultLayout,
 	fullLineBg bool,
 	cmdLine string,
+	matchInfo *match.Match,
 ) string {
-	cmdStyle := m.styles.SelectedCmd
+	cmdStyle, matchStyle := m.styles.SelectedCmd, m.styles.Match
 	if fullLineBg {
-		cmdStyle = m.styles.SelectedCmdFullLine
+		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
 	}
 
-	renderedCmd := cmdStyle.Render(cmdLine)
+	renderedCmd := m.renderHighlightedCommand(cmdLine, matchInfo, cmdStyle, matchStyle)
 
 	metaWidth := layout.exitWidth + layout.durWidth + layout.timeWidth + (len(layout.sep) * 3)
 	if layout.showDir {
@@ -864,16 +942,44 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 		cmdLines = strings.Split(entry.Entry.Command, "\n")
 	}
 
+	entryMatchInfo := &entry.MatchInfo
+	hasEntryRanges := len(entryMatchInfo.MatchedRanges) > 0
+	lineStart := 0
+
 	result := make([]string, 0, len(cmdLines))
 	for i, cmdLine := range cmdLines {
-		cmdLine = strings.ReplaceAll(cmdLine, "\t", "    ")
-		cmdLine = trimToWidth(cmdLine, layout.cmdWidth)
+		lineRunes := len([]rune(cmdLine))
+		lineEnd := lineStart + lineRunes
+
+		var lineMatch *match.Match
+
+		if hasEntryRanges {
+			ranges := matchRangesInWindow(entryMatchInfo.MatchedRanges, lineStart, lineEnd, 0)
+			if len(ranges) > 0 {
+				infoCopy := *entryMatchInfo
+				infoCopy.MatchedRanges = ranges
+				lineMatch = &infoCopy
+			}
+		}
+
+		lineStart = lineEnd + 1
+
+		cmdLine, lineMatch = expandTabsWithRanges(cmdLine, lineMatch)
+		if !hasEntryRanges && m.input.Value() != "" {
+			lineMatch = m.ensureRenderMatchRanges(cmdLine, &match.Match{
+				Index:         entryMatchInfo.Index,
+				Score:         entryMatchInfo.Score,
+				MatchedRanges: nil,
+			})
+		}
+
+		cmdLine, lineMatch = truncateWithRanges(cmdLine, lineMatch, layout.cmdWidth)
 
 		var line string
 		if i == 0 {
-			line = m.renderExpandedFirstLineAt(&entry, layout, fullLineBg, cmdLine, now)
+			line = m.renderExpandedFirstLineAt(&entry, layout, fullLineBg, cmdLine, lineMatch, now)
 		} else {
-			line = m.renderExpandedContinuationLine(layout, fullLineBg, cmdLine)
+			line = m.renderExpandedContinuationLine(layout, fullLineBg, cmdLine, lineMatch)
 		}
 
 		result = append(result, m.padLine(line, layout.width, fullLineBg))
@@ -1019,10 +1125,81 @@ func (m *Model) renderPreviewPane() string {
 	return headerLine + "\n" + strings.Join(displayLines, "\n")
 }
 
-func (m *Model) renderHelp() string {
+func (m *Model) overlayBoxGeometry(title string) overlayBoxConfig {
 	width := m.width
 
-	header := m.styles.Title.Render(" Keybindings ")
+	boxWidth := width - 4
+	if boxWidth < 10 {
+		boxWidth = width
+	}
+
+	padY, padX := 1, 2
+	sep := "\n\n"
+	chromeRows := 8
+
+	if m.terminalHeight > 0 && m.terminalHeight < 9 {
+		padY = 0
+		padX = 1
+		sep = "\n"
+		chromeRows = 4
+	}
+
+	contentWidth := max(boxWidth-(padX*2), 1)
+
+	budget := -1
+	if m.terminalHeight > 0 {
+		budget = max(m.terminalHeight-chromeRows, 0)
+	}
+
+	return overlayBoxConfig{
+		title:        title,
+		lines:        nil,
+		boxWidth:     boxWidth,
+		contentWidth: contentWidth,
+		padY:         padY,
+		padX:         padX,
+		sep:          sep,
+		budget:       budget,
+	}
+}
+
+func (m *Model) renderOverlayBox(cfg overlayBoxConfig) string {
+	lines := cfg.lines
+	if cfg.budget >= 0 && len(lines) > cfg.budget {
+		switch cfg.budget {
+		case 0:
+			lines = nil
+		case 1:
+			lines = lines[:1]
+		default:
+			omitted := len(lines) - (cfg.budget - 1)
+			more := m.styles.Dimmed.Render(
+				trimToWidth(fmt.Sprintf("  ... %d more lines", omitted), cfg.contentWidth),
+			)
+			lines = append(slices.Clone(lines[:cfg.budget-1]), more)
+		}
+	}
+
+	header := m.styles.Title.Render(trimToWidth(cfg.title, cfg.contentWidth))
+	footer := m.styles.Dimmed.Render(trimToWidth("  Press any key to dismiss", cfg.contentWidth))
+
+	var boxContent string
+	if len(lines) == 0 {
+		boxContent = header + cfg.sep + footer
+	} else {
+		boxContent = header + cfg.sep + strings.Join(lines, "\n") + cfg.sep + footer
+	}
+
+	return lipgloss.NewStyle().
+		BorderStyle(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		Padding(cfg.padY, cfg.padX).
+		Width(cfg.boxWidth).
+		Render(boxContent)
+}
+
+func (m *Model) renderHelp() string {
+	boxCfg := m.overlayBoxGeometry(" Keybindings ")
 
 	bindings := []struct {
 		key  string
@@ -1052,67 +1229,58 @@ func (m *Model) renderHelp() string {
 			continue
 		}
 
-		key := m.styles.HelpKey.Render(fmt.Sprintf("%-16s", bind.key))
-		desc := m.styles.HelpDesc.Render(bind.desc)
-		lines = append(lines, "  "+key+"  "+desc)
+		const helpKeyWidth = 16
+
+		keyText := bind.key
+		if w := lipgloss.Width(keyText); w < helpKeyWidth {
+			keyText += strings.Repeat(" ", helpKeyWidth-w)
+		}
+
+		if lipgloss.Width(keyText) > max(boxCfg.contentWidth-6, 0) {
+			for _, k := range wrapToWidth(bind.key, max(boxCfg.contentWidth-2, 1)) {
+				lines = append(lines, "  "+m.styles.HelpKey.Render(k))
+			}
+
+			descWidth := max(boxCfg.contentWidth-4, 1)
+			for _, d := range wrapToWidth(bind.desc, descWidth) {
+				lines = append(lines, "    "+m.styles.HelpDesc.Render(d))
+			}
+
+			continue
+		}
+
+		keyWidth := lipgloss.Width(keyText)
+		descWidth := max(boxCfg.contentWidth-2-keyWidth-2, 1)
+		wrappedDesc := wrapToWidth(bind.desc, descWidth)
+
+		styledKey := m.styles.HelpKey.Render(keyText)
+		lines = append(lines, "  "+styledKey+"  "+m.styles.HelpDesc.Render(wrappedDesc[0]))
+
+		indent := strings.Repeat(" ", 2+keyWidth+2)
+		for _, cont := range wrappedDesc[1:] {
+			lines = append(lines, indent+m.styles.HelpDesc.Render(cont))
+		}
 	}
 
-	content := strings.Join(lines, "\n")
-	footer := m.styles.Dimmed.Render("  Press any key to dismiss")
+	boxCfg.lines = lines
 
-	boxContent := header + "\n\n" + content + "\n\n" + footer
-
-	boxWidth := width - 4
-	if boxWidth < 10 {
-		boxWidth = width
-	}
-
-	box := lipgloss.NewStyle().
-		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("240")).
-		Padding(1, 2).
-		Width(boxWidth).
-		Render(boxContent)
-
-	return box
+	return m.renderOverlayBox(boxCfg)
 }
 
 func (m *Model) renderPreviewPopup() string {
-	width := m.width
-
-	header := m.styles.Title.Render(" Command Preview ")
-
-	contentWidth := width - 8
-	if contentWidth < 20 {
-		contentWidth = width - 4
-	}
+	boxCfg := m.overlayBoxGeometry(" Command Preview ")
 
 	lines := strings.Split(m.previewCommand, "\n")
 	wrappedLines := make([]string, 0, len(lines))
 
 	for _, line := range lines {
 		line = strings.ReplaceAll(line, "\t", "    ")
-		wrappedLines = append(wrappedLines, wrapToWidth(line, contentWidth)...)
+		wrappedLines = append(wrappedLines, wrapToWidth(line, boxCfg.contentWidth)...)
 	}
 
-	content := strings.Join(wrappedLines, "\n")
-	footer := m.styles.Dimmed.Render("  Press any key to dismiss")
+	boxCfg.lines = wrappedLines
 
-	boxContent := header + "\n\n" + content + "\n\n" + footer
-
-	boxWidth := width - 4
-	if boxWidth < 10 {
-		boxWidth = width
-	}
-
-	box := lipgloss.NewStyle().
-		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("240")).
-		Padding(1, 2).
-		Width(boxWidth).
-		Render(boxContent)
-
-	return box
+	return m.renderOverlayBox(boxCfg)
 }
 
 func (m *Model) visibleResultShortcutLabel() string {
@@ -1121,6 +1289,10 @@ func (m *Model) visibleResultShortcutLabel() string {
 		if key != "" {
 			keys = append(keys, key)
 		}
+	}
+
+	if len(keys) > 2 {
+		return keys[0] + ".." + keys[len(keys)-1]
 	}
 
 	return strings.Join(keys, "/")
@@ -1223,6 +1395,7 @@ func (m *Model) highlightMatches(
 		end := min(max(r.End, start), len(runes))
 		if start > pos {
 			b.WriteString(baseStyle.Render(string(runes[pos:start])))
+			pos = start
 		}
 
 		start = max(start, pos)
@@ -1255,6 +1428,7 @@ func highlightASCIIMatches(
 		end := min(max(r.End, start), len(text))
 		if start > pos {
 			b.WriteString(baseStyle.Render(text[pos:start]))
+			pos = start
 		}
 
 		start = max(start, pos)
@@ -1985,6 +2159,39 @@ func remapMatchRanges(ranges []match.Range, runeMap []int, textLen int) []match.
 	}
 
 	return newRanges
+}
+
+func expandTabsWithRanges(text string, info *match.Match) (string, *match.Match) {
+	if !strings.ContainsRune(text, '\t') {
+		return text, info
+	}
+
+	textRunes := []rune(text)
+	expanded := make([]rune, 0, len(textRunes))
+	runeMap := make([]int, 0, len(textRunes))
+
+	for i, r := range textRunes {
+		if r == '\t' {
+			for range 4 {
+				expanded = append(expanded, ' ')
+				runeMap = append(runeMap, i)
+			}
+
+			continue
+		}
+
+		expanded = append(expanded, r)
+		runeMap = append(runeMap, i)
+	}
+
+	if info == nil || len(info.MatchedRanges) == 0 {
+		return string(expanded), info
+	}
+
+	infoCopy := *info
+	infoCopy.MatchedRanges = remapMatchRanges(info.MatchedRanges, runeMap, len(textRunes))
+
+	return string(expanded), &infoCopy
 }
 
 func collapseMultiline(

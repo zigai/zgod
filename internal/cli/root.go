@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -41,7 +43,13 @@ func execute(args []string, input io.Reader, output io.Writer, diagnostics io.Wr
 	root.SetErr(diagnostics)
 	routeFlagDiagnostics(root, diagnostics)
 
-	// Find reports unknown commands before any action can run.
+	// Check unknown subcommands before ExecuteC because Cobra skips Args
+	// validation when --help is present and Find ignores unknown args when
+	// root defines RunE.
+	if err := validateSubcommandArgs(root, args); err != nil {
+		return reportError(root, err)
+	}
+
 	if _, _, err := root.Find(args); err != nil {
 		return reportError(root, fmt.Errorf("%w: %w", errUsage, err))
 	}
@@ -187,4 +195,97 @@ func flagBool(cmd *cobra.Command, name string) bool {
 func flagString(cmd *cobra.Command, name string) string {
 	value, _ := cmd.Flags().GetString(name)
 	return value
+}
+
+func validateSubcommandArgs(root *cobra.Command, args []string) error {
+	cur := root
+	skipNext := false
+
+	for _, arg := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+
+		if arg == "--" {
+			break
+		}
+
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			skipNext = flagConsumesNextArg(cur, arg)
+			continue
+		}
+
+		if cur.Name() == "help" || len(cur.Commands()) == 0 {
+			break
+		}
+
+		if cur == root &&
+			(arg == cobra.ShellCompRequestCmd || arg == cobra.ShellCompNoDescRequestCmd) {
+			return nil
+		}
+
+		next := findSubcommand(cur, arg)
+		if next == nil {
+			return fmt.Errorf("%w: unknown command %q for %q", errUsage, arg, cur.CommandPath())
+		}
+
+		cur = next
+	}
+
+	return nil
+}
+
+func findSubcommand(cmd *cobra.Command, name string) *cobra.Command {
+	for _, child := range cmd.Commands() {
+		if child.Name() == name || slices.Contains(child.Aliases, name) {
+			return child
+		}
+	}
+
+	return nil
+}
+
+func flagConsumesNextArg(cmd *cobra.Command, arg string) bool {
+	const shortFlagArgLength = 2
+
+	if strings.Contains(arg, "=") {
+		return false
+	}
+
+	if strings.HasPrefix(arg, "--") {
+		return flagTakesValue(cmd, arg[2:], false)
+	}
+
+	if len(arg) == shortFlagArgLength {
+		return flagTakesValue(cmd, arg[1:], true)
+	}
+
+	return false
+}
+
+func flagTakesValue(cmd *cobra.Command, name string, shorthand bool) bool {
+	for cur := cmd; cur != nil; cur = cur.Parent() {
+		if shorthand {
+			if f := cur.LocalFlags().ShorthandLookup(name); f != nil {
+				return f.Value.Type() != "bool"
+			}
+
+			if f := cur.PersistentFlags().ShorthandLookup(name); f != nil {
+				return f.Value.Type() != "bool"
+			}
+
+			continue
+		}
+
+		if f := cur.LocalFlags().Lookup(name); f != nil {
+			return f.Value.Type() != "bool"
+		}
+
+		if f := cur.PersistentFlags().Lookup(name); f != nil {
+			return f.Value.Type() != "bool"
+		}
+	}
+
+	return false
 }

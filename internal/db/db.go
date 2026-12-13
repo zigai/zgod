@@ -31,6 +31,7 @@ var (
 
 type sqliteDSNOptions struct {
 	mode        string
+	immutable   bool
 	queryOnly   bool
 	synchronous string
 }
@@ -70,6 +71,10 @@ func Open(dbPath string) (*sql.DB, error) {
 }
 
 func OpenReadOnly(dbPath string) (*sql.DB, error) {
+	return OpenReadOnlyContext(context.Background(), dbPath)
+}
+
+func OpenReadOnlyContext(ctx context.Context, dbPath string) (*sql.DB, error) {
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -91,6 +96,24 @@ func OpenReadOnly(dbPath string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", readOnlyDSN)
 	if err != nil {
 		return nil, fmt.Errorf("opening sqlite database %q: %w", dbPath, err)
+	}
+
+	if _, probeErr := db.ExecContext(ctx, `PRAGMA user_version`); isReadOnlyWALError(probeErr) {
+		_ = db.Close()
+
+		immutableDSN, dsnErr := sqliteImmutableReadOnlyDSN(dbPath)
+		if dsnErr != nil {
+			return nil, fmt.Errorf(
+				"building immutable read-only sqlite DSN for %q: %w",
+				dbPath,
+				dsnErr,
+			)
+		}
+
+		db, err = sql.Open("sqlite", immutableDSN)
+		if err != nil {
+			return nil, fmt.Errorf("opening immutable sqlite database %q: %w", dbPath, err)
+		}
 	}
 
 	return db, nil
@@ -117,9 +140,40 @@ func IsBusyError(err error) bool {
 		strings.Contains(msg, "database table is locked")
 }
 
+func IsCorruptError(err error) bool {
+	const sqlitePrimaryErrorMask = 0xff
+
+	if err == nil {
+		return false
+	}
+
+	if sqliteErr, ok := errors.AsType[*sqlite.Error](err); ok {
+		primary := sqliteErr.Code() & sqlitePrimaryErrorMask
+
+		return primary == sqlite3.SQLITE_CORRUPT || primary == sqlite3.SQLITE_NOTADB
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "file is not a database") ||
+		strings.Contains(msg, "database disk image is malformed") ||
+		strings.Contains(msg, "sqlite_corrupt") ||
+		strings.Contains(msg, "sqlite_notadb")
+}
+
 func sqliteReadOnlyDSN(dbPath string) (string, error) {
 	return sqliteDSN(dbPath, sqliteDSNOptions{
 		mode:        "ro",
+		immutable:   false,
+		queryOnly:   true,
+		synchronous: "",
+	})
+}
+
+func sqliteImmutableReadOnlyDSN(dbPath string) (string, error) {
+	return sqliteDSN(dbPath, sqliteDSNOptions{
+		mode:        "ro",
+		immutable:   true,
 		queryOnly:   true,
 		synchronous: "",
 	})
@@ -128,9 +182,33 @@ func sqliteReadOnlyDSN(dbPath string) (string, error) {
 func sqliteWritableDSN(dbPath string) (string, error) {
 	return sqliteDSN(dbPath, sqliteDSNOptions{
 		mode:        "",
+		immutable:   false,
 		queryOnly:   false,
 		synchronous: "NORMAL",
 	})
+}
+
+func isReadOnlyWALError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if sqliteErr, ok := errors.AsType[*sqlite.Error](err); ok {
+		switch sqliteErr.Code() {
+		case sqlite3.SQLITE_READONLY_DIRECTORY,
+			sqlite3.SQLITE_READONLY_CANTINIT,
+			sqlite3.SQLITE_READONLY_CANTLOCK,
+			sqlite3.SQLITE_IOERR_SHMOPEN,
+			sqlite3.SQLITE_IOERR_SHMSIZE,
+			sqlite3.SQLITE_IOERR_SHMLOCK,
+			sqlite3.SQLITE_IOERR_SHMMAP:
+			return true
+		}
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "readonly database") || strings.Contains(msg, "readonly directory")
 }
 
 func sqliteDSN(dbPath string, opts sqliteDSNOptions) (string, error) {
@@ -150,6 +228,10 @@ func sqliteDSN(dbPath string, opts sqliteDSNOptions) (string, error) {
 	query := url.Values{}
 	if opts.mode != "" {
 		query.Set("mode", opts.mode)
+	}
+
+	if opts.immutable {
+		query.Set("immutable", "1")
 	}
 
 	if opts.queryOnly {

@@ -10,6 +10,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 
 	"github.com/zigai/zgod/internal/config"
+	"github.com/zigai/zgod/internal/db"
 )
 
 var errInvalidDirectoryGlobPattern = errors.New("invalid directory glob pattern")
@@ -86,7 +87,7 @@ func (f *Filter) ShouldRecord(command string, exitCode int, directory string) bo
 		return false
 	}
 
-	if f.maxCommandLength > 0 && len(command) > f.maxCommandLength {
+	if db.ExceedsCommandLength(command, f.maxCommandLength) {
 		return false
 	}
 

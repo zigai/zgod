@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -425,4 +426,46 @@ func TestCommentedDefaultsPreserveEverySettingProperty(t *testing.T) {
 			check.Fatalf("commented defaults changed settings: got=%+v, want=%+v", got, cfg)
 		}
 	})
+}
+
+func TestLoadWithOptionsIgnoresUnwritableDefaultConfigDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory permissions are required")
+	}
+
+	dir := t.TempDir()
+
+	cfgHome := filepath.Join(dir, "cfg")
+	if err := os.MkdirAll(cfgHome, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("ZGOD_CONFIG", "")
+
+	if err := os.Chmod(cfgHome, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(cfgHome, 0o750) })
+
+	opts := LoadOptions{NoCreate: false}
+
+	cfg, err := LoadWithOptions(opts)
+	if err != nil {
+		t.Fatalf("LoadWithOptions() in read-only config dir error: %v", err)
+	}
+
+	if !reflect.DeepEqual(cfg, Default()) {
+		t.Fatalf("LoadWithOptions() = %+v, want Default()", cfg)
+	}
+
+	if err = EnsureDefault(opts); err != nil {
+		t.Fatalf("EnsureDefault() in read-only config dir error: %v", err)
+	}
+
+	if err = cfg.Save(); err == nil {
+		t.Fatal("explicit Save() in read-only config dir succeeded, want permission error")
+	}
 }

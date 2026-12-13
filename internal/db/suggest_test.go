@@ -314,3 +314,66 @@ func TestHistoryRepoSuggestWithoutLatestCommandUsesHistoryTiers(t *testing.T) {
 		t.Fatalf("Suggest() = %v, want [make build]", got)
 	}
 }
+
+func TestHistoryRepoSuggestGlobalFallbackWithoutLatestCommand(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, ExitCode: 0, Command: "echo legacy", Directory: "/other"},
+		{TimestampMS: 200, ExitCode: 0, Command: "echo newer", Directory: "/elsewhere"},
+		{TimestampMS: 300, ExitCode: 0, Command: "echo legacy", Directory: "/third"},
+		{TimestampMS: 400, ExitCode: 1, Command: "echo failed", Directory: "/third"},
+	})
+
+	if _, err := repo.db.ExecContext(t.Context(), `DROP TABLE latest_command`); err != nil {
+		t.Fatalf("dropping latest_command: %v", err)
+	}
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:             "/empty",
+		RepoRoot:        "",
+		Prefix:          "echo ",
+		SessionID:       "",
+		Limit:           5,
+		IncludeLastFail: false,
+		SkipExact:       false,
+		SingleLine:      false,
+		MaxLength:       0,
+		ExcludeGlobal:   nil,
+	})
+	if err != nil {
+		t.Fatalf("Suggest() error: %v", err)
+	}
+
+	want := []string{"echo legacy", "echo newer"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Suggest() = %v, want %v", got, want)
+	}
+}
+
+func TestHistoryRepoSuggestMaxLengthCountsRunes(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	cmd := "echo αβγδεζηθικλμ" // 17 runes, 29 bytes
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, ExitCode: 0, Command: cmd, Directory: "/dir"},
+	})
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:             "/dir",
+		RepoRoot:        "",
+		Prefix:          "echo ",
+		SessionID:       "",
+		Limit:           5,
+		IncludeLastFail: false,
+		SkipExact:       false,
+		SingleLine:      true,
+		MaxLength:       20,
+		ExcludeGlobal:   nil,
+	})
+	if err != nil {
+		t.Fatalf("Suggest() error: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, []string{cmd}) {
+		t.Fatalf("Suggest(MaxLength=20) = %v, want [%q]", got, cmd)
+	}
+}

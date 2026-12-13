@@ -186,3 +186,32 @@ func TestDatabaseFile(t *testing.T) {
 		t.Errorf("DatabaseFile() = %q, expected history.db suffix", got)
 	}
 }
+
+func TestRelativeXDGHomesAreIgnored(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("XDG directories apply on Unix")
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "relative-config")
+	t.Setenv("XDG_DATA_HOME", filepath.Join("relative", "data"))
+
+	configDir, err := ConfigDir()
+	if err != nil {
+		t.Fatalf("ConfigDir() error: %v", err)
+	}
+
+	if want := filepath.Join(home, ".config", "zgod"); configDir != want {
+		t.Fatalf("ConfigDir() = %q, want %q", configDir, want)
+	}
+
+	dataDir, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir() error: %v", err)
+	}
+
+	if want := filepath.Join(home, ".local", "share", "zgod"); dataDir != want {
+		t.Fatalf("DataDir() = %q, want %q", dataDir, want)
+	}
+}

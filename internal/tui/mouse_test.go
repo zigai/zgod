@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -106,7 +107,7 @@ func TestHandleMouseFooterShortcutCyclesMode(t *testing.T) {
 	m := testMouseModel(2, 4)
 	m.width = 200
 	m.input.Width = max(m.width-4, 1)
-	m.terminalHeight = m.viewHeight() + 3
+	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
 		testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
@@ -164,7 +165,7 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 	m := testMouseModel(2, 4)
 	m.width = 200
 	m.input.Width = max(m.width-4, 1)
-	m.terminalHeight = m.viewHeight() + 3
+	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
 		testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
@@ -194,7 +195,7 @@ func TestHandleMouseClickIndicatorSetsMode(t *testing.T) {
 	m := testMouseModel(2, 4)
 	m.width = 200
 	m.input.Width = max(m.width-4, 1)
-	m.terminalHeight = m.viewHeight() + 3
+	m.terminalHeight = 24
 	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, indicatorModeGlob), 0)
 
 	_, cmd := m.handleMouse(tea.MouseMsg{
@@ -218,7 +219,7 @@ func testMouseModel(entryCount int, height int) *Model {
 	m := NewModel(cfg, nil, "", "", height, false, "")
 	m.loadingHistory = false
 	m.historyComplete = true
-	m.terminalHeight = m.viewHeight() + 3
+	m.terminalHeight = 24
 
 	m.displayEntries = make([]history.ScoredEntry, entryCount)
 	for i := range entryCount {
@@ -234,16 +235,19 @@ func testMouseModel(entryCount int, height int) *Model {
 }
 
 func testMouseBodyCell(m *Model, bodyX int, bodyY int) (int, int) {
-	return panelBorderW/2 + panelPaddingX + bodyX, m.viewOriginY() + panelBorderH/2 + panelPaddingY + bodyY
+	layout := m.panelLayout()
+	return layout.bodyOriginX + bodyX, layout.originY + layout.bodyOriginY + bodyY
 }
 
 func testMouseFirstResultBodyY(m *Model) int {
+	layout := m.panelLayout()
+
 	headerRows := resultsHeaderRows
-	if m.height <= resultsHeaderRows {
+	if layout.resultsRows <= resultsHeaderRows {
 		headerRows = 0
 	}
 
-	return m.inputRows() + headerRows
+	return layout.resultsStartY + headerRows
 }
 
 func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action footerShortcutAction) int {
@@ -281,4 +285,99 @@ func testMouseIndicatorBodyX(t *testing.T, m *Model, action indicatorAction) int
 	t.Fatalf("indicator action %v not found", action)
 
 	return 0
+}
+
+func TestHandleMouseRenderedViewShortPanelAndClearedScreen(t *testing.T) {
+	t.Parallel()
+
+	m := testMouseModel(3, 5)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+
+	lines := strings.Split(m.View(), "\n")
+	if got := len(lines); got != 24 {
+		t.Fatalf("View() line count = %d, want 24", got)
+	}
+
+	screenY := -1
+
+	for i, line := range lines {
+		if strings.Contains(line, "command 1") {
+			screenY = i
+			break
+		}
+	}
+
+	if screenY < 0 {
+		t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
+	}
+
+	_, cmd := m.handleMouse(tea.MouseMsg{
+		X:      m.panelLayout().bodyOriginX + 2,
+		Y:      screenY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+
+	if cmd == nil {
+		t.Fatal("click on rendered command 1 row returned nil command")
+	}
+
+	if got := m.Selected(); got != "command 1" {
+		t.Fatalf("Selected() = %q, want %q", got, "command 1")
+	}
+}
+
+func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
+	t.Parallel()
+
+	m := testMouseModel(0, 6)
+	m.input.SetValue("abcdef")
+	m.input.SetCursor(0)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 24})
+
+	lines := strings.Split(m.View(), "\n")
+	if got := len(lines); got != 24 {
+		t.Fatalf("empty View() line count = %d, want 24", got)
+	}
+
+	footerScreenY := -1
+
+	for i, line := range lines {
+		if strings.Contains(line, "matches: 0") {
+			footerScreenY = i
+			break
+		}
+	}
+
+	if footerScreenY < 0 {
+		t.Fatalf("could not find rendered footer row:\n%s", m.View())
+	}
+
+	layout := m.panelLayout()
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      layout.bodyOriginX + testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
+		Y:      footerScreenY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+
+	if m.mode != match.ModeGlob {
+		t.Fatalf("mode after empty-state footer click = %v, want glob", m.mode)
+	}
+
+	bounds, ok := m.mouseInputBounds()
+	if !ok {
+		t.Fatal("mouseInputBounds() = false, want true")
+	}
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      layout.bodyOriginX + bounds.x + 3,
+		Y:      layout.originY + layout.bodyOriginY + bounds.y,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+
+	if got := m.input.Position(); got != 3 {
+		t.Fatalf("input cursor after empty-state click = %d, want 3", got)
+	}
 }

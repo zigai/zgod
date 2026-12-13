@@ -48,6 +48,10 @@ func (c Config) validateValues() error {
 		)
 	}
 
+	if err := validateKeys(c.Keys); err != nil {
+		return err
+	}
+
 	return c.validateFilterPatterns()
 }
 

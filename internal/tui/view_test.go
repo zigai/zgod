@@ -1,12 +1,15 @@
 package tui
 
 import (
+	"io"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -674,5 +677,138 @@ func TestMatchCountLabelShowsPartialZeroMatchesWhenFullHistoryPending(t *testing
 
 	if got, want := m.matchCountLabel(), "matches: 0+"; got != want {
 		t.Fatalf("matchCountLabel() = %q, want %q", got, want)
+	}
+}
+
+func TestHelpViewFitsTerminalWithFooterVisible(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []struct {
+		width  int
+		height int
+	}{
+		{80, 24},
+		{60, 20},
+		{44, 20},
+	} {
+		m := NewModel(config.Default(), nil, "/tmp", "/home/tester", 20, false, "")
+		_, _ = m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		m.showHelp = true
+
+		view := m.View()
+		if got := len(strings.Split(view, "\n")); got > size.height {
+			t.Fatalf(
+				"help view at %dx%d has %d lines, want <= %d\n%s",
+				size.width,
+				size.height,
+				got,
+				size.height,
+				view,
+			)
+		}
+
+		if !strings.Contains(view, "Press any key to dismiss") {
+			t.Fatalf(
+				"help view at %dx%d clipped dismiss footer:\n%s",
+				size.width,
+				size.height,
+				view,
+			)
+		}
+	}
+}
+
+func TestPreviewPopupFits80x24WithFooterVisible(t *testing.T) {
+	t.Parallel()
+
+	for _, repeat := range []int{10, 40} {
+		m := NewModel(config.Default(), nil, "/tmp", "/home/tester", 20, false, "")
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		m.showPreview = true
+		m.previewCommand = strings.Repeat("echo "+strings.Repeat("x", 64)+"\n", repeat)
+
+		view := m.View()
+		if got := len(strings.Split(view, "\n")); got > 24 {
+			t.Fatalf(
+				"preview popup (%d lines cmd) at 80x24 has %d lines, want <= 24\n%s",
+				repeat,
+				got,
+				view,
+			)
+		}
+
+		if !strings.Contains(view, "Press any key to dismiss") {
+			t.Fatalf("preview popup (%d lines cmd) clipped dismiss footer:\n%s", repeat, view)
+		}
+	}
+}
+
+func TestExpandedMultilineLaterLineMatchDoesNotDuplicateFirstLine(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Display.MultilinePreview = "expand"
+
+	m := NewModel(cfg, nil, "/tmp", "/home/tester", 20, false, "ZZMARKER")
+	m.loadingHistory = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	renderer := lipgloss.NewRenderer(io.Discard)
+	renderer.SetColorProfile(termenv.TrueColor)
+	m.styles.Match = renderer.NewStyle().Foreground(lipgloss.Color("196"))
+	m.styles.MatchFullLine = renderer.NewStyle().Foreground(lipgloss.Color("196"))
+
+	m.displayEntries = []history.ScoredEntry{{
+		Entry:     db.HistoryEntry{Command: "echo hello\nZZMARKER second line"},
+		MatchInfo: match.Match{MatchedRanges: []match.Range{{Start: 11, End: 19}}},
+	}}
+
+	lines := m.renderExpandedResultLines(0)
+	if len(lines) != 2 {
+		t.Fatalf("len(lines) = %d, want 2", len(lines))
+	}
+
+	if got := strings.Count(lines[0], "echo hello"); got != 1 {
+		t.Fatalf(
+			"first line contains %q %d times (width %d): %q",
+			"echo hello",
+			got,
+			lipgloss.Width(lines[0]),
+			lines[0],
+		)
+	}
+
+	if got := lipgloss.Width(lines[0]); got > m.width {
+		t.Fatalf("first line width = %d, want <= %d", got, m.width)
+	}
+
+	m.displayEntries[0].MatchInfo.MatchedRanges = nil
+	plainInput := m.input.Value()
+	m.input.SetValue("")
+	unhighlighted := m.renderExpandedResultLines(0)
+	m.input.SetValue(plainInput)
+
+	if lines[1] == unhighlighted[1] || !strings.Contains(lines[1], "38;5;196") {
+		t.Fatalf(
+			"second line did not highlight ZZMARKER: %q (unhighlighted=%q)",
+			lines[1],
+			unhighlighted[1],
+		)
+	}
+}
+
+func TestHighlightMatchesOutOfBoundsRangeDoesNotDuplicateText(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	m := NewModel(cfg, nil, "", "", 10, false, "")
+	base := lipgloss.NewStyle()
+	hit := lipgloss.NewStyle()
+
+	for _, text := range []string{"echo hello", "echo héllo"} {
+		got := m.highlightMatches(text, []match.Range{{Start: 50, End: 60}}, base, hit)
+		if got != text {
+			t.Fatalf("highlightMatches(%q) = %q, want %q", text, got, text)
+		}
 	}
 }

@@ -852,3 +852,95 @@ func testNavModel(entryCount int, height int) *Model {
 		displayEntries: entries,
 	}
 }
+
+func TestProgressiveHistoryPagingIsBoundedAndPreservesSelection(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	database, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("db.Open() error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	repo := db.NewHistoryRepo(database)
+	for i, command := range []string{"cmd one", "cmd two", "cmd three", "cmd four", "cmd five"} {
+		if _, err = repo.Insert(
+			db.HistoryEntry{TimestampMS: int64(i + 1), Command: command},
+		); err != nil {
+			t.Fatalf("repo.Insert(%q) error: %v", command, err)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.Display.StartupLimit = 2
+
+	m := NewModel(cfg, repo, "", "", 10, false, "")
+	next := runHistoryLoadCmd(t, m, m.loadEntriesCmd(m.startupLimit(), false, m.historyLoadGen))
+
+	if got, want := len(m.allEntries), 2; got != want || m.historyComplete {
+		t.Fatalf("batch 1 len=%d complete=%v, want 2 false", got, m.historyComplete)
+	}
+
+	m.cursor = 1
+	selectedBefore := m.displayEntries[m.cursor].Entry.Command
+
+	next = runHistoryLoadCmd(t, m, next)
+	if got, want := len(m.allEntries), 4; got != want || m.historyComplete {
+		t.Fatalf("batch 2 len=%d complete=%v, want 4 false", got, m.historyComplete)
+	}
+
+	if got := m.displayEntries[m.cursor].Entry.Command; got != selectedBefore {
+		t.Fatalf("selection after batch 2 = %q, want %q", got, selectedBefore)
+	}
+
+	if next == nil {
+		t.Fatal("expected third batch command after 4-entry page")
+	}
+
+	next = runHistoryLoadCmd(t, m, next)
+	if got, want := len(m.allEntries), 5; got != want || !m.historyComplete {
+		t.Fatalf("batch 3 len=%d complete=%v, want 5 true", got, m.historyComplete)
+	}
+
+	if next != nil {
+		t.Fatal("expected nil command after final batch")
+	}
+
+	if got := m.displayEntries[m.cursor].Entry.Command; got != selectedBefore {
+		t.Fatalf("selection after batch 3 = %q, want %q", got, selectedBefore)
+	}
+}
+
+func TestApplyLoadedEntriesPreservesSelectionWhenEarlierMatchArrives(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, "", "", 10, false, "deploy")
+	firstBatch := []db.HistoryEntry{
+		{ID: 10, TimestampMS: 100, Command: "deploy staging"},
+		{ID: 11, TimestampMS: 90, Command: "deploy prod"},
+	}
+
+	m.applyLoadedEntries(firstBatch, nil, false)
+
+	if len(m.displayEntries) != 2 {
+		t.Fatalf("len(displayEntries) = %d, want 2", len(m.displayEntries))
+	}
+
+	m.cursor = 1
+	wantID := m.displayEntries[1].Entry.ID
+
+	secondBatch := []db.HistoryEntry{
+		{ID: 12, TimestampMS: 200, Command: "deploy canary"},
+		{ID: 10, TimestampMS: 100, Command: "deploy staging"},
+		{ID: 11, TimestampMS: 90, Command: "deploy prod"},
+	}
+
+	m.applyLoadedEntries(secondBatch, nil, true)
+
+	if got := m.displayEntries[m.cursor].Entry.ID; got != wantID {
+		t.Fatalf("cursor moved to ID %d (idx %d), want ID %d", got, m.cursor, wantID)
+	}
+}

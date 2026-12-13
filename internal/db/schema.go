@@ -75,7 +75,10 @@ DROP INDEX IF EXISTS idx_latest_command_dir_ts_id;
 PRAGMA user_version = 3;
 `
 
-const currentSchemaVersion = len(schemaMigrations)
+const (
+	currentSchemaVersion = len(schemaMigrations)
+	requiredObjectCount  = 10
+)
 
 var schemaMigrations = [...]struct {
 	ddl  string
@@ -103,11 +106,21 @@ var (
 )
 
 type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 func ValidateHistorySchema(db *sql.DB) error {
-	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(history)`)
+	return validateHistorySchema(context.Background(), db)
+}
+
+func ValidateSupportedSchemaVersion(ctx context.Context, db *sql.DB) error {
+	_, err := validateSupportedSchemaVersion(ctx, db)
+	return err
+}
+
+func validateHistorySchema(ctx context.Context, db rowQueryer) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(history)`)
 	if err != nil {
 		return fmt.Errorf("reading history table info: %w", err)
 	}
@@ -156,16 +169,51 @@ func ValidateHistorySchema(db *sql.DB) error {
 	return nil
 }
 
-func ValidateSupportedSchemaVersion(ctx context.Context, db *sql.DB) error {
-	_, err := validateSupportedSchemaVersion(ctx, db)
-	return err
+func hasRequiredSchemaObjects(ctx context.Context, db rowQueryer) (bool, error) {
+	if err := validateHistorySchema(ctx, db); err != nil {
+		if errors.Is(err, errHistoryTableMissing) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	var count int
+
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM sqlite_master
+		 WHERE (type = 'table' AND name IN ('latest_command', 'pending_record'))
+		    OR (type = 'index' AND name IN (
+		        'idx_history_session_id',
+		        'idx_history_command',
+		        'idx_history_ts_id',
+		        'idx_history_dir_ts_id',
+		        'idx_history_dir_exit_ts_id',
+		        'idx_history_success_ts_id',
+		        'idx_history_failure_ts_id',
+		        'idx_latest_command_ts_id'
+		    ))`,
+	).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("checking schema objects: %w", err)
+	}
+
+	return count == requiredObjectCount, nil
 }
 
 func ensureSchema(db *sql.DB, version int) error {
 	ctx := context.Background()
 
 	if version == currentSchemaVersion {
-		return nil
+		ok, err := hasRequiredSchemaObjects(ctx, db)
+		if err != nil {
+			return err
+		}
+
+		if ok {
+			return nil
+		}
 	}
 
 	conn, err := db.Conn(ctx)
@@ -205,17 +253,29 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 
-	if version == currentSchemaVersion {
-		return nil
+	startIndex := version
+	if version > 0 {
+		ok, checkErr := hasRequiredSchemaObjects(ctx, conn)
+		if checkErr != nil {
+			return checkErr
+		}
+
+		if ok && version == currentSchemaVersion {
+			return nil
+		}
+
+		if !ok {
+			startIndex = 0
+		}
 	}
 
-	for _, migration := range schemaMigrations[version:] {
+	for _, migration := range schemaMigrations[startIndex:] {
 		if _, err = conn.ExecContext(ctx, migration.ddl); err != nil {
 			return fmt.Errorf("applying %s: %w", migration.name, err)
 		}
 	}
 
-	return nil
+	return validateHistorySchema(ctx, conn)
 }
 
 func validateSupportedSchemaVersion(ctx context.Context, db rowQueryer) (int, error) {
@@ -224,9 +284,9 @@ func validateSupportedSchemaVersion(ctx context.Context, db rowQueryer) (int, er
 		return 0, fmt.Errorf("reading schema version: %w", err)
 	}
 
-	if version > currentSchemaVersion {
+	if version < 0 || version > currentSchemaVersion {
 		return 0, fmt.Errorf(
-			"%w %d: max supported is %d",
+			"%w %d: supported range is 0..%d",
 			errUnsupportedSchema,
 			version,
 			currentSchemaVersion,

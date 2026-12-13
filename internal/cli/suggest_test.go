@@ -672,7 +672,7 @@ func TestSuggestServeSeesNewRecordsWithoutRestart(t *testing.T) {
 
 	var out, diagnostics bytes.Buffer
 	executeSuccessfully(t, append(suggestServeDBArgs(dbPath),
-		"record", "--command", "make test", "--directory", "/src", "--ts", "3", "--exit-code", "0",
+		"record", "--command", "make test", "--directory", "/src", "--ts", "3s", "--exit-code", "0",
 	), "", &out, &diagnostics)
 
 	if got := server.query("/src", "make "); got != "make test" {
@@ -861,6 +861,81 @@ func TestSuggestServeRefreshesRepoRootWhenDirectoryChanges(t *testing.T) {
 			got,
 			"make newest",
 		)
+	}
+
+	ancestorRoot := filepath.Join(base, "ancestor")
+
+	deepChild := filepath.Join(ancestorRoot, "sub", "deep")
+	if err := os.MkdirAll(deepChild, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	insertSuggestTestHistory(
+		t,
+		dbPath,
+		db.HistoryEntry{TimestampMS: 1, Command: "make ancestor", Directory: ancestorRoot},
+		db.HistoryEntry{
+			TimestampMS: 6,
+			Command:     "make global-newest",
+			Directory:   filepath.Join(base, "global"),
+		},
+	)
+
+	if got := server.query(deepChild, "make "); got != "make global-newest" {
+		t.Fatalf("query before ancestor git init = %q, want %q", got, "make global-newest")
+	}
+
+	if err := os.Mkdir(filepath.Join(ancestorRoot, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := server.query(deepChild, "make "); got != "make ancestor" {
+		t.Fatalf("query after ancestor git init = %q, want %q", got, "make ancestor")
+	}
+}
+
+func TestSuggestSupportsLegacy010DatabaseWithoutLatestCommand(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = rawDB.ExecContext(t.Context(), `
+		CREATE TABLE history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts_ms INTEGER NOT NULL,
+			duration INTEGER NOT NULL DEFAULT 0,
+			exit_code INTEGER NOT NULL DEFAULT 0,
+			command TEXT NOT NULL,
+			directory TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			hostname TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO history (ts_ms, command, directory)
+		VALUES (1700000000000, 'echo legacy', '/other');
+	`); err != nil {
+		_ = rawDB.Close()
+
+		t.Fatal(err)
+	}
+
+	if err = rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, diagnostics bytes.Buffer
+	executeSuccessfully(
+		t,
+		append(suggestServeDBArgs(dbPath), "suggest", "--cwd", t.TempDir(), "--prefix", "echo"),
+		"",
+		&out,
+		&diagnostics,
+	)
+
+	if got := strings.TrimSpace(out.String()); got != "echo legacy" {
+		t.Fatalf("suggest on 0.1.0 DB = %q, want %q", got, "echo legacy")
 	}
 }
 

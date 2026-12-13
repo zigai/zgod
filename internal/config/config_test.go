@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
 	"pgregory.net/rapid"
 
 	"github.com/zigai/zgod/internal/paths"
@@ -54,12 +55,16 @@ func TestDefault(t *testing.T) {
 		t.Errorf("default ModeNext = %q, want 'ctrl+s'", cfg.Keys.ModeNext)
 	}
 
-	if cfg.Keys.Select1 != "ctrl+1" {
-		t.Errorf("default Select1 = %q, want 'ctrl+1'", cfg.Keys.Select1)
+	if cfg.Keys.Select1 != "alt+1" {
+		t.Errorf("default Select1 = %q, want 'alt+1'", cfg.Keys.Select1)
 	}
 
-	if cfg.Keys.Select0 != "ctrl+0" {
-		t.Errorf("default Select0 = %q, want 'ctrl+0'", cfg.Keys.Select0)
+	if cfg.Keys.Select0 != "alt+0" {
+		t.Errorf("default Select0 = %q, want 'alt+0'", cfg.Keys.Select0)
+	}
+
+	if cfg.Keys.Help != "f1" {
+		t.Errorf("default Help = %q, want 'f1'", cfg.Keys.Help)
 	}
 
 	if cfg.Keys.SortHistory != "alt+t" {
@@ -295,20 +300,35 @@ func configurationGenerator() *rapid.Generator[Config] {
 			Draw(check, "directory-globs")
 
 		cfg.Filters.MaxCommandLength = rapid.IntRange(0, 1024).Draw(check, "max-command-length")
-		for _, target := range []any{&cfg.Theme, &cfg.Keys} {
-			value := reflect.ValueOf(target).Elem()
-			for index := range value.NumField() {
-				field := value.Field(index)
 
-				label := value.Type().Field(index).Name
-				if field.Kind() == reflect.String {
-					field.SetString(text.Draw(check, label))
-				}
+		themeVal := reflect.ValueOf(&cfg.Theme).Elem()
+		for index := range themeVal.NumField() {
+			field := themeVal.Field(index)
 
-				if field.Kind() == reflect.Pointer {
-					field.Set(reflect.ValueOf(rapid.Ptr(rapid.Bool(), true).Draw(check, label)))
-				}
+			label := themeVal.Type().Field(index).Name
+			if field.Kind() == reflect.String {
+				field.SetString(text.Draw(check, label))
 			}
+
+			if field.Kind() == reflect.Pointer {
+				field.Set(reflect.ValueOf(rapid.Ptr(rapid.Bool(), true).Draw(check, label)))
+			}
+		}
+
+		disjointKeyPool := []string{
+			"f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+			"ctrl+a", "ctrl+b", "ctrl+e", "ctrl+h", "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+o",
+			"ctrl+q", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z",
+			"alt+a",
+		}
+
+		keysVal := reflect.ValueOf(&cfg.Keys).Elem()
+		for index := range keysVal.NumField() {
+			field := keysVal.Field(index)
+			label := keysVal.Type().Field(index).Name
+			choice := rapid.SampledFrom([]string{field.String(), disjointKeyPool[index]}).
+				Draw(check, "key-"+label)
+			field.SetString(choice)
 		}
 
 		cfg.Display.TimeFormat = rapid.SampledFrom([]string{"", "relative", "absolute"}).
@@ -519,4 +539,41 @@ func TestConfigurationValidationProperty(t *testing.T) {
 			check.Fatalf("invalid field=%d category=%v, want=%v", field, err, category)
 		}
 	})
+}
+
+func TestREADMESampleMatchesDefault(t *testing.T) {
+	readmePath := filepath.Join("..", "..", "README.md")
+
+	data, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", readmePath, err)
+	}
+
+	const startFence = "```toml\n"
+
+	_, afterFence, ok := strings.Cut(string(data), startFence)
+	if !ok {
+		t.Fatal("README.md has no toml sample block")
+	}
+
+	snippet, _, ok := strings.Cut(afterFence, "\n```")
+	if !ok {
+		t.Fatal("README.md toml sample block is unterminated")
+	}
+
+	got := Config{Suggest: DefaultSuggest()}
+
+	metadata, err := toml.Decode(snippet, &got)
+	if err != nil {
+		t.Fatalf("toml.Decode(README) error: %v", err)
+	}
+
+	if unknown := metadata.Undecoded(); len(unknown) != 0 {
+		t.Fatalf("README toml block has unknown keys: %v", unknown)
+	}
+
+	want := Default()
+	if !reflect.DeepEqual(canonicalConfiguration(got), canonicalConfiguration(want)) {
+		t.Fatalf("README sample differs from Default():\ngot:  %+v\nwant: %+v", got, want)
+	}
 }

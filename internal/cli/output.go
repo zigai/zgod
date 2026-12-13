@@ -38,11 +38,21 @@ func writeJSON(output io.Writer, value any) error {
 	return nil
 }
 
-func runSearchOutput(cmd *cobra.Command, cfg config.Config) error {
+func currentWorkingDir(diagnostics io.Writer) string {
 	cwd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("getting current directory: %w", err)
+	if err == nil {
+		return cwd
 	}
+
+	if diagnostics != nil {
+		_, _ = fmt.Fprintf(diagnostics, "Warning: current working directory unavailable: %v\n", err)
+	}
+
+	return ""
+}
+
+func runSearchOutput(cmd *cobra.Command, cfg config.Config) error {
+	cwd := currentWorkingDir(cmd.ErrOrStderr())
 
 	entries, err := fetchSearchOutput(cfg, cwd)
 	if err != nil {

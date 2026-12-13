@@ -14,10 +14,11 @@ var (
 	errUnsupportedTilde   = errors.New("unsupported tilde form")
 )
 
-func ConfigDir() (string, error) {
+// UserConfigRoot returns the user's configuration root directory, ignoring relative XDG overrides.
+func UserConfigRoot() (string, error) {
 	if runtime.GOOS != "windows" {
-		if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
-			return filepath.Join(dir, "zgod"), nil
+		if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" && filepath.IsAbs(dir) {
+			return dir, nil
 		}
 
 		home, err := os.UserHomeDir()
@@ -25,12 +26,25 @@ func ConfigDir() (string, error) {
 			return "", fmt.Errorf("getting home directory: %w", err)
 		}
 
-		return filepath.Join(home, ".config", "zgod"), nil
+		if home == "" {
+			return "", errHomeDirectoryEmpty
+		}
+
+		return filepath.Join(home, ".config"), nil
 	}
 
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("getting user config directory: %w", err)
+	}
+
+	return dir, nil
+}
+
+func ConfigDir() (string, error) {
+	dir, err := UserConfigRoot()
+	if err != nil {
+		return "", err
 	}
 
 	return filepath.Join(dir, "zgod"), nil

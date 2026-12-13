@@ -1830,3 +1830,184 @@ func TestFailFilterTextRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenRejectsNegativeUserVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = raw.ExecContext(t.Context(), `PRAGMA user_version = -1`); err != nil {
+		_ = raw.Close()
+
+		t.Fatal(err)
+	}
+
+	if err = raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	opened, err := Open(path)
+	if err == nil {
+		_ = opened.Close()
+
+		t.Fatal("Open() = nil error, want unsupported schema version")
+	}
+
+	if !errors.Is(err, errUnsupportedSchema) {
+		t.Fatalf("Open() error = %v, want errUnsupportedSchema", err)
+	}
+}
+
+func TestOpenRecreatesMissingSchemaObjectsAtCurrentVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = NewHistoryRepo(
+		database,
+	).Insert(HistoryEntry{TimestampMS: 1, Command: "echo existing"}); err != nil {
+		_ = database.Close()
+
+		t.Fatal(err)
+	}
+
+	if _, err = database.ExecContext(t.Context(), "DROP TABLE latest_command"); err != nil {
+		_ = database.Close()
+
+		t.Fatal(err)
+	}
+
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = Open(path)
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	if _, err = NewHistoryRepo(
+		database,
+	).Insert(HistoryEntry{TimestampMS: 2, Command: "echo new"}); err != nil {
+		t.Fatalf("Insert() after schema repair error: %v", err)
+	}
+}
+
+func TestOpenDoesNotStampVersionOnBrokenHistoryTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "broken-v1.db")
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = raw.ExecContext(
+		t.Context(),
+		`CREATE TABLE history (id INTEGER PRIMARY KEY, command TEXT); PRAGMA user_version = 1;`,
+	); err != nil {
+		_ = raw.Close()
+
+		t.Fatal(err)
+	}
+
+	if err = raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	opened, err := Open(path)
+	if err == nil {
+		_ = opened.Close()
+
+		t.Fatal("Open() succeeded on broken history table, want error")
+	}
+
+	if !errors.Is(err, errHistoryColumnsMissing) {
+		t.Fatalf("Open() error = %v, want errHistoryColumnsMissing", err)
+	}
+
+	verify, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = verify.Close() }()
+
+	version, err := readSQLiteUserVersion(t.Context(), verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if version != 1 {
+		t.Fatalf("user_version = %d, want unchanged 1", version)
+	}
+}
+
+func TestOpenReadOnlyWALInReadOnlyDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory permissions are required")
+	}
+
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(dir, "history.db")
+
+	writable, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = NewHistoryRepo(
+		writable,
+	).Insert(HistoryEntry{TimestampMS: 1000, Command: "echo stored"}); err != nil {
+		_ = writable.Close()
+
+		t.Fatal(err)
+	}
+
+	if _, err = writable.ExecContext(t.Context(), `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		_ = writable.Close()
+
+		t.Fatal(err)
+	}
+
+	if err = writable.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(dbPath + suffix)
+	}
+
+	if err = os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly() in read-only directory error: %v", err)
+	}
+
+	defer func() { _ = ro.Close() }()
+
+	entries, err := NewHistoryRepo(ro).ListAll()
+	if err != nil {
+		t.Fatalf("ListAll() error: %v", err)
+	}
+
+	if len(entries) != 1 || entries[0].Command != "echo stored" {
+		t.Fatalf("ListAll() = %+v, want [echo stored]", entries)
+	}
+}
