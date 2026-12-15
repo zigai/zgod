@@ -333,18 +333,16 @@ func TestHandleToggleSortHistoryCyclesCurrentMatchesByDate(t *testing.T) {
 		{name: "oldest", wantMode: historySortOldest, want: []string{"cmd a", "cmd b", "cmd c"}},
 		{name: "off", wantMode: historySortOff, want: []string{"cmd b", "cmd c", "cmd a"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-			if !handled {
-				t.Fatal("handleControlKeys(sort_history) = false, want true")
-			}
+		_, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		if !handled {
+			t.Fatalf("handleControlKeys(sort_history %s) = false, want true", tc.name)
+		}
 
-			if got := m.historySort; got != tc.wantMode {
-				t.Fatalf("historySort after %s = %v, want %v", tc.name, got, tc.wantMode)
-			}
+		if got := m.historySort; got != tc.wantMode {
+			t.Fatalf("historySort after %s = %v, want %v", tc.name, got, tc.wantMode)
+		}
 
-			assertDisplayCommands(t, m, tc.want)
-		})
+		assertDisplayCommands(t, m, tc.want)
 	}
 }
 

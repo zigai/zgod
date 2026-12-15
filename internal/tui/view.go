@@ -21,16 +21,20 @@ import (
 )
 
 const (
-	panelBorderW          = 2
-	panelBorderH          = 2
-	panelPaddingX         = 1
-	panelPaddingY         = 0
-	resultsHeaderRows     = 1
-	minInputWidth         = 20
-	minCommandColumnWidth = 10
-	previewPaneHeight     = 4
-	defaultSelectionChar  = "▌ "
-	failIncludeIndicator  = "214"
+	panelBorderW           = 2
+	panelBorderH           = 2
+	panelPaddingX          = 1
+	panelPaddingY          = 0
+	footerMinGap           = 2
+	resultsHeaderRows      = 1
+	minInputWidth          = 20
+	minCommandColumnWidth  = 10
+	previewPaneHeight      = 4
+	defaultSelectionChar   = "▌ "
+	searchModeIndicatorFg  = "81"
+	toggleIndicatorFg      = "255"
+	failExcludeIndicatorFg = "215"
+	failOnlyIndicatorFg    = "203"
 )
 
 const (
@@ -48,7 +52,7 @@ type indicatorAction int
 
 type indicatorPill struct {
 	label  string
-	bg     string
+	fg     string
 	active bool
 	action indicatorAction
 }
@@ -93,15 +97,15 @@ type panelLayout struct {
 }
 
 func failToggleIndicator(mode db.FailFilterMode) indicatorPill {
-	indicator := indicatorPill{label: "fails", bg: "", active: false, action: indicatorToggleFails}
+	indicator := indicatorPill{label: "fails", fg: "", active: false, action: indicatorToggleFails}
 
 	switch mode {
 	case db.FailFilterInclude:
-		indicator.bg = failIncludeIndicator
-		indicator.active = true
 	case db.FailFilterExclude:
+		indicator.fg = failExcludeIndicatorFg
+		indicator.active = true
 	case db.FailFilterOnly:
-		indicator.bg = "9"
+		indicator.fg = failOnlyIndicatorFg
 		indicator.active = true
 	}
 
@@ -232,8 +236,6 @@ func (m *Model) renderIndicators() string {
 }
 
 func (m *Model) indicatorPills() []indicatorPill {
-	const searchModeIndicatorBg = "39"
-
 	pills := make([]indicatorPill, 0, 7)
 	modes := []struct {
 		mode    match.Mode
@@ -253,16 +255,27 @@ func (m *Model) indicatorPills() []indicatorPill {
 
 		pills = append(pills, indicatorPill{
 			label:  mode.label,
-			bg:     searchModeIndicatorBg,
+			fg:     searchModeIndicatorFg,
 			active: m.mode == mode.mode,
 			action: mode.action,
 		})
 	}
 
-	pills = append(pills,
-		indicatorPill{label: "cwd", bg: "10", active: m.cwdMode, action: indicatorToggleCWD},
+	pills = append(
+		pills,
+		indicatorPill{
+			label:  "cwd",
+			fg:     toggleIndicatorFg,
+			active: m.cwdMode,
+			action: indicatorToggleCWD,
+		},
 		failToggleIndicator(m.failFilter),
-		indicatorPill{label: "dedup", bg: "11", active: m.dedupe, action: indicatorToggleDedupe},
+		indicatorPill{
+			label:  "dedup",
+			fg:     toggleIndicatorFg,
+			active: m.dedupe,
+			action: indicatorToggleDedupe,
+		},
 		dateSortIndicator(m.historySort),
 	)
 
@@ -282,7 +295,7 @@ func dateSortIndicator(mode historySortMode) indicatorPill {
 
 	return indicatorPill{
 		label:  label,
-		bg:     "12",
+		fg:     toggleIndicatorFg,
 		active: active,
 		action: indicatorToggleHistorySort,
 	}
@@ -322,7 +335,7 @@ func indicatorPillWidth(pill indicatorPill) int {
 
 func (m *Model) renderIndicatorPill(pill indicatorPill) string {
 	if pill.active {
-		return m.styles.IndicatorActive.Background(lipgloss.Color(pill.bg)).Render(pill.label)
+		return m.styles.IndicatorActive.Foreground(lipgloss.Color(pill.fg)).Render(pill.label)
 	}
 
 	return m.styles.IndicatorInactive.Render(pill.label)
@@ -990,9 +1003,10 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 
 func (m *Model) renderFooter() string {
 	width := m.width
-	left := m.renderFooterLeft()
 	right := m.styles.HelpDesc.Render(m.matchCountLabel())
 	contentWidth := max(width-lipgloss.Width(m.styles.Footer.Render("")), 0)
+	maxLeftWidth := max(contentWidth-lipgloss.Width(right)-footerMinGap, 0)
+	left := m.renderFooterLeft(maxLeftWidth)
 	line := layoutFooterLine(left, right, contentWidth)
 
 	return m.styles.Footer.Width(width).Render(line)
@@ -1011,15 +1025,16 @@ func (m *Model) matchCountLabel() string {
 	return label
 }
 
-func (m *Model) renderFooterLeft() string {
+func (m *Model) renderFooterLeft(maxWidth int) string {
 	showPreviewHint := m.cfg.Display.MultilinePreview == "popup" && m.selectedIsMultiline()
 	if m.footerCache.valid &&
+		m.footerCache.maxWidth == maxWidth &&
 		m.footerCache.showPreviewHint == showPreviewHint &&
 		m.footerCache.hoveredAction == m.hoverFooterAction {
 		return m.footerCache.left
 	}
 
-	shortcuts := m.footerShortcuts()
+	shortcuts := m.visibleFooterShortcuts(maxWidth)
 	parts := make([]string, 0, len(shortcuts))
 
 	for _, shortcut := range shortcuts {
@@ -1028,6 +1043,7 @@ func (m *Model) renderFooterLeft() string {
 
 	left := strings.Join(parts, "  ")
 	m.footerCache = footerCache{
+		maxWidth:        maxWidth,
 		showPreviewHint: showPreviewHint,
 		hoveredAction:   m.hoverFooterAction,
 		left:            left,
@@ -1066,7 +1082,7 @@ func layoutFooterLine(left string, right string, width int) string {
 	}
 
 	leftWidth := lipgloss.Width(left)
-	if leftWidth+rightWidth <= width {
+	if leftWidth > 0 && leftWidth+footerMinGap+rightWidth <= width {
 		return left + strings.Repeat(" ", width-leftWidth-rightWidth) + right
 	}
 

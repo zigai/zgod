@@ -183,7 +183,7 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 		t.Fatalf("hoverFooterAction = %v, want %v", got, want)
 	}
 
-	_ = m.renderFooterLeft()
+	_ = m.renderFooterLeft(m.width)
 	if got, want := m.footerCache.hoveredAction, footerShortcutModeNext; got != want {
 		t.Fatalf("footerCache.hoveredAction = %v, want %v", got, want)
 	}

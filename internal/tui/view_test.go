@@ -66,6 +66,38 @@ func TestLayoutFooterLineFallsBackToRightOnly(t *testing.T) {
 	}
 }
 
+func TestLayoutFooterLineRequiresMinimumGap(t *testing.T) {
+	t.Parallel()
+
+	got := layoutFooterLine("left", "right", 9)
+
+	want := "    right"
+	if got != want {
+		t.Fatalf("layoutFooterLine tight = %q, want %q", got, want)
+	}
+}
+
+func TestRenderFooterTrimsShortcutsBeforeCollidingWithMatchCount(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	m := &Model{
+		cfg:            cfg,
+		styles:         NewStyles(cfg.Theme),
+		width:          104,
+		displayEntries: make([]history.ScoredEntry, 14),
+	}
+
+	rendered := m.renderFooter()
+	if strings.Contains(rendered, "helpmatches:") {
+		t.Fatalf("renderFooter() = %q, footer hint collided with match count", rendered)
+	}
+
+	if !strings.Contains(rendered, "alt+t") || !strings.Contains(rendered, "matches: 14") {
+		t.Fatalf("renderFooter() = %q, expected trimmed shortcuts and match count", rendered)
+	}
+}
+
 func TestRenderFooterShowsMatchCountAtNarrowWidth(t *testing.T) {
 	t.Parallel()
 
@@ -246,17 +278,22 @@ func TestFailToggleIndicator(t *testing.T) {
 	tests := []struct {
 		name       string
 		mode       db.FailFilterMode
-		wantBG     string
+		wantFG     string
 		wantActive bool
 	}{
+		{name: "include", mode: db.FailFilterInclude},
 		{
-			name:       "include",
-			mode:       db.FailFilterInclude,
-			wantBG:     failIncludeIndicator,
+			name:       "exclude",
+			mode:       db.FailFilterExclude,
+			wantFG:     failExcludeIndicatorFg,
 			wantActive: true,
 		},
-		{name: "exclude", mode: db.FailFilterExclude},
-		{name: "only", mode: db.FailFilterOnly, wantBG: "9", wantActive: true},
+		{
+			name:       "only",
+			mode:       db.FailFilterOnly,
+			wantFG:     failOnlyIndicatorFg,
+			wantActive: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -268,8 +305,8 @@ func TestFailToggleIndicator(t *testing.T) {
 				t.Fatalf("failToggleIndicator(%v).label = %q, want %q", tc.mode, got.label, "fails")
 			}
 
-			if got.bg != tc.wantBG {
-				t.Fatalf("failToggleIndicator(%v).bg = %q, want %q", tc.mode, got.bg, tc.wantBG)
+			if got.fg != tc.wantFG {
+				t.Fatalf("failToggleIndicator(%v).fg = %q, want %q", tc.mode, got.fg, tc.wantFG)
 			}
 
 			if got.active != tc.wantActive {

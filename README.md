@@ -3,7 +3,7 @@
 Interactive shell history search with **fuzzy**, **regex**, and **glob** matching.
 
 <p align="center">
-  <img src="assets/zgod-ui.png" alt="zgod interactive shell history search UI" width="952">
+  <img src="assets/ui.png" alt="zgod interactive shell history search UI">
 </p>
 
 ## Features
@@ -145,7 +145,7 @@ match_color = "yellow"
 match_bold = true
 match_underline = true
 match_bg = ""
-selected_bg = "24"
+selected_bg = "236"
 selected_fg = ""
 selection_bar_show = true
 selection_bar_char = "▌ "

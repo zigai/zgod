@@ -329,9 +329,10 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerShortcutAction, bo
 
 	contentWidth := max(m.width-lipgloss.Width(m.styles.Footer.Render("")), 0)
 	rightWidth := lipgloss.Width(m.styles.HelpDesc.Render(m.matchCountLabel()))
-	leftWidth := m.footerShortcutLineWidth()
+	maxLeftWidth := max(contentWidth-rightWidth-footerMinGap, 0)
 
-	if leftWidth+rightWidth > contentWidth {
+	shortcuts := m.visibleFooterShortcuts(maxLeftWidth)
+	if len(shortcuts) == 0 {
 		return footerShortcutNone, false
 	}
 
@@ -342,7 +343,7 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerShortcutAction, bo
 
 	x := 0
 
-	for _, shortcut := range m.footerShortcuts() {
+	for _, shortcut := range shortcuts {
 		partWidth := m.footerShortcutWidth(shortcut)
 		if contentX >= x && contentX < x+partWidth {
 			return shortcut.action, shortcut.action != footerShortcutNone
@@ -406,8 +407,20 @@ func (m *Model) footerBodyY() int {
 	return layout.footerStartY
 }
 
-func (m *Model) footerShortcutLineWidth() int {
+func (m *Model) visibleFooterShortcuts(maxWidth int) []footerShortcut {
+	if maxWidth <= 0 {
+		return nil
+	}
+
 	shortcuts := m.footerShortcuts()
+	for len(shortcuts) > 0 && m.footerShortcutsWidth(shortcuts) > maxWidth {
+		shortcuts = shortcuts[:len(shortcuts)-1]
+	}
+
+	return shortcuts
+}
+
+func (m *Model) footerShortcutsWidth(shortcuts []footerShortcut) int {
 	if len(shortcuts) == 0 {
 		return 0
 	}

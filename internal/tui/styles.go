@@ -122,12 +122,12 @@ func NewStyles(theme config.ThemeConfig) Styles {
 		SelectionBarFullLine: selectionBarStyle.Background(selectedBg),
 
 		IndicatorActive: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("0")).
+			Background(lipgloss.Color("238")).
 			Bold(true).
 			Padding(0, indicatorPillPaddingX),
 		IndicatorInactive: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("245")).
-			Background(lipgloss.Color("237")).
+			Foreground(lipgloss.Color("243")).
+			Background(lipgloss.Color("235")).
 			Padding(0, indicatorPillPaddingX),
 
 		FooterHover:   lipgloss.NewStyle().Background(hoverBg),

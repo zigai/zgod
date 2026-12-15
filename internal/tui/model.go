@@ -126,6 +126,7 @@ type indicatorCacheKey struct {
 
 //exhaustruct:optional
 type footerCache struct {
+	maxWidth        int
 	showPreviewHint bool
 	hoveredAction   footerShortcutAction
 	left            string
