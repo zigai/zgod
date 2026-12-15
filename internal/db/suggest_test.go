@@ -1,10 +1,12 @@
 package db
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 func openSuggestTestRepo(t *testing.T) *HistoryRepo {
@@ -375,5 +377,279 @@ func TestHistoryRepoSuggestMaxLengthCountsRunes(t *testing.T) {
 
 	if !reflect.DeepEqual(got, []string{cmd}) {
 		t.Fatalf("Suggest(MaxLength=20) = %v, want [%q]", got, cmd)
+	}
+}
+
+func TestHistoryRepoSuggestKeepsPreviouslySuccessfulCommandAfterFailure(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	now := int64(1_797_000_000_000)
+
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{
+			TimestampMS: now - 5000,
+			ExitCode:    0,
+			Command:     "just check",
+			Directory:   "/repo-a",
+			SessionID:   "s1",
+		},
+		{
+			TimestampMS: now - 4000,
+			ExitCode:    0,
+			Command:     "just check",
+			Directory:   "/repo-a",
+			SessionID:   "s1",
+		},
+		{
+			TimestampMS: now - 1000,
+			ExitCode:    1,
+			Command:     "just check",
+			Directory:   "/repo-b",
+			SessionID:   "s2",
+		},
+		{
+			TimestampMS: now - 2000,
+			ExitCode:    143,
+			Command:     "npm run dev",
+			Directory:   "/repo-a",
+			SessionID:   "s1",
+		},
+		{
+			TimestampMS: now - 500,
+			ExitCode:    1,
+			Command:     "just typo",
+			Directory:   "/repo-b",
+			SessionID:   "s2",
+		},
+	})
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:    "/repo-c",
+		Prefix: "just ",
+		NowMS:  now,
+		Limit:  5,
+	})
+	if err != nil {
+		t.Fatalf("Suggest(just ) error: %v", err)
+	}
+
+	if !slices.Equal(got, []string{"just check"}) {
+		t.Fatalf("Suggest(just ) = %v, want [just check]", got)
+	}
+
+	gotSignal, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:    "/repo-c",
+		Prefix: "npm ",
+		NowMS:  now,
+		Limit:  5,
+	})
+	if err != nil {
+		t.Fatalf("Suggest(npm ) error: %v", err)
+	}
+
+	if !slices.Equal(gotSignal, []string{"npm run dev"}) {
+		t.Fatalf("Suggest(npm ) = %v, want [npm run dev]", gotSignal)
+	}
+}
+
+func TestHistoryRepoSuggestFrecencyBeatsStaleOneOff(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	now := int64(1_797_000_000_000)
+	dayMS := int64(24 * time.Hour / time.Millisecond)
+
+	entries := make([]HistoryEntry, 0, 32)
+	entries = append(entries,
+		HistoryEntry{
+			TimestampMS: now - 2*dayMS,
+			ExitCode:    0,
+			Command:     "sudo bash /home/user/.cache/oneoff.sh",
+			Directory:   "/work/app",
+			SessionID:   "s1",
+		},
+		HistoryEntry{
+			TimestampMS: now - 10*dayMS,
+			ExitCode:    0,
+			Command:     "ddcutil --help",
+			Directory:   "/work/app",
+			SessionID:   "s1",
+		},
+	)
+
+	for i := range 15 {
+		entries = append(entries, HistoryEntry{
+			TimestampMS: now - 12*dayMS + int64(i)*1000,
+			ExitCode:    0,
+			Command:     "dots apply",
+			Directory:   "/work/app",
+			SessionID:   "s1",
+		})
+		entries = append(entries, HistoryEntry{
+			TimestampMS: now - 5*dayMS + int64(i)*1000,
+			ExitCode:    0,
+			Command:     "sudo pacman -Syu",
+			Directory:   "/other",
+			SessionID:   "s2",
+		})
+	}
+
+	insertSuggestFixture(t, repo, entries)
+
+	gotD, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:    "/work/app",
+		Prefix: "d",
+		NowMS:  now,
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatalf("Suggest(d) error: %v", err)
+	}
+
+	if len(gotD) == 0 || gotD[0] != "dots apply" {
+		t.Fatalf("Suggest(d) = %v, want dots apply first", gotD)
+	}
+
+	gotS, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:    "/work/other",
+		Prefix: "s",
+		NowMS:  now,
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatalf("Suggest(s) error: %v", err)
+	}
+
+	if len(gotS) == 0 || gotS[0] != "sudo pacman -Syu" {
+		t.Fatalf("Suggest(s) = %v, want sudo pacman -Syu first", gotS)
+	}
+}
+
+func TestHistoryRepoSuggestTransitionBoostsFollowUpCommand(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	now := int64(1_797_000_000_000)
+
+	entries := make([]HistoryEntry, 0, 18)
+	ts := now - 60_000
+
+	for range 6 {
+		entries = append(entries,
+			HistoryEntry{
+				TimestampMS: ts,
+				ExitCode:    0,
+				Command:     "git add .",
+				Directory:   "/repo",
+				SessionID:   "s1",
+			},
+			HistoryEntry{
+				TimestampMS: ts + 1000,
+				ExitCode:    0,
+				Command:     "git commit -m ok",
+				Directory:   "/repo",
+				SessionID:   "s1",
+			},
+		)
+		ts += 5000
+	}
+
+	for range 6 {
+		entries = append(
+			entries,
+			HistoryEntry{
+				TimestampMS: ts,
+				ExitCode:    0,
+				Command:     "git status",
+				Directory:   "/repo",
+				SessionID:   "s2",
+			},
+		)
+		ts += 2000
+	}
+
+	insertSuggestFixture(t, repo, entries)
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:         "/repo",
+		Prefix:      "git ",
+		PrevCommand: "git add .",
+		NowMS:       now,
+		Limit:       2,
+	})
+	if err != nil {
+		t.Fatalf("Suggest(transition) error: %v", err)
+	}
+
+	if len(got) == 0 || got[0] != "git commit -m ok" {
+		t.Fatalf("Suggest(transition) = %v, want git commit -m ok first", got)
+	}
+}
+
+func TestHistoryRepoSuggestExcludesRepoCDAndMissingCDTargets(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	root := t.TempDir()
+	existing := filepath.Join(root, "existing")
+	sub := filepath.Join(root, "sub")
+
+	if err := os.MkdirAll(existing, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, ExitCode: 0, Command: "cd existing", Directory: root},
+		{TimestampMS: 200, ExitCode: 0, Command: "cd deleted-dir", Directory: root},
+	})
+
+	gotRoot, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:           root,
+		RepoRoot:      root,
+		Prefix:        "cd ",
+		Limit:         5,
+		ExcludeGlobal: []string{"cd *"},
+	})
+	if err != nil {
+		t.Fatalf("Suggest(root cd) error: %v", err)
+	}
+
+	if !slices.Equal(gotRoot, []string{"cd existing"}) {
+		t.Fatalf("Suggest(root cd) = %v, want [cd existing]", gotRoot)
+	}
+
+	gotSub, err := repo.Suggest(t.Context(), SuggestOptions{
+		CWD:           sub,
+		RepoRoot:      root,
+		Prefix:        "cd ",
+		Limit:         5,
+		ExcludeGlobal: []string{"cd *"},
+	})
+	if err != nil {
+		t.Fatalf("Suggest(sub cd) error: %v", err)
+	}
+
+	if len(gotSub) != 0 {
+		t.Fatalf("Suggest(sub cd) = %v, want empty", gotSub)
+	}
+}
+
+func TestHistoryRepoNormalizesMicrosecondTimestamps(t *testing.T) {
+	repo := openSuggestTestRepo(t)
+	micros := int64(1_769_549_619_311_147)
+
+	if _, err := repo.Insert(HistoryEntry{
+		TimestampMS: micros,
+		ExitCode:    0,
+		Command:     "zgod search",
+		Directory:   "/old",
+	}); err != nil {
+		t.Fatalf("Insert(micros) error: %v", err)
+	}
+
+	entries, err := repo.Recent(1)
+	if err != nil {
+		t.Fatalf("Recent() error: %v", err)
+	}
+
+	if len(entries) != 1 || entries[0].TimestampMS != micros/1000 {
+		t.Fatalf("Recent() = %+v, want normalized ms %d", entries, micros/1000)
 	}
 }

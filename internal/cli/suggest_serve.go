@@ -19,6 +19,11 @@ import (
 	"github.com/zigai/zgod/internal/db"
 )
 
+const (
+	suggestRequestHeaderFields = 7
+	maxServeSuggestionIndex    = 50
+)
+
 var (
 	errMalformedSuggestRequest = errors.New("malformed suggest request")
 	errSuggestDatabaseMissing  = errors.New("suggest database does not exist")
@@ -43,9 +48,12 @@ type suggestServer struct {
 }
 
 type suggestRequest struct {
-	seq    string
-	cwd    string
-	prefix string
+	seq         string
+	cwd         string
+	prefix      string
+	sessionID   string
+	prevCommand string
+	index       int
 }
 
 func runSuggestServer(cmd *cobra.Command) error {
@@ -89,7 +97,7 @@ func (s *suggestServer) serve(
 			return err
 		}
 
-		suggestion, err := s.suggest(ctx, request.cwd, request.prefix)
+		suggestion, err := s.suggest(ctx, request)
 		if !keepDatabaseOpenBetweenRequests {
 			s.closeDatabase()
 		}
@@ -153,12 +161,14 @@ func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, 
 		}
 
 		// Without a valid header the payload length is unknown, so the stream cannot resync.
-		seq, cwdBytes, prefixBytes, err := parseSuggestRequestHeader(header)
+		hdr, err := parseSuggestRequestHeader(header)
 		if err != nil {
 			return suggestRequest{}, false, err
 		}
 
-		*payload = slices.Grow((*payload)[:0], cwdBytes+prefixBytes)[:cwdBytes+prefixBytes]
+		totalBytes := hdr.cwdBytes + hdr.prefixBytes + hdr.sessionBytes + hdr.prevBytes
+
+		*payload = slices.Grow((*payload)[:0], totalBytes)[:totalBytes]
 		if _, err = io.ReadFull(reader, *payload); err != nil {
 			// A client that disconnects partway through a request ends the session cleanly.
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -168,45 +178,90 @@ func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, 
 			return suggestRequest{}, false, fmt.Errorf("reading suggest request: %w", err)
 		}
 
+		pos := 0
+		cwd := string((*payload)[pos : pos+hdr.cwdBytes])
+		pos += hdr.cwdBytes
+		prefix := string((*payload)[pos : pos+hdr.prefixBytes])
+		pos += hdr.prefixBytes
+		sessionID := string((*payload)[pos : pos+hdr.sessionBytes])
+		pos += hdr.sessionBytes
+		prevCommand := string((*payload)[pos : pos+hdr.prevBytes])
+
 		return suggestRequest{
-			seq:    seq,
-			cwd:    string((*payload)[:cwdBytes]),
-			prefix: string((*payload)[cwdBytes:]),
+			seq:         hdr.seq,
+			cwd:         cwd,
+			prefix:      prefix,
+			sessionID:   sessionID,
+			prevCommand: prevCommand,
+			index:       hdr.index,
 		}, true, nil
 	}
 }
 
-func parseSuggestRequestHeader(header string) (string, int, int, error) {
+type suggestRequestHeader struct {
+	seq          string
+	cwdBytes     int
+	prefixBytes  int
+	sessionBytes int
+	prevBytes    int
+	index        int
+}
+
+func parseSuggestRequestHeader(header string) (suggestRequestHeader, error) {
 	fields := strings.Split(header, " ")
-	if len(fields) != 4 || fields[0] != "S" {
-		return "", 0, 0, fmt.Errorf("%w: %q", errMalformedSuggestRequest, header)
+	if len(fields) != suggestRequestHeaderFields || fields[0] != "S" {
+		return suggestRequestHeader{}, fmt.Errorf("%w: %q", errMalformedSuggestRequest, header)
 	}
 
 	if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
-		return "", 0, 0, fmt.Errorf("%w: sequence %q", errMalformedSuggestRequest, fields[1])
+		return suggestRequestHeader{}, fmt.Errorf(
+			"%w: sequence %q",
+			errMalformedSuggestRequest,
+			fields[1],
+		)
 	}
 
-	cwdBytes, cwdErr := strconv.Atoi(fields[2])
-	prefixBytes, prefixErr := strconv.Atoi(fields[3])
+	cwdBytes, cwdErr := parseBoundedByteLen(fields[2], maxCommandBytes)
+	prefixBytes, prefixErr := parseBoundedByteLen(fields[3], maxCommandBytes)
+	sessionBytes, sessionErr := parseBoundedByteLen(fields[4], maxCommandBytes)
+	prevBytes, prevErr := parseBoundedByteLen(fields[5], maxCommandBytes)
+	index, indexErr := parseBoundedByteLen(fields[6], maxServeSuggestionIndex)
 
-	if cwdErr != nil || prefixErr != nil || cwdBytes < 0 || prefixBytes < 0 ||
-		cwdBytes > maxCommandBytes || prefixBytes > maxCommandBytes {
-		return "", 0, 0, fmt.Errorf(
-			"%w: lengths must be 0 to %d bytes in %q",
+	if cwdErr != nil || prefixErr != nil || sessionErr != nil || prevErr != nil || indexErr != nil {
+		return suggestRequestHeader{}, fmt.Errorf(
+			"%w: invalid lengths or index in %q",
 			errMalformedSuggestRequest,
-			maxCommandBytes,
 			header,
 		)
 	}
 
-	return fields[1], cwdBytes, prefixBytes, nil
+	return suggestRequestHeader{
+		seq:          fields[1],
+		cwdBytes:     cwdBytes,
+		prefixBytes:  prefixBytes,
+		sessionBytes: sessionBytes,
+		prevBytes:    prevBytes,
+		index:        index,
+	}, nil
 }
 
-func (s *suggestServer) suggest(ctx context.Context, cwd string, prefix string) (string, error) {
+func parseBoundedByteLen(raw string, maxVal int) (int, error) {
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 || value > maxVal {
+		return 0, errMalformedSuggestRequest
+	}
+
+	return value, nil
+}
+
+func (s *suggestServer) suggest(ctx context.Context, req suggestRequest) (string, error) {
 	opts := s.opts
-	opts.CWD = cwd
-	opts.Prefix = prefix
-	opts.RepoRoot = s.repoRoot(cwd)
+	opts.CWD = req.cwd
+	opts.Prefix = req.prefix
+	opts.SessionID = req.sessionID
+	opts.PrevCommand = req.prevCommand
+	opts.RepoRoot = s.repoRoot(req.cwd)
+	opts.Limit = req.index + 1
 
 	results, err := s.query(ctx, opts)
 	if err != nil && !errors.Is(err, errSuggestDatabaseMissing) {
@@ -224,11 +279,11 @@ func (s *suggestServer) suggest(ctx context.Context, cwd string, prefix string) 
 		return "", err
 	}
 
-	if len(results) == 0 {
+	if req.index >= len(results) {
 		return "", nil
 	}
 
-	return results[0], nil
+	return results[req.index], nil
 }
 
 func (s *suggestServer) query(ctx context.Context, opts db.SuggestOptions) ([]string, error) {

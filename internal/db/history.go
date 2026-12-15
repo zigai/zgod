@@ -8,7 +8,26 @@ import (
 	"strings"
 )
 
-const maxCandidatePrealloc = 10000
+const (
+	maxCandidatePrealloc  = 10000
+	nanosecondThresholdMS = 100_000_000_000_000_000
+	microsecondThreshold  = 100_000_000_000_000
+	nanosPerMillisecond   = 1_000_000
+	microsPerMillisecond  = 1_000
+	commandNotFoundExit   = 127
+)
+
+func NormalizeTimestampMS(tsMS int64) int64 {
+	if tsMS >= nanosecondThresholdMS {
+		return tsMS / nanosPerMillisecond
+	}
+
+	if tsMS >= microsecondThreshold {
+		return tsMS / microsPerMillisecond
+	}
+
+	return tsMS
+}
 
 type HistoryEntry struct {
 	ID          int64
@@ -30,8 +49,16 @@ func NewHistoryRepo(db *sql.DB) *HistoryRepo {
 }
 
 func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
+	ctx := context.Background()
+	entry.TimestampMS = NormalizeTimestampMS(entry.TimestampMS)
+
+	prevCommand, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
+	if err != nil {
+		return false, err
+	}
+
 	res, err := tx.ExecContext(
-		context.Background(),
+		ctx,
 		`INSERT INTO history (ts_ms, duration, exit_code, command, directory, session_id, hostname)
 		 SELECT ?, ?, ?, ?, ?, ?, ?
 		 WHERE NOT EXISTS (
@@ -75,7 +102,15 @@ func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
 		}
 
 		entry.ID = id
-		if err := upsertLatestCommandTx(context.Background(), tx, entry); err != nil {
+		if err := upsertLatestCommandTx(ctx, tx, entry); err != nil {
+			return false, err
+		}
+
+		if err := upsertCommandStatsTx(ctx, tx, entry); err != nil {
+			return false, err
+		}
+
+		if err := upsertCommandTransitionTx(ctx, tx, prevCommand, entry); err != nil {
 			return false, err
 		}
 	}
@@ -129,6 +164,10 @@ func (r *HistoryRepo) Delete(id int64) error {
 
 	if command != "" {
 		if err := rebuildLatestCommandTx(ctx, tx, command); err != nil {
+			return err
+		}
+
+		if err := rebuildCommandStatsTx(ctx, tx, command); err != nil {
 			return err
 		}
 	}
@@ -333,6 +372,13 @@ func (r *HistoryRepo) insert(entry HistoryEntry, pendingName string) (int64, err
 		}
 	}
 
+	entry.TimestampMS = NormalizeTimestampMS(entry.TimestampMS)
+
+	prevCommand, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
+	if err != nil {
+		return 0, err
+	}
+
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO history (ts_ms, duration, exit_code, command, directory, session_id, hostname)
@@ -351,6 +397,14 @@ func (r *HistoryRepo) insert(entry HistoryEntry, pendingName string) (int64, err
 
 	entry.ID = id
 	if err := upsertLatestCommandTx(ctx, tx, entry); err != nil {
+		return 0, err
+	}
+
+	if err := upsertCommandStatsTx(ctx, tx, entry); err != nil {
+		return 0, err
+	}
+
+	if err := upsertCommandTransitionTx(ctx, tx, prevCommand, entry); err != nil {
 		return 0, err
 	}
 
@@ -437,6 +491,171 @@ func rebuildLatestCommandTx(ctx context.Context, tx *sql.Tx, command string) err
 	)
 	if err != nil {
 		return fmt.Errorf("rebuilding latest command cache for %q: %w", command, err)
+	}
+
+	return nil
+}
+
+func latestSessionCommandTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", nil
+	}
+
+	var command string
+
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT command
+		 FROM history
+		 WHERE session_id = ?
+		 ORDER BY ts_ms DESC, id DESC
+		 LIMIT 1`,
+		sessionID,
+	).Scan(&command)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("reading latest session command: %w", err)
+	}
+
+	return command, nil
+}
+
+func upsertCommandStatsTx(ctx context.Context, tx *sql.Tx, entry HistoryEntry) error {
+	successCount := 0
+	lastSuccessTS := int64(0)
+	lastSuccessID := int64(0)
+
+	if entry.ExitCode == 0 {
+		successCount = 1
+		lastSuccessTS = entry.TimestampMS
+		lastSuccessID = entry.ID
+	}
+
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO command_stats (
+		   command, run_count, success_count,
+		   last_ts_ms, last_id, last_exit_code,
+		   last_success_ts_ms, last_success_id
+		 )
+		 VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(command) DO UPDATE SET
+		   run_count = command_stats.run_count + 1,
+		   success_count = command_stats.success_count + excluded.success_count,
+		   last_ts_ms = CASE
+		     WHEN excluded.last_ts_ms > command_stats.last_ts_ms
+		       OR (excluded.last_ts_ms = command_stats.last_ts_ms AND excluded.last_id > command_stats.last_id)
+		     THEN excluded.last_ts_ms ELSE command_stats.last_ts_ms END,
+		   last_id = CASE
+		     WHEN excluded.last_ts_ms > command_stats.last_ts_ms
+		       OR (excluded.last_ts_ms = command_stats.last_ts_ms AND excluded.last_id > command_stats.last_id)
+		     THEN excluded.last_id ELSE command_stats.last_id END,
+		   last_exit_code = CASE
+		     WHEN excluded.last_ts_ms > command_stats.last_ts_ms
+		       OR (excluded.last_ts_ms = command_stats.last_ts_ms AND excluded.last_id > command_stats.last_id)
+		     THEN excluded.last_exit_code ELSE command_stats.last_exit_code END,
+		   last_success_ts_ms = CASE
+		     WHEN excluded.success_count > 0 AND (
+		       excluded.last_success_ts_ms > command_stats.last_success_ts_ms
+		       OR (
+		         excluded.last_success_ts_ms = command_stats.last_success_ts_ms
+		         AND excluded.last_success_id > command_stats.last_success_id
+		       )
+		     )
+		     THEN excluded.last_success_ts_ms ELSE command_stats.last_success_ts_ms END,
+		   last_success_id = CASE
+		     WHEN excluded.success_count > 0 AND (
+		       excluded.last_success_ts_ms > command_stats.last_success_ts_ms
+		       OR (
+		         excluded.last_success_ts_ms = command_stats.last_success_ts_ms
+		         AND excluded.last_success_id > command_stats.last_success_id
+		       )
+		     )
+		     THEN excluded.last_success_id ELSE command_stats.last_success_id END`,
+		entry.Command,
+		successCount,
+		entry.TimestampMS,
+		entry.ID,
+		entry.ExitCode,
+		lastSuccessTS,
+		lastSuccessID,
+	)
+	if err != nil && !isMissingTableError(err, "command_stats") {
+		return fmt.Errorf("updating command stats cache: %w", err)
+	}
+
+	return nil
+}
+
+func rebuildCommandStatsTx(ctx context.Context, tx *sql.Tx, command string) error {
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM command_stats WHERE command = ?`,
+		command,
+	); err != nil {
+		if isMissingTableError(err, "command_stats") {
+			return nil
+		}
+
+		return fmt.Errorf("clearing command stats cache for %q: %w", command, err)
+	}
+
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO command_stats (
+		   command, run_count, success_count,
+		   last_ts_ms, last_id, last_exit_code,
+		   last_success_ts_ms, last_success_id
+		 )
+		 SELECT
+		   h.command,
+		   COUNT(*),
+		   SUM(CASE WHEN h.exit_code = 0 THEN 1 ELSE 0 END),
+		   COALESCE(lc.ts_ms, MAX(h.ts_ms)),
+		   COALESCE(lc.history_id, MAX(h.id)),
+		   COALESCE(lc.exit_code, 0),
+		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0),
+		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0)
+		 FROM history h
+		 LEFT JOIN latest_command lc ON lc.command = h.command
+		 WHERE h.command = ?
+		 GROUP BY h.command`,
+		command,
+	)
+	if err != nil {
+		return fmt.Errorf("rebuilding command stats cache for %q: %w", command, err)
+	}
+
+	return nil
+}
+
+func upsertCommandTransitionTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	prevCommand string,
+	entry HistoryEntry,
+) error {
+	if prevCommand == "" || prevCommand == entry.Command || entry.ExitCode == commandNotFoundExit {
+		return nil
+	}
+
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO command_transition (prev_command, next_command, directory, count, last_ts_ms)
+		 VALUES (?, ?, ?, 1, ?)
+		 ON CONFLICT(prev_command, directory, next_command) DO UPDATE SET
+		   count = command_transition.count + 1,
+		   last_ts_ms = MAX(command_transition.last_ts_ms, excluded.last_ts_ms)`,
+		prevCommand,
+		entry.Command,
+		entry.Directory,
+		entry.TimestampMS,
+	)
+	if err != nil && !isMissingTableError(err, "command_transition") {
+		return fmt.Errorf("updating command transition cache: %w", err)
 	}
 
 	return nil

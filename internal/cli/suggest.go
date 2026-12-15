@@ -37,7 +37,10 @@ func registerSuggestCommand(root *cobra.Command) {
 	suggestCmd.Flags().
 		String("repo-root", "", "Repository root directory (defaults to nearest .git parent)")
 	suggestCmd.Flags().String("prefix", "", "Case-sensitive command prefix to match")
-	suggestCmd.Flags().String("session", "", "Session ID used with --include-last-fail")
+	suggestCmd.Flags().
+		String("session", "", "Session ID for session-aware ranking and --include-last-fail")
+	suggestCmd.Flags().
+		String("prev-command", "", "Previous command in the current session for transition ranking")
 	suggestCmd.Flags().Int("limit", defaultSuggestLimit, "Maximum suggestions to print (1–1000)")
 	suggestCmd.Flags().
 		Bool("include-last-fail", false, "Prepend the latest command in --session when it failed")
@@ -71,7 +74,16 @@ func validateSuggest(cmd *cobra.Command) error {
 		)
 	}
 
-	for _, name := range []string{"cwd", "repo-root", "prefix", "session", "include-last-fail", "null"} {
+	disallowedWithServe := []string{
+		"cwd",
+		"repo-root",
+		"prefix",
+		"session",
+		"prev-command",
+		"include-last-fail",
+		"null",
+	}
+	for _, name := range disallowedWithServe {
 		if cmd.Flags().Changed(name) {
 			return fmt.Errorf("%w: --%s cannot be combined with --serve", errUsage, name)
 		}
@@ -151,6 +163,7 @@ func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) 
 	suggestOpts.RepoRoot = repoRoot
 	suggestOpts.Prefix = flagString(cmd, "prefix")
 	suggestOpts.SessionID = flagString(cmd, "session")
+	suggestOpts.PrevCommand = flagString(cmd, "prev-command")
 	suggestOpts.IncludeLastFail = flagBool(cmd, "include-last-fail")
 
 	return dbPath, suggestOpts, nil

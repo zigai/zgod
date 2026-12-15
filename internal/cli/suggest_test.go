@@ -370,8 +370,32 @@ func (s *suggestServeSession) send(raw string) {
 func (s *suggestServeSession) query(cwd string, prefix string) string {
 	s.t.Helper()
 
+	return s.queryFull(cwd, prefix, "", "", 0)
+}
+
+func (s *suggestServeSession) queryFull(
+	cwd string,
+	prefix string,
+	sessionID string,
+	prevCommand string,
+	index int,
+) string {
+	s.t.Helper()
+
 	s.seq++
-	s.send(fmt.Sprintf("S %d %d %d\n%s%s", s.seq, len(cwd), len(prefix), cwd, prefix))
+	s.send(fmt.Sprintf(
+		"S %d %d %d %d %d %d\n%s%s%s%s",
+		s.seq,
+		len(cwd),
+		len(prefix),
+		len(sessionID),
+		len(prevCommand),
+		index,
+		cwd,
+		prefix,
+		sessionID,
+		prevCommand,
+	))
 
 	return s.reply(s.seq)
 }
@@ -462,10 +486,19 @@ func TestSuggestServeAnswersSequentialRequests(t *testing.T) {
 	}
 
 	// Requests may end with a newline, and blank lines between them are skipped.
-	server.send("\n\nS 77 0 3\ngit\n\n")
+	server.send("\n\nS 77 0 3 0 0 0\ngit\n\n")
 
 	if got := server.reply(77); got != "git push" {
 		t.Fatalf("newline-terminated request = %q, want %q", got, "git push")
+	}
+
+	// Index cycling returns alternate suggestions and empty past the end.
+	if got := server.queryFull(spaced, "git ", "", "", 1); got != "git push" {
+		t.Fatalf("queryFull(index=1) = %q, want %q", got, "git push")
+	}
+
+	if got := server.queryFull(spaced, "git ", "", "", 2); got != "" {
+		t.Fatalf("queryFull(index=2) = %q, want empty", got)
 	}
 
 	if code, stderr := server.finish("Q\n"); code != 0 || stderr != "" {
@@ -481,7 +514,7 @@ func TestSuggestServeEndsCleanlyAtEndOfInput(t *testing.T) {
 		db.HistoryEntry{TimestampMS: 1, Command: "ls -la", Directory: "/"},
 	)
 
-	for _, tail := range []string{"", "S 2 1 3\n/l", "S 2 1"} {
+	for _, tail := range []string{"", "S 2 1 3 0 0 0\n/l", "S 2 1 0 0 0"} {
 		server := startSuggestServe(t, suggestServeDBArgs(dbPath)...)
 
 		if got := server.query("/", "ls"); got != "ls -la" {
@@ -503,16 +536,18 @@ func TestSuggestServeRejectsMalformedRequests(t *testing.T) {
 	)
 
 	for _, header := range []string{
-		"X 1 0 0",
-		"S 1 0",
-		"S 1 0 0 0",
-		"S one 0 0",
-		"S -1 0 0",
-		"S 1 -1 0",
-		"S 1 0 x",
-		"S 1 0 2097152",
-		"S  1 0 0",
-		"S " + strings.Repeat("1", 5000) + " 0 0",
+		"X 1 0 0 0 0 0",
+		"S 1 0 0",
+		"S 1 0 0 0 0 0 0",
+		"S one 0 0 0 0 0",
+		"S -1 0 0 0 0 0",
+		"S 1 -1 0 0 0 0",
+		"S 1 0 x 0 0 0",
+		"S 1 0 2097152 0 0 0",
+		"S 1 0 0 0 0 -1",
+		"S 1 0 0 0 0 99",
+		"S  1 0 0 0 0 0",
+		"S " + strings.Repeat("1", 5000) + " 0 0 0 0 0",
 	} {
 		server := startSuggestServe(t, suggestServeDBArgs(dbPath)...)
 
@@ -539,6 +574,7 @@ func TestSuggestServeRejectsPerRequestFlags(t *testing.T) {
 		{"--repo-root", "/"},
 		{"--prefix", "git"},
 		{"--session", "s1"},
+		{"--prev-command", "git add ."},
 		{"--include-last-fail"},
 		{"--null"},
 		{"--single-line=false"},
@@ -1012,7 +1048,7 @@ func BenchmarkSuggestServeRequest(b *testing.B) {
 
 		if _, err := fmt.Fprintf(
 			requestWriter,
-			"S %d %d %d\n%s%s",
+			"S %d %d %d 0 0 0\n%s%s",
 			seq,
 			len(cwd),
 			len(prefix),

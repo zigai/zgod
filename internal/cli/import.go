@@ -496,6 +496,10 @@ func importHistoryEntriesFromStreamer(
 		if err := upsertLatestCommandsForImportStageTx(ctx, tx); err != nil {
 			return importSummary{}, err
 		}
+
+		if err := rebuildSuggestCachesForImportStageTx(ctx, tx); err != nil {
+			return importSummary{}, err
+		}
 	}
 
 	if err := dropImportStageTx(ctx, tx); err != nil {
@@ -604,6 +608,8 @@ func dropImportStageTx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func stageImportEntryTx(ctx context.Context, tx *sql.Tx, entry db.HistoryEntry) (bool, error) {
+	entry.TimestampMS = db.NormalizeTimestampMS(entry.TimestampMS)
+
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT OR IGNORE INTO import_stage (
@@ -686,6 +692,78 @@ func upsertLatestCommandsForImportStageTx(ctx context.Context, tx *sql.Tx) error
 	)
 	if err != nil {
 		return fmt.Errorf("updating latest command cache for import: %w", err)
+	}
+
+	return nil
+}
+
+func rebuildSuggestCachesForImportStageTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM command_stats
+		 WHERE command IN (SELECT DISTINCT command FROM import_stage)`,
+	); err != nil {
+		return fmt.Errorf("clearing command stats cache for import: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO command_stats (
+		   command, run_count, success_count,
+		   last_ts_ms, last_id, last_exit_code,
+		   last_success_ts_ms, last_success_id
+		 )
+		 SELECT
+		   h.command,
+		   COUNT(*),
+		   SUM(CASE WHEN h.exit_code = 0 THEN 1 ELSE 0 END),
+		   COALESCE(lc.ts_ms, MAX(h.ts_ms)),
+		   COALESCE(lc.history_id, MAX(h.id)),
+		   COALESCE(lc.exit_code, 0),
+		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0),
+		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0)
+		 FROM history h
+		 LEFT JOIN latest_command lc ON lc.command = h.command
+		 WHERE h.command IN (SELECT DISTINCT command FROM import_stage)
+		 GROUP BY h.command`,
+	); err != nil {
+		return fmt.Errorf("rebuilding command stats cache for import: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM command_transition`,
+	); err != nil {
+		return fmt.Errorf("clearing command transitions for import: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`WITH ordered AS (
+		   SELECT
+		     command,
+		     directory,
+		     exit_code,
+		     ts_ms,
+		     LAG(command) OVER (PARTITION BY session_id ORDER BY ts_ms ASC, id ASC) AS prev_command
+		   FROM history
+		   WHERE session_id != ''
+		 )
+		 INSERT INTO command_transition (prev_command, next_command, directory, count, last_ts_ms)
+		 SELECT
+		   prev_command,
+		   command,
+		   directory,
+		   COUNT(*),
+		   MAX(ts_ms)
+		 FROM ordered
+		 WHERE prev_command IS NOT NULL
+		   AND prev_command != ''
+		   AND prev_command != command
+		   AND exit_code != 127
+		 GROUP BY prev_command, directory, command`,
+	); err != nil {
+		return fmt.Errorf("rebuilding command transitions for import: %w", err)
 	}
 
 	return nil

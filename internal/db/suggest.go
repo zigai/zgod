@@ -6,9 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+)
+
+const (
+	prefixCWDScanLimit     = 2000
+	prefixRepoScanLimit    = 1000
+	prefixSessionScanLimit = 200
 )
 
 // SuggestOptions selects history suggestions. Zero fields turn their filter or ranking off.
@@ -19,6 +26,8 @@ type SuggestOptions struct {
 	RepoRoot        string
 	Prefix          string
 	SessionID       string
+	PrevCommand     string
+	NowMS           int64
 	Limit           int
 	IncludeLastFail bool
 	SkipExact       bool
@@ -30,6 +39,8 @@ type SuggestOptions struct {
 type suggestCollector struct {
 	opts          SuggestOptions
 	excludeGlobal []*regexp.Regexp
+	cwdExists     bool
+	homeDir       string
 	seen          map[string]struct{}
 	results       []string
 }
@@ -42,7 +53,7 @@ func (c *suggestCollector) full() bool {
 	return len(c.results) >= c.opts.Limit
 }
 
-func (c *suggestCollector) add(command string, global bool) {
+func (c *suggestCollector) add(command string, nonCWD bool) {
 	if c.full() || command == "" {
 		return
 	}
@@ -63,7 +74,11 @@ func (c *suggestCollector) add(command string, global bool) {
 		return
 	}
 
-	if global && matchesAnyCommandGlob(command, c.excludeGlobal) {
+	if nonCWD && matchesAnyCommandGlob(command, c.excludeGlobal) {
+		return
+	}
+
+	if c.cwdExists && isMissingCDTarget(command, c.opts.CWD, c.homeDir) {
 		return
 	}
 
@@ -81,27 +96,34 @@ func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]strin
 		return nil, err
 	}
 
-	matched, err := r.anyCommandMayMatchPrefix(ctx, opts.Prefix)
-	if err != nil {
-		return nil, err
+	if opts.Prefix != "" {
+		return r.suggestByPrefix(ctx, opts, excludeGlobal)
 	}
 
-	if !matched {
-		return nil, nil
-	}
+	return r.suggestChronological(ctx, opts, excludeGlobal)
+}
 
+func (r *HistoryRepo) suggestChronological(
+	ctx context.Context,
+	opts SuggestOptions,
+	excludeGlobal []*regexp.Regexp,
+) ([]string, error) {
+	homeDir, _ := os.UserHomeDir()
 	collector := &suggestCollector{
 		opts:          opts,
 		excludeGlobal: excludeGlobal,
+		cwdExists:     directoryExistsOnDisk(opts.CWD),
+		homeDir:       homeDir,
 		seen:          make(map[string]struct{}, opts.Limit),
 		results:       make([]string, 0, opts.Limit),
 	}
 
 	steps := []func() error{
 		func() error { return r.maybeCollectSessionLastFailure(ctx, opts, collector) },
+		func() error { return r.maybeCollectSessionDirSuggestions(ctx, opts, collector) },
 		func() error { return r.maybeCollectDirSuggestions(ctx, opts, collector) },
 		func() error { return r.maybeCollectRepoSuggestions(ctx, opts, collector) },
-		func() error { return r.collectGlobalSuggestions(ctx, opts.Prefix, collector) },
+		func() error { return r.collectGlobalSuggestions(ctx, collector) },
 	}
 	for _, step := range steps {
 		if collector.full() {
@@ -116,35 +138,425 @@ func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]strin
 	return collector.results, nil
 }
 
-func (r *HistoryRepo) anyCommandMayMatchPrefix(ctx context.Context, prefix string) (bool, error) {
-	if prefix == "" {
-		return true, nil
+func (r *HistoryRepo) suggestByPrefix(
+	ctx context.Context,
+	opts SuggestOptions,
+	excludeGlobal []*regexp.Regexp,
+) ([]string, error) {
+	candidates, err := r.collectGlobalPrefixCandidates(ctx, opts.Prefix)
+	if err != nil {
+		return nil, err
 	}
 
-	upper, ok := utf8PrefixUpperBound(prefix)
-	if !ok {
-		return true, nil
+	if len(candidates) == 0 {
+		return nil, nil
 	}
 
-	var found int
-
-	err := r.db.QueryRowContext(
-		ctx,
-		`SELECT 1 FROM latest_command WHERE command >= ? AND command < ? LIMIT 1`,
-		prefix,
-		upper,
-	).Scan(&found)
-
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
-	case isMissingTableError(err, "latest_command"):
-		return true, nil
-	default:
-		return false, fmt.Errorf("checking suggestion prefix: %w", err)
+	if opts.CWD != "" {
+		if err := r.enrichCWDPrefixCandidates(ctx, opts.CWD, opts.Prefix, candidates); err != nil {
+			return nil, err
+		}
 	}
+
+	if opts.RepoRoot != "" {
+		if err := r.enrichRepoPrefixCandidates(
+			ctx,
+			opts.RepoRoot,
+			opts.CWD,
+			opts.Prefix,
+			candidates,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if opts.SessionID != "" {
+		if err := r.enrichSessionPrefixCandidates(
+			ctx,
+			opts.SessionID,
+			opts.Prefix,
+			candidates,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if opts.PrevCommand != "" {
+		if err := r.enrichTransitionPrefixCandidates(
+			ctx,
+			opts.PrevCommand,
+			opts.CWD,
+			opts.Prefix,
+			candidates,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	return rankSuggestCandidates(candidates, opts, excludeGlobal), nil
+}
+
+func (r *HistoryRepo) collectGlobalPrefixCandidates(
+	ctx context.Context,
+	prefix string,
+) (map[string]*suggestCandidate, error) {
+	var (
+		sqlQuery string
+		args     []any
+	)
+
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		sqlQuery = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
+			 FROM command_stats
+			 WHERE command >= ? AND command < ?`
+		args = []any{prefix, upper}
+	} else {
+		sqlQuery = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
+			 FROM command_stats
+			 WHERE substr(command, 1, ?) = ?`
+		args = []any{utf8.RuneCountInString(prefix), prefix}
+	}
+
+	rows, err := r.db.QueryContext(ctx, sqlQuery, args...)
+	if isMissingTableError(err, "command_stats") {
+		return r.collectGlobalPrefixCandidatesFromHistory(ctx, prefix)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("querying command stats for suggestions: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	candidates := make(map[string]*suggestCandidate)
+
+	for rows.Next() {
+		c := &suggestCandidate{}
+		if err = rows.Scan(
+			&c.command,
+			&c.globalRuns,
+			&c.globalSuccesses,
+			&c.globalLastTS,
+			&c.globalLastExit,
+			&c.globalLastOKTS,
+		); err != nil {
+			return nil, fmt.Errorf("scanning command stats candidate: %w", err)
+		}
+
+		candidates[c.command] = c
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating command stats candidates: %w", err)
+	}
+
+	return candidates, nil
+}
+
+func (r *HistoryRepo) collectGlobalPrefixCandidatesFromHistory(
+	ctx context.Context,
+	prefix string,
+) (map[string]*suggestCandidate, error) {
+	var (
+		sqlQuery string
+		args     []any
+	)
+
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		sqlQuery = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE command >= ? AND command < ?
+			 ORDER BY ts_ms DESC, id DESC`
+		args = []any{prefix, upper}
+	} else {
+		sqlQuery = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE substr(command, 1, ?) = ?
+			 ORDER BY ts_ms DESC, id DESC`
+		args = []any{utf8.RuneCountInString(prefix), prefix}
+	}
+
+	rows, err := r.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying history prefix candidates: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	candidates := make(map[string]*suggestCandidate)
+
+	for rows.Next() {
+		var (
+			command  string
+			exitCode int
+			tsMS     int64
+		)
+
+		if err = rows.Scan(&command, &exitCode, &tsMS); err != nil {
+			return nil, fmt.Errorf("scanning history prefix candidate: %w", err)
+		}
+
+		c, exists := candidates[command]
+		if !exists {
+			c = &suggestCandidate{
+				command:        command,
+				globalLastTS:   tsMS,
+				globalLastExit: exitCode,
+			}
+			candidates[command] = c
+		}
+
+		c.globalRuns++
+		if exitCode == 0 {
+			c.globalSuccesses++
+			if tsMS > c.globalLastOKTS {
+				c.globalLastOKTS = tsMS
+			}
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating history prefix candidates: %w", err)
+	}
+
+	return candidates, nil
+}
+
+func (r *HistoryRepo) enrichCWDPrefixCandidates(
+	ctx context.Context,
+	dir string,
+	prefix string,
+	candidates map[string]*suggestCandidate,
+) error {
+	var (
+		query string
+		args  []any
+	)
+
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		query = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE directory = ? AND command >= ? AND command < ?
+			 ORDER BY ts_ms DESC, id DESC
+			 LIMIT ?`
+		args = []any{dir, prefix, upper, prefixCWDScanLimit}
+	} else {
+		query = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE directory = ? AND substr(command, 1, ?) = ?
+			 ORDER BY ts_ms DESC, id DESC
+			 LIMIT ?`
+		args = []any{dir, utf8.RuneCountInString(prefix), prefix, prefixCWDScanLimit}
+	}
+
+	return r.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
+		c, ok := candidates[command]
+		if !ok {
+			return
+		}
+
+		c.cwdRuns++
+		if tsMS > c.cwdLastTS {
+			c.cwdLastTS = tsMS
+		}
+
+		if exitCode == 0 {
+			c.cwdSuccesses++
+			if tsMS > c.cwdLastOKTS {
+				c.cwdLastOKTS = tsMS
+			}
+		}
+	})
+}
+
+func (r *HistoryRepo) enrichRepoPrefixCandidates(
+	ctx context.Context,
+	repoRoot string,
+	excludeDir string,
+	prefix string,
+	candidates map[string]*suggestCandidate,
+) error {
+	subtreeClause, subtreeArgs := directorySubtreeClause(repoRoot)
+	pClause, prefixArgs := prefixClause("command", prefix)
+
+	clauses := []string{subtreeClause, pClause}
+	args := make([]any, 0, len(subtreeArgs)+len(prefixArgs)+2)
+	args = append(args, subtreeArgs...)
+	args = append(args, prefixArgs...)
+
+	if excludeDir != "" {
+		clauses = append(clauses, "directory != ?")
+		args = append(args, excludeDir)
+	}
+
+	args = append(args, prefixRepoScanLimit)
+	query := "SELECT command, exit_code, ts_ms FROM history WHERE " +
+		strings.Join(clauses, " AND ") + " ORDER BY ts_ms DESC, id DESC LIMIT ?"
+
+	return r.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
+		c, ok := candidates[command]
+		if !ok {
+			return
+		}
+
+		c.repoRuns++
+		if tsMS > c.repoLastTS {
+			c.repoLastTS = tsMS
+		}
+
+		if exitCode == 0 {
+			c.repoSuccesses++
+			if tsMS > c.repoLastOKTS {
+				c.repoLastOKTS = tsMS
+			}
+		}
+	})
+}
+
+func (r *HistoryRepo) enrichSessionPrefixCandidates(
+	ctx context.Context,
+	sessionID string,
+	prefix string,
+	candidates map[string]*suggestCandidate,
+) error {
+	var (
+		query string
+		args  []any
+	)
+
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		query = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE session_id = ? AND command >= ? AND command < ?
+			 ORDER BY ts_ms DESC, id DESC
+			 LIMIT ?`
+		args = []any{sessionID, prefix, upper, prefixSessionScanLimit}
+	} else {
+		query = `SELECT command, exit_code, ts_ms
+			 FROM history
+			 WHERE session_id = ? AND substr(command, 1, ?) = ?
+			 ORDER BY ts_ms DESC, id DESC
+			 LIMIT ?`
+		args = []any{sessionID, utf8.RuneCountInString(prefix), prefix, prefixSessionScanLimit}
+	}
+
+	return r.scanScopePrefixRows(ctx, query, args, func(command string, _ int, tsMS int64) {
+		c, ok := candidates[command]
+		if !ok {
+			return
+		}
+
+		c.sessionRuns++
+		if tsMS > c.sessionLastTS {
+			c.sessionLastTS = tsMS
+		}
+	})
+}
+
+func (r *HistoryRepo) enrichTransitionPrefixCandidates(
+	ctx context.Context,
+	prevCommand string,
+	cwd string,
+	prefix string,
+	candidates map[string]*suggestCandidate,
+) error {
+	var (
+		query string
+		args  []any
+	)
+
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		query = `SELECT next_command, directory, count, last_ts_ms
+			 FROM command_transition
+			 WHERE prev_command = ? AND next_command >= ? AND next_command < ?`
+		args = []any{prevCommand, prefix, upper}
+	} else {
+		query = `SELECT next_command, directory, count, last_ts_ms
+			 FROM command_transition
+			 WHERE prev_command = ? AND substr(next_command, 1, ?) = ?`
+		args = []any{prevCommand, utf8.RuneCountInString(prefix), prefix}
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if isMissingTableError(err, "command_transition") {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("querying command transitions: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			nextCommand string
+			directory   string
+			count       int
+			lastTS      int64
+		)
+
+		if err = rows.Scan(&nextCommand, &directory, &count, &lastTS); err != nil {
+			return fmt.Errorf("scanning command transition: %w", err)
+		}
+
+		c, ok := candidates[nextCommand]
+		if !ok {
+			continue
+		}
+
+		c.transGlobalCount += count
+		if lastTS > c.transGlobalLastTS {
+			c.transGlobalLastTS = lastTS
+		}
+
+		if cwd != "" && directory == cwd {
+			c.transDirCount += count
+			if lastTS > c.transDirLastTS {
+				c.transDirLastTS = lastTS
+			}
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("iterating command transitions: %w", err)
+	}
+
+	return nil
+}
+
+func (r *HistoryRepo) scanScopePrefixRows(
+	ctx context.Context,
+	query string,
+	args []any,
+	visit func(command string, exitCode int, tsMS int64),
+) error {
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("querying scoped suggestions: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			command  string
+			exitCode int
+			tsMS     int64
+		)
+
+		if err = rows.Scan(&command, &exitCode, &tsMS); err != nil {
+			return fmt.Errorf("scanning scoped suggestion: %w", err)
+		}
+
+		visit(command, exitCode, tsMS)
+	}
+
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("iterating scoped suggestions: %w", err)
+	}
+
+	return nil
 }
 
 func (r *HistoryRepo) maybeCollectSessionLastFailure(
@@ -152,11 +564,40 @@ func (r *HistoryRepo) maybeCollectSessionLastFailure(
 	opts SuggestOptions,
 	collector *suggestCollector,
 ) error {
-	if !opts.IncludeLastFail || opts.SessionID == "" || opts.Prefix != "" {
+	if !opts.IncludeLastFail || opts.SessionID == "" {
 		return nil
 	}
 
 	return r.collectSessionLastFailure(ctx, opts.SessionID, collector)
+}
+
+func (r *HistoryRepo) maybeCollectSessionDirSuggestions(
+	ctx context.Context,
+	opts SuggestOptions,
+	collector *suggestCollector,
+) error {
+	if opts.SessionID == "" || opts.CWD == "" {
+		return nil
+	}
+
+	query := `SELECT h.command
+		 FROM history h
+		 LEFT JOIN command_stats cs ON cs.command = h.command
+		 WHERE h.session_id = ? AND h.directory = ?
+		   AND (h.exit_code = 0 OR h.exit_code IN (130, 143) OR COALESCE(cs.success_count, 0) > 0)
+		 ORDER BY h.ts_ms DESC, h.id DESC`
+
+	err := r.scanSuggestions(ctx, query, []any{opts.SessionID, opts.CWD}, false, collector)
+	if isMissingTableError(err, "command_stats") {
+		fallback := `SELECT command
+			 FROM history
+			 WHERE session_id = ? AND directory = ? AND exit_code = 0
+			 ORDER BY ts_ms DESC, id DESC`
+
+		return r.scanSuggestions(ctx, fallback, []any{opts.SessionID, opts.CWD}, false, collector)
+	}
+
+	return err
 }
 
 func (r *HistoryRepo) maybeCollectDirSuggestions(
@@ -168,7 +609,24 @@ func (r *HistoryRepo) maybeCollectDirSuggestions(
 		return nil
 	}
 
-	return r.collectDirSuggestions(ctx, opts.CWD, opts.Prefix, collector)
+	query := `SELECT h.command
+		 FROM history h
+		 LEFT JOIN command_stats cs ON cs.command = h.command
+		 WHERE h.directory = ?
+		   AND (h.exit_code = 0 OR h.exit_code IN (130, 143) OR COALESCE(cs.success_count, 0) > 0)
+		 ORDER BY h.ts_ms DESC, h.id DESC`
+
+	err := r.scanSuggestions(ctx, query, []any{opts.CWD}, false, collector)
+	if isMissingTableError(err, "command_stats") {
+		fallback := `SELECT command
+			 FROM history
+			 WHERE directory = ? AND exit_code = 0
+			 ORDER BY ts_ms DESC, id DESC`
+
+		return r.scanSuggestions(ctx, fallback, []any{opts.CWD}, false, collector)
+	}
+
+	return err
 }
 
 func (r *HistoryRepo) maybeCollectRepoSuggestions(
@@ -180,7 +638,51 @@ func (r *HistoryRepo) maybeCollectRepoSuggestions(
 		return nil
 	}
 
-	return r.collectRepoSuggestions(ctx, opts.RepoRoot, opts.CWD, opts.Prefix, collector)
+	subtreeClause, subtreeArgs := directorySubtreeClauseColumn("h.directory", opts.RepoRoot)
+	clauses := []string{
+		"(h.exit_code = 0 OR h.exit_code IN (130, 143) OR COALESCE(cs.success_count, 0) > 0)",
+		subtreeClause,
+	}
+	args := subtreeArgs
+
+	if opts.CWD != "" {
+		clauses = append(clauses, "h.directory != ?")
+		args = append(args, opts.CWD)
+	}
+
+	query := `SELECT h.command
+		 FROM history h
+		 LEFT JOIN command_stats cs ON cs.command = h.command
+		 WHERE ` + strings.Join(clauses, " AND ") + `
+		 ORDER BY h.ts_ms DESC, h.id DESC`
+
+	err := r.scanSuggestions(ctx, query, args, true, collector)
+	if isMissingTableError(err, "command_stats") {
+		return r.collectRepoSuggestionsLegacy(ctx, opts.RepoRoot, opts.CWD, collector)
+	}
+
+	return err
+}
+
+func (r *HistoryRepo) collectRepoSuggestionsLegacy(
+	ctx context.Context,
+	repoRoot string,
+	excludeDir string,
+	collector *suggestCollector,
+) error {
+	subtreeClause, subtreeArgs := directorySubtreeClause(repoRoot)
+	clauses := []string{"exit_code = 0", subtreeClause}
+	args := subtreeArgs
+
+	if excludeDir != "" {
+		clauses = append(clauses, "directory != ?")
+		args = append(args, excludeDir)
+	}
+
+	query := "SELECT command FROM history WHERE " + strings.Join(clauses, " AND ") +
+		" ORDER BY ts_ms DESC, id DESC"
+
+	return r.scanSuggestions(ctx, query, args, true, collector)
 }
 
 func (r *HistoryRepo) collectSessionLastFailure(
@@ -217,130 +719,49 @@ func (r *HistoryRepo) collectSessionLastFailure(
 	return nil
 }
 
-func (r *HistoryRepo) collectDirSuggestions(
-	ctx context.Context,
-	dir string,
-	prefix string,
-	collector *suggestCollector,
-) error {
-	var (
-		query string
-		args  []any
-	)
-
-	if prefix == "" {
-		query = `SELECT command
-		         FROM history
-		         WHERE directory = ? AND exit_code = 0
-		         ORDER BY ts_ms DESC, id DESC`
-		args = []any{dir}
-	} else {
-		query = `SELECT command
-		         FROM history
-		         WHERE directory = ? AND exit_code = 0 AND substr(command, 1, ?) = ?
-		         ORDER BY ts_ms DESC, id DESC`
-		args = []any{dir, utf8.RuneCountInString(prefix), prefix}
-	}
-
-	return r.scanSuggestions(ctx, query, args, false, collector)
-}
-
-func (r *HistoryRepo) collectRepoSuggestions(
-	ctx context.Context,
-	repoRoot string,
-	excludeDir string,
-	prefix string,
-	collector *suggestCollector,
-) error {
-	subtreeClause, subtreeArgs := directorySubtreeClause(repoRoot)
-
-	clauses := []string{"exit_code = 0", subtreeClause}
-	args := subtreeArgs
-
-	if excludeDir != "" {
-		clauses = append(clauses, "directory != ?")
-		args = append(args, excludeDir)
-	}
-
-	if prefix != "" {
-		clauses = append(clauses, "substr(command, 1, ?) = ?")
-		args = append(args, utf8.RuneCountInString(prefix), prefix)
-	}
-
-	query := "SELECT command FROM history WHERE " + strings.Join(clauses, " AND ") +
-		" ORDER BY ts_ms DESC, id DESC"
-
-	return r.scanSuggestions(ctx, query, args, false, collector)
-}
-
 func (r *HistoryRepo) collectGlobalSuggestions(
 	ctx context.Context,
-	prefix string,
 	collector *suggestCollector,
 ) error {
-	var (
-		query string
-		args  []any
-	)
+	query := `SELECT command
+		 FROM command_stats
+		 WHERE success_count > 0 OR last_exit_code IN (130, 143)
+		 ORDER BY
+		   CASE
+		     WHEN last_exit_code IN (130, 143) AND last_ts_ms > last_success_ts_ms
+		     THEN last_ts_ms
+		     ELSE last_success_ts_ms
+		   END DESC,
+		   last_id DESC`
 
-	if prefix == "" {
-		query = `SELECT command
-		         FROM latest_command
-		         WHERE exit_code = 0
-		         ORDER BY ts_ms DESC, history_id DESC`
-	} else if upper, ok := utf8PrefixUpperBound(prefix); ok {
-		query = `SELECT command
-		         FROM latest_command
-		         WHERE command >= ? AND command < ? AND exit_code = 0
-		         ORDER BY ts_ms DESC, history_id DESC`
-		args = []any{prefix, upper}
-	} else {
-		query = `SELECT command
-		         FROM latest_command
-		         WHERE exit_code = 0 AND substr(command, 1, ?) = ?
-		         ORDER BY ts_ms DESC, history_id DESC`
-		args = []any{utf8.RuneCountInString(prefix), prefix}
+	err := r.scanSuggestions(ctx, query, nil, true, collector)
+	if !isMissingTableError(err, "command_stats") {
+		return err
 	}
 
-	err := r.scanSuggestions(ctx, query, args, true, collector)
+	legacy := `SELECT command
+		 FROM latest_command
+		 WHERE exit_code = 0
+		 ORDER BY ts_ms DESC, history_id DESC`
+
+	err = r.scanSuggestions(ctx, legacy, nil, true, collector)
 	if isMissingTableError(err, "latest_command") {
-		return r.collectGlobalSuggestionsFromHistory(ctx, prefix, collector)
+		fallback := `SELECT command
+			 FROM history
+			 WHERE exit_code = 0
+			 ORDER BY ts_ms DESC, id DESC`
+
+		return r.scanSuggestions(ctx, fallback, nil, true, collector)
 	}
 
 	return err
-}
-
-func (r *HistoryRepo) collectGlobalSuggestionsFromHistory(
-	ctx context.Context,
-	prefix string,
-	collector *suggestCollector,
-) error {
-	var (
-		query string
-		args  []any
-	)
-
-	if prefix == "" {
-		query = `SELECT command
-		         FROM history
-		         WHERE exit_code = 0
-		         ORDER BY ts_ms DESC, id DESC`
-	} else {
-		query = `SELECT command
-		         FROM history
-		         WHERE exit_code = 0 AND substr(command, 1, ?) = ?
-		         ORDER BY ts_ms DESC, id DESC`
-		args = []any{utf8.RuneCountInString(prefix), prefix}
-	}
-
-	return r.scanSuggestions(ctx, query, args, true, collector)
 }
 
 func (r *HistoryRepo) scanSuggestions(
 	ctx context.Context,
 	query string,
 	args []any,
-	global bool,
+	nonCWD bool,
 	collector *suggestCollector,
 ) error {
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -356,7 +777,7 @@ func (r *HistoryRepo) scanSuggestions(
 			return fmt.Errorf("scanning suggestion: %w", err)
 		}
 
-		collector.add(command, global)
+		collector.add(command, nonCWD)
 
 		if collector.full() {
 			break
@@ -370,17 +791,29 @@ func (r *HistoryRepo) scanSuggestions(
 	return nil
 }
 
+func prefixClause(column string, prefix string) (string, []any) {
+	if upper, ok := utf8PrefixUpperBound(prefix); ok {
+		return "(" + column + " >= ? AND " + column + " < ?)", []any{prefix, upper}
+	}
+
+	return "substr(" + column + ", 1, ?) = ?", []any{utf8.RuneCountInString(prefix), prefix}
+}
+
 // Directories are stored as the shell reported them, so on Windows either separator
 // can follow the root and the root is matched without rewriting its separators.
 func directorySubtreeClause(root string) (string, []any) {
+	return directorySubtreeClauseColumn("directory", root)
+}
+
+func directorySubtreeClauseColumn(column string, root string) (string, []any) {
 	base := strings.TrimRight(root, pathSeparators)
 	clauses := make([]string, 0, 1+len(pathSeparators))
-	clauses = append(clauses, "directory = ?")
+	clauses = append(clauses, column+" = ?")
 	args := make([]any, 0, 1+2*len(pathSeparators))
 	args = append(args, base)
 
 	for _, sep := range pathSeparators {
-		clauses = append(clauses, "(directory >= ? AND directory < ?)")
+		clauses = append(clauses, "("+column+" >= ? AND "+column+" < ?)")
 		args = append(args, base+string(sep), base+string(sep+1))
 	}
 

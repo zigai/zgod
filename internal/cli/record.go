@@ -566,5 +566,5 @@ func parseTimestampMS(value string, nowMS int64) (int64, error) {
 		parsed *= recordMillisecondsPerSecond
 	}
 
-	return parsed, nil
+	return db.NormalizeTimestampMS(parsed), nil
 }

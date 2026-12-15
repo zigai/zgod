@@ -41,14 +41,20 @@ CREATE TABLE IF NOT EXISTS latest_command (
 CREATE INDEX IF NOT EXISTS idx_latest_command_ts_id ON latest_command(ts_ms DESC, history_id DESC);
 
 INSERT OR IGNORE INTO latest_command (command, history_id, ts_ms, duration, exit_code, directory)
-SELECT h.command, h.id, h.ts_ms, h.duration, h.exit_code, h.directory
-FROM history h
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM history newer
-    WHERE newer.command = h.command
-      AND (newer.ts_ms > h.ts_ms OR (newer.ts_ms = h.ts_ms AND newer.id > h.id))
-);
+SELECT command, id, ts_ms, duration, exit_code, directory
+FROM (
+    SELECT
+        command,
+        id,
+        ts_ms,
+        duration,
+        exit_code,
+        directory,
+        ROW_NUMBER() OVER (PARTITION BY command ORDER BY ts_ms DESC, id DESC) AS rn
+    FROM history
+    WHERE command NOT IN (SELECT command FROM latest_command)
+)
+WHERE rn = 1;
 
 PRAGMA user_version = 1;
 `
@@ -75,9 +81,120 @@ DROP INDEX IF EXISTS idx_latest_command_dir_ts_id;
 PRAGMA user_version = 3;
 `
 
+const suggestStatsSchema = `
+UPDATE history
+SET ts_ms = CASE
+    WHEN ts_ms >= 100000000000000000 THEN ts_ms / 1000000
+    WHEN ts_ms >= 100000000000000 THEN ts_ms / 1000
+    ELSE ts_ms
+END
+WHERE ts_ms >= 100000000000000;
+
+DELETE FROM latest_command
+WHERE ts_ms >= 100000000000000;
+
+INSERT OR IGNORE INTO latest_command (command, history_id, ts_ms, duration, exit_code, directory)
+SELECT command, id, ts_ms, duration, exit_code, directory
+FROM (
+    SELECT
+        command,
+        id,
+        ts_ms,
+        duration,
+        exit_code,
+        directory,
+        ROW_NUMBER() OVER (PARTITION BY command ORDER BY ts_ms DESC, id DESC) AS rn
+    FROM history
+    WHERE command NOT IN (SELECT command FROM latest_command)
+)
+WHERE rn = 1;
+
+CREATE INDEX IF NOT EXISTS idx_history_session_ts_id
+    ON history(session_id, ts_ms DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS command_stats (
+    command            TEXT    PRIMARY KEY,
+    run_count          INTEGER NOT NULL DEFAULT 0,
+    success_count      INTEGER NOT NULL DEFAULT 0,
+    last_ts_ms         INTEGER NOT NULL DEFAULT 0,
+    last_id            INTEGER NOT NULL DEFAULT 0,
+    last_exit_code     INTEGER NOT NULL DEFAULT 0,
+    last_success_ts_ms INTEGER NOT NULL DEFAULT 0,
+    last_success_id    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_command_stats_success_ts
+    ON command_stats(last_success_ts_ms DESC, last_success_id DESC);
+
+DELETE FROM command_stats;
+
+INSERT INTO command_stats (
+    command,
+    run_count,
+    success_count,
+    last_ts_ms,
+    last_id,
+    last_exit_code,
+    last_success_ts_ms,
+    last_success_id
+)
+SELECT
+    h.command,
+    COUNT(*) AS run_count,
+    SUM(CASE WHEN h.exit_code = 0 THEN 1 ELSE 0 END) AS success_count,
+    COALESCE(lc.ts_ms, MAX(h.ts_ms)) AS last_ts_ms,
+    COALESCE(lc.history_id, MAX(h.id)) AS last_id,
+    COALESCE(lc.exit_code, 0) AS last_exit_code,
+    COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0) AS last_success_ts_ms,
+    COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0) AS last_success_id
+FROM history h
+LEFT JOIN latest_command lc ON lc.command = h.command
+GROUP BY h.command;
+
+CREATE TABLE IF NOT EXISTS command_transition (
+    prev_command TEXT    NOT NULL,
+    next_command TEXT    NOT NULL,
+    directory    TEXT    NOT NULL DEFAULT '',
+    count        INTEGER NOT NULL DEFAULT 1,
+    last_ts_ms   INTEGER NOT NULL,
+    PRIMARY KEY (prev_command, directory, next_command)
+);
+
+CREATE INDEX IF NOT EXISTS idx_command_transition_prev
+    ON command_transition(prev_command, last_ts_ms DESC);
+
+DELETE FROM command_transition;
+
+WITH ordered AS (
+    SELECT
+        command,
+        directory,
+        exit_code,
+        ts_ms,
+        LAG(command) OVER (PARTITION BY session_id ORDER BY ts_ms ASC, id ASC) AS prev_command
+    FROM history
+    WHERE session_id != ''
+)
+INSERT INTO command_transition (prev_command, next_command, directory, count, last_ts_ms)
+SELECT
+    prev_command,
+    command,
+    directory,
+    COUNT(*),
+    MAX(ts_ms)
+FROM ordered
+WHERE prev_command IS NOT NULL
+  AND prev_command != ''
+  AND prev_command != command
+  AND exit_code != 127
+GROUP BY prev_command, directory, command;
+
+PRAGMA user_version = 4;
+`
+
 const (
 	currentSchemaVersion = len(schemaMigrations)
-	requiredObjectCount  = 10
+	requiredObjectCount  = 15
 )
 
 var schemaMigrations = [...]struct {
@@ -87,6 +204,7 @@ var schemaMigrations = [...]struct {
 	{ddl: schema, name: "schema"},
 	{ddl: pendingRecordSchema, name: "pending record schema"},
 	{ddl: dropUnusedObjectsSchema, name: "unused object cleanup"},
+	{ddl: suggestStatsSchema, name: "suggest stats and transitions"},
 }
 
 var (
@@ -183,16 +301,24 @@ func hasRequiredSchemaObjects(ctx context.Context, db rowQueryer) (bool, error) 
 	err := db.QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM sqlite_master
-		 WHERE (type = 'table' AND name IN ('latest_command', 'pending_record'))
+		 WHERE (type = 'table' AND name IN (
+		        'latest_command',
+		        'pending_record',
+		        'command_stats',
+		        'command_transition'
+		    ))
 		    OR (type = 'index' AND name IN (
 		        'idx_history_session_id',
+		        'idx_history_session_ts_id',
 		        'idx_history_command',
 		        'idx_history_ts_id',
 		        'idx_history_dir_ts_id',
 		        'idx_history_dir_exit_ts_id',
 		        'idx_history_success_ts_id',
 		        'idx_history_failure_ts_id',
-		        'idx_latest_command_ts_id'
+		        'idx_latest_command_ts_id',
+		        'idx_command_stats_success_ts',
+		        'idx_command_transition_prev'
 		    ))`,
 	).Scan(&count)
 	if err != nil {

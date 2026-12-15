@@ -9,6 +9,7 @@ zmodload zsh/datetime 2>/dev/null || true
 __zgod_bin={{zshQuote .BinPath}}
 typeset -g __zgod_session_id="${__zgod_session_id-}"
 typeset -g __zgod_command="${__zgod_command-}"
+typeset -g __zgod_last_command="${__zgod_last_command-}"
 typeset -g __zgod_start_ms="${__zgod_start_ms-}"
 typeset -g __zgod_start_dir="${__zgod_start_dir-}"
 
@@ -90,6 +91,7 @@ __zgod_precmd() {
         --session "$__zgod_session_id" \
         --command-stdin >/dev/null 2>&1 &!
 
+    __zgod_last_command="$cmd"
     __zgod_command=""
     __zgod_start_ms=""
     __zgod_start_dir=""
@@ -172,9 +174,12 @@ __zgod_up_widget() {
         __zgod_hist_index=0
         __zgod_hist_items=()
 
-        local -a args=(suggest --cwd "$PWD" --prefix "$__zgod_hist_prefix" --limit 100 --null)
+        local -a args=(suggest --cwd "$PWD" --prefix "$__zgod_hist_prefix" --session "$__zgod_session_id" --limit 100 --null)
+        if [[ -n "$__zgod_last_command" ]]; then
+            args+=(--prev-command "$__zgod_last_command")
+        fi
         if [[ -z "$__zgod_hist_prefix" ]]; then
-            args+=(--session "$__zgod_session_id" --include-last-fail)
+            args+=(--include-last-fail)
         fi
 
         local item
@@ -281,13 +286,19 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     typeset -gi __zgod_suggest_busy="${__zgod_suggest_busy:-0}"
     typeset -g __zgod_suggest_req_buf=""
     typeset -g __zgod_suggest_req_cwd=""
+    typeset -g __zgod_suggest_req_session=""
+    typeset -g __zgod_suggest_req_prev=""
+    typeset -gi __zgod_suggest_index=0
+    typeset -gi __zgod_suggest_prev_index=0
+    typeset -gi __zgod_suggest_cycling=0
     typeset -g __zgod_suggest_last_buf=""
     typeset -g __zgod_suggest_text=""
     typeset -g __zgod_suggest_owned=""
     typeset -g __zgod_suggest_cwd=""
 
     # One `zgod suggest --serve` coproc answers every fetch, started on the first one. Requests
-    # are "S <seq> <cwd bytes> <buffer bytes>\n<cwd><buffer>" and replies "R <seq> <text>\n".
+    # are "S <seq> <cwd> <buf> <session> <prev> <index>\n<cwd><buf><session><prev>" and replies
+    # "R <seq> <text>\n".
     __zgod_suggest_stop() {
         if [[ -n "$__zgod_suggest_out_fd" ]]; then
             zle -F "$__zgod_suggest_out_fd" 2>/dev/null
@@ -326,14 +337,16 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     # The server answers in order, so at most one request is in flight: a pipe it stops
     # reading can never fill and block the line editor. Later fetches wait in req_buf.
     __zgod_suggest_send() {
-        local -i cwd_bytes buf_bytes
+        local -i cwd_bytes buf_bytes session_bytes prev_bytes
         () {
             local LC_ALL=C
             cwd_bytes=${#__zgod_suggest_req_cwd}
             buf_bytes=${#__zgod_suggest_req_buf}
+            session_bytes=${#__zgod_suggest_req_session}
+            prev_bytes=${#__zgod_suggest_req_prev}
         }
         print -rn -u "$__zgod_suggest_in_fd" -- \
-            "S $__zgod_suggest_seq $cwd_bytes $buf_bytes"$'\n'"$__zgod_suggest_req_cwd$__zgod_suggest_req_buf" \
+            "S $__zgod_suggest_seq $cwd_bytes $buf_bytes $session_bytes $prev_bytes $__zgod_suggest_index"$'\n'"$__zgod_suggest_req_cwd$__zgod_suggest_req_buf$__zgod_suggest_req_session$__zgod_suggest_req_prev" \
             2>/dev/null || return 1
         __zgod_suggest_sent=$__zgod_suggest_seq
         __zgod_suggest_busy=1
@@ -359,6 +372,9 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         __zgod_suggest_owned=""
         __zgod_suggest_req_buf=""
         __zgod_suggest_last_buf=""
+        __zgod_suggest_index=0
+        __zgod_suggest_prev_index=0
+        __zgod_suggest_cycling=0
     }
 
     # The helpers below run inside widgets, where POSTDISPLAY and region_highlight are
@@ -413,6 +429,9 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
         __zgod_suggest_cancel
         __zgod_suggest_text=""
         __zgod_suggest_req_buf=""
+        __zgod_suggest_index=0
+        __zgod_suggest_prev_index=0
+        __zgod_suggest_cycling=0
         __zgod_suggest_hide
     }
 
@@ -425,9 +444,12 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     # A write fails once the server has exited, so restart it once and resend.
     __zgod_suggest_fetch() {
         emulate -L zsh
+        __zgod_init
         (( ++__zgod_suggest_seq ))
         __zgod_suggest_req_buf="$BUFFER"
         __zgod_suggest_req_cwd="$PWD"
+        __zgod_suggest_req_session="$__zgod_session_id"
+        __zgod_suggest_req_prev="$__zgod_last_command"
         (( __zgod_suggest_busy )) && return 0
         __zgod_suggest_start && __zgod_suggest_send && return 0
         __zgod_suggest_stop
@@ -486,6 +508,14 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
 
         [[ "$result" == "$__zgod_suggest_req_buf"?* ]] || result=""
 
+        if (( __zgod_suggest_cycling )); then
+            __zgod_suggest_cycling=0
+            if [[ -z "$result" ]]; then
+                __zgod_suggest_index=$__zgod_suggest_prev_index
+                return 0
+            fi
+        fi
+
         # Every widget call resets the kill and yank state, so skip replies that change
         # nothing on screen.
         if [[ -z "$__zgod_suggest_owned" ]]; then
@@ -539,12 +569,39 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
 
         __zgod_suggest_last_buf="$BUFFER"
         __zgod_suggest_cwd="$PWD"
+        __zgod_suggest_index=0
+        __zgod_suggest_prev_index=0
+        __zgod_suggest_cycling=0
         if __zgod_suggest_matches; then
             __zgod_suggest_show
         else
             __zgod_suggest_text=""
             __zgod_suggest_hide
         fi
+        __zgod_suggest_fetch
+    }
+
+    __zgod_suggest_next() {
+        emulate -L zsh
+        __zgod_suggest_eligible || return 0
+        (( __zgod_suggest_index >= 50 )) && return 0
+        __zgod_suggest_prev_index=$__zgod_suggest_index
+        (( __zgod_suggest_index++ ))
+        __zgod_suggest_cycling=1
+        __zgod_suggest_last_buf="$BUFFER"
+        __zgod_suggest_cwd="$PWD"
+        __zgod_suggest_fetch
+    }
+
+    __zgod_suggest_prev() {
+        emulate -L zsh
+        __zgod_suggest_eligible || return 0
+        (( __zgod_suggest_index <= 0 )) && return 0
+        __zgod_suggest_prev_index=$__zgod_suggest_index
+        (( __zgod_suggest_index-- ))
+        __zgod_suggest_cycling=1
+        __zgod_suggest_last_buf="$BUFFER"
+        __zgod_suggest_cwd="$PWD"
         __zgod_suggest_fetch
     }
 
@@ -675,6 +732,8 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     zle -N __zgod_suggest_async_apply
     zle -N __zgod_suggest_pre_redraw
     zle -N __zgod_suggest_accept
+    zle -N __zgod_suggest_next
+    zle -N __zgod_suggest_prev
     add-zle-hook-widget line-pre-redraw __zgod_suggest_pre_redraw
     add-zle-hook-widget line-finish __zgod_suggest_invalidate
     add-zle-hook-widget isearch-update __zgod_suggest_invalidate

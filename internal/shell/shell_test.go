@@ -1188,9 +1188,17 @@ const zshSuggestFakeZgod = `#!/bin/sh
 shift
 
 lookup() {
+    idx=${2:-0}
+    n=0
     while IFS= read -r candidate; do
         case $candidate in
-            "$1"?*) printf '%s\n' "$candidate"; return ;;
+            "$1"?*)
+                if [ "$n" -eq "$idx" ]; then
+                    printf '%s\n' "$candidate"
+                    return
+                fi
+                n=$(( n + 1 ))
+                ;;
         esac
     done < "$ZGOD_TEST_HISTORY"
 }
@@ -1211,6 +1219,9 @@ serve() {
         seq=$2
         dd bs=1 count="$3" of=/dev/null 2>/dev/null
         prefix=$(dd bs=1 count="$4" 2>/dev/null)
+        dd bs=1 count="$5" of=/dev/null 2>/dev/null
+        dd bs=1 count="$6" of=/dev/null 2>/dev/null
+        idx=$7
         printf '%s\n' "$prefix" >> "$ZGOD_TEST_SUGGEST_LOG"
         if [ "$prefix" = "$ZGOD_TEST_CRASH_PREFIX" ]; then
             exit 3
@@ -1225,7 +1236,7 @@ serve() {
             esac
             exit 0
         fi
-        suggestion=$(lookup "$prefix")
+        suggestion=$(lookup "$prefix" "$idx")
         if [ "$prefix" = "$ZGOD_TEST_SLOW_PREFIX" ]; then
             wait_for_release slow
             suggestion=${ZGOD_TEST_SLOW_REPLY:-$suggestion}
