@@ -3,11 +3,13 @@ package config
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,6 +79,36 @@ func TestDefault(t *testing.T) {
 
 	if !cfg.Display.NerdFont {
 		t.Error("default NerdFont should be true")
+	}
+}
+
+func TestDefaultJSONSuggestKeysAreCamelCase(t *testing.T) {
+	data, err := json.Marshal(Default())
+	if err != nil {
+		t.Fatalf("json.Marshal(Default()) error: %v", err)
+	}
+
+	var sections map[string]map[string]any
+	if err := json.Unmarshal(data, &sections); err != nil {
+		t.Fatalf("json.Unmarshal error: %v", err)
+	}
+
+	got := make([]string, 0, len(sections["suggest"]))
+	for key := range sections["suggest"] {
+		got = append(got, key)
+	}
+
+	slices.Sort(got)
+
+	want := []string{
+		"enableAutosuggest",
+		"enableUpArrow",
+		"excludeGlobal",
+		"maxLength",
+		"useRepoRoot",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("suggest JSON keys = %v, want %v", got, want)
 	}
 }
 

@@ -3,11 +3,11 @@ package config
 const defaultSuggestMaxLength = 200
 
 type SuggestConfig struct {
-	EnableUpArrow     bool     `json:"enable_up_arrow"    toml:"enable_up_arrow"`
-	EnableAutosuggest bool     `json:"enable_autosuggest" toml:"enable_autosuggest"`
-	UseRepoRoot       bool     `json:"use_repo_root"      toml:"use_repo_root"`
-	MaxLength         int      `json:"max_length"         toml:"max_length"`
-	ExcludeGlobal     []string `json:"exclude_global"     toml:"exclude_global"`
+	EnableUpArrow     bool     `json:"enableUpArrow"     toml:"enable_up_arrow"`
+	EnableAutosuggest bool     `json:"enableAutosuggest" toml:"enable_autosuggest"`
+	UseRepoRoot       bool     `json:"useRepoRoot"       toml:"use_repo_root"`
+	MaxLength         int      `json:"maxLength"         toml:"max_length"`
+	ExcludeGlobal     []string `json:"excludeGlobal"     toml:"exclude_global"`
 }
 
 func DefaultSuggest() SuggestConfig {
