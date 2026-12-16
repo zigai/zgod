@@ -1,6 +1,11 @@
 # zgod
 
-Interactive shell history search with **fuzzy**, **regex**, and **glob** matching.
+[![tests](https://img.shields.io/github/actions/workflow/status/zigai/zgod/ci.yml?branch=master&label=tests&labelColor=30363d)](https://github.com/zigai/zgod/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/zigai/zgod?label=release&color=blue&logo=github&labelColor=30363d)](https://github.com/zigai/zgod/releases/latest)
+[![go](https://img.shields.io/github/go-mod/go-version/zigai/zgod?label=&logo=go&logoColor=white&labelColor=30363d)](go.mod)
+[![license](https://img.shields.io/github/license/zigai/zgod?label=license&labelColor=30363d)](LICENSE)
+
+Interactive shell history search, inline autosuggestions, and up-arrow history with fuzzy, regex, and glob matching.
 
 <p align="center">
   <img src="assets/ui.png" alt="zgod interactive shell history search UI">
@@ -9,18 +14,13 @@ Interactive shell history search with **fuzzy**, **regex**, and **glob** matchin
 ## Features
 
 - **Match modes:** `fuzzy` / `regex` / `glob`
-- **Filters:** current directory, deduplication, fail filter (include/exclude/only)
-- **History exclusion filters:** exclude commands from history recording
-- **Persistent storage:** history is stored locally in `SQLite`
-- **Configurable UI:** prompt, colors, layout, multiline behavior
-- **Script output:** noninteractive search in JSON or plain text
-- **Custom keybindings**
+- **Autosuggestions (zsh):** inline ghost text ranked by frecency, repo, and transitions
+- **Up-arrow history (zsh):** prefix cycling prioritized by directory and git repo
+- **Filters:** current directory, deduplication, fail filter (`include`/`exclude`/`only`), and recording exclusion rules
+- **Persistent storage:** local `SQLite` history with database import (`zgod import`)
+- **Configurable UI:** prompt, colors, layout, multiline preview, and custom keybindings
+- **Script output:** non-interactive search (`zgod search --json`) and suggestions (`zgod suggest`)
 - **Supported shells:** `bash`, `zsh`, `fish`, and `powershell`
-
-## Usage
-
-Press `Ctrl+R` to open the search UI. Start typing to filter results.
-If the UI is already open, press `Ctrl+R` again to move to the next result.
 
 ## Installation
 
@@ -74,7 +74,7 @@ If you prefer manual setup, add the snippet for your shell to your shell config 
 if command -v zgod >/dev/null 2>&1; then eval "$(zgod init bash)"; fi
 ```
 
-**Zsh** (`~/.zshrc`)
+**zsh** (`~/.zshrc`)
 
 ```zsh
 if command -v zgod >/dev/null 2>&1; then eval "$(zgod init zsh)"; fi
@@ -114,16 +114,6 @@ if (Get-Command zgod -ErrorAction SilentlyContinue) { Invoke-Expression (& zgod 
 | `f1`                          | Help overlay                                |
 
 ## Configuration
-
-Default paths:
-
-| Platform      | Config                       | History                          |
-| ------------- | ---------------------------- | -------------------------------- |
-| Linux / macOS | `~/.config/zgod/config.toml` | `~/.local/share/zgod/history.db` |
-| Windows       | `%APPDATA%\zgod\config.toml` | `%LOCALAPPDATA%\zgod\history.db` |
-
-On Linux/macOS, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` override `~/.config` and
-`~/.local/share`, respectively.
 
 ```toml
 [db]
@@ -172,6 +162,7 @@ hide_multiline = false          # hide multiline commands from results
 multiline_preview = "popup"     # popup | preview_pane | expand | collapsed
 multiline_collapse = " "        # symbol to replace newlines in collapsed view
 nerd_font = true                # use nerd font icon for navigation by default
+
 [keys]
 mode_next = "ctrl+s"
 mode_fuzzy = "alt+f"
@@ -201,7 +192,16 @@ select_9 = "alt+9"
 select_0 = "alt+0" # accept 10th visible result
 help = "f1"
 preview_command = "alt+p"
+
+[suggest]
+enable_up_arrow = true
+enable_autosuggest = true
+use_repo_root = true            # prioritize history from the current git repository
+max_length = 200
+exclude_global = ["cd *"]
 ```
+
+Config path: `~/.config/zgod/config.toml` (`%APPDATA%\zgod\config.toml` on Windows).
 
 ## License
 
