@@ -201,7 +201,7 @@ max_length = 200
 exclude_global = ["cd *"]
 ```
 
-Config path: `~/.config/zgod/config.toml` (`%APPDATA%\zgod\config.toml` on Windows).
+The config file is at `~/.config/zgod/config.toml` (`%APPDATA%\zgod\config.toml` on Windows).
 
 ## License
 
