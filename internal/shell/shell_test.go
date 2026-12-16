@@ -139,7 +139,13 @@ func shellBoundaryCommand(
 		check.Fatal(err)
 	}
 
-	extension := map[Shell]string{Bash: "sh", Zsh: "zsh", Fish: "fish", PowerShell: "ps1", Pwsh: "ps1"}[shell]
+	extension := map[Shell]string{
+		ShellBash:       "sh",
+		ShellZsh:        "zsh",
+		ShellFish:       "fish",
+		ShellPowerShell: "ps1",
+		ShellPwsh:       "ps1",
+	}[shell]
 
 	body, err := os.ReadFile(filepath.Join("testdata", shell.String(), fixture+"."+extension))
 	if err != nil {
@@ -198,7 +204,7 @@ func shellTextRunes(check *rapid.T) []rune {
 }
 
 func TestShellPathsRoundTripProperty(t *testing.T) {
-	for _, shell := range []Shell{Bash, Zsh, Fish} {
+	for _, shell := range []Shell{ShellBash, ShellZsh, ShellFish} {
 		t.Run(shell.String(), func(t *testing.T) {
 			if _, err := exec.LookPath(shell.String()); err != nil {
 				t.Skipf("%s not available", shell)
@@ -239,7 +245,7 @@ func TestShellPathsRoundTripProperty(t *testing.T) {
 						string(input),
 						strings.ReplaceAll(script, "</dev/tty", "</dev/null")+"\n",
 					)
-					command.Stdin = strings.NewReader(setupLineWithBin(
+					command.Stdin = strings.NewReader(setupLine(
 						shell,
 						configPath,
 						program,
@@ -279,7 +285,7 @@ func assertShellSearchOutcome(
 
 	if code == 0 && action == "execute" {
 		wantLine, wantExecutions = selected, "x"
-		if shell == Bash {
+		if shell == ShellBash {
 			wantLine = ""
 		}
 	}
@@ -305,7 +311,7 @@ func assertShellSearchOutcome(
 }
 
 func TestShellSearchTransportProperty(t *testing.T) {
-	for _, shell := range []Shell{Bash, Zsh, Fish} {
+	for _, shell := range []Shell{ShellBash, ShellZsh, ShellFish} {
 		t.Run(shell.String(), func(t *testing.T) {
 			if _, err := exec.LookPath(shell.String()); err != nil {
 				t.Skipf("%s not available", shell)
@@ -364,11 +370,11 @@ func TestParse(t *testing.T) {
 		want  Shell
 		err   bool
 	}{
-		{"zsh", Zsh, false},
-		{"bash", Bash, false},
-		{"fish", Fish, false},
-		{shellNamePowerShell, PowerShell, false},
-		{"pwsh", Pwsh, false},
+		{"zsh", ShellZsh, false},
+		{"bash", ShellBash, false},
+		{"fish", ShellFish, false},
+		{shellNamePowerShell, ShellPowerShell, false},
+		{"pwsh", ShellPwsh, false},
 		{"nushell", 0, true},
 	}
 	for _, tt := range tests {
@@ -384,7 +390,7 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestSetupLine(t *testing.T) {
+func TestLegacySetupLine(t *testing.T) {
 	tests := []struct {
 		name       string
 		shell      Shell
@@ -393,59 +399,59 @@ func TestSetupLine(t *testing.T) {
 	}{
 		{
 			name:       "bash without config",
-			shell:      Bash,
+			shell:      ShellBash,
 			configPath: "",
 			want:       `if command -v zgod >/dev/null 2>&1; then eval "$(zgod init bash)"; fi`,
 		},
 		{
 			name:       "bash with config",
-			shell:      Bash,
+			shell:      ShellBash,
 			configPath: "/custom/config.toml",
 			want: `if command -v zgod >/dev/null 2>&1; ` +
 				`then eval "$(zgod init bash --config '/custom/config.toml')"; fi`,
 		},
 		{
 			name:       "zsh without config",
-			shell:      Zsh,
+			shell:      ShellZsh,
 			configPath: "",
 			want:       `if command -v zgod >/dev/null 2>&1; then eval "$(zgod init zsh)"; fi`,
 		},
 		{
 			name:       "zsh with config",
-			shell:      Zsh,
+			shell:      ShellZsh,
 			configPath: "/custom/config.toml",
 			want: `if command -v zgod >/dev/null 2>&1; ` +
 				`then eval "$(zgod init zsh --config '/custom/config.toml')"; fi`,
 		},
 		{
 			name:       "fish without config",
-			shell:      Fish,
+			shell:      ShellFish,
 			configPath: "",
 			want:       `type -q zgod; and zgod init fish | source`,
 		},
 		{
 			name:       "fish with config",
-			shell:      Fish,
+			shell:      ShellFish,
 			configPath: "/custom/config.toml",
 			want:       `type -q zgod; and zgod init fish --config "/custom/config.toml" | source`,
 		},
 		{
 			name:       "powershell without config",
-			shell:      PowerShell,
+			shell:      ShellPowerShell,
 			configPath: "",
 			want: `if (Get-Command zgod -ErrorAction SilentlyContinue) ` +
 				`{ Invoke-Expression (& zgod init powershell) }`,
 		},
 		{
 			name:       "powershell with config",
-			shell:      PowerShell,
+			shell:      ShellPowerShell,
 			configPath: "/custom/config.toml",
 			want: `if (Get-Command zgod -ErrorAction SilentlyContinue) ` +
 				`{ Invoke-Expression (& zgod init powershell --config '/custom/config.toml') }`,
 		},
 		{
 			name:       "pwsh without config",
-			shell:      Pwsh,
+			shell:      ShellPwsh,
 			configPath: "",
 			want:       `if (Get-Command zgod -ErrorAction SilentlyContinue) { Invoke-Expression (& zgod init pwsh) }`,
 		},
@@ -453,15 +459,21 @@ func TestSetupLine(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := setupLine(tt.shell, tt.configPath)
+			got := legacySetupLine(tt.shell, tt.configPath)
 			if got != tt.want {
-				t.Errorf("setupLine(%v, %q) = %q, want %q", tt.shell, tt.configPath, got, tt.want)
+				t.Errorf(
+					"legacySetupLine(%v, %q) = %q, want %q",
+					tt.shell,
+					tt.configPath,
+					got,
+					tt.want,
+				)
 			}
 		})
 	}
 }
 
-func TestSetupLineEscapesConfigPath(t *testing.T) {
+func TestLegacySetupLineEscapesConfigPath(t *testing.T) {
 	tests := []struct {
 		name       string
 		shell      Shell
@@ -470,27 +482,27 @@ func TestSetupLineEscapesConfigPath(t *testing.T) {
 	}{
 		{
 			name:       "bash",
-			shell:      Bash,
+			shell:      ShellBash,
 			configPath: `/tmp/o'hare$cfg`,
 			want: `if command -v zgod >/dev/null 2>&1; ` +
 				`then eval "$(zgod init bash --config '/tmp/o'\''hare$cfg')"; fi`,
 		},
 		{
 			name:       "zsh",
-			shell:      Zsh,
+			shell:      ShellZsh,
 			configPath: `/tmp/o'hare$cfg`,
 			want: `if command -v zgod >/dev/null 2>&1; ` +
 				`then eval "$(zgod init zsh --config '/tmp/o'\''hare$cfg')"; fi`,
 		},
 		{
 			name:       "fish",
-			shell:      Fish,
+			shell:      ShellFish,
 			configPath: `/tmp/$HOME"cfg`,
 			want:       `type -q zgod; and zgod init fish --config "/tmp/\$HOME\"cfg" | source`,
 		},
 		{
 			name:       shellNamePowerShell,
-			shell:      PowerShell,
+			shell:      ShellPowerShell,
 			configPath: `C:\tmp\o'hare`,
 			want: `if (Get-Command zgod -ErrorAction SilentlyContinue) ` +
 				`{ Invoke-Expression (& zgod init powershell --config 'C:\tmp\o''hare') }`,
@@ -499,16 +511,22 @@ func TestSetupLineEscapesConfigPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := setupLine(tt.shell, tt.configPath)
+			got := legacySetupLine(tt.shell, tt.configPath)
 			if got != tt.want {
-				t.Fatalf("setupLine(%v, %q) = %q, want %q", tt.shell, tt.configPath, got, tt.want)
+				t.Fatalf(
+					"legacySetupLine(%v, %q) = %q, want %q",
+					tt.shell,
+					tt.configPath,
+					got,
+					tt.want,
+				)
 			}
 		})
 	}
 }
 
 func TestInitScript(t *testing.T) {
-	for _, s := range []Shell{Zsh, Bash, Fish, PowerShell, Pwsh} {
+	for _, s := range []Shell{ShellZsh, ShellBash, ShellFish, ShellPowerShell, ShellPwsh} {
 		script, err := InitScript(s, InitOptions{})
 		if err != nil {
 			t.Errorf("InitScript(%v) error: %v", s, err)
@@ -763,7 +781,7 @@ func testInitScriptGuardsBash(t *testing.T) {
 	capturePath := filepath.Join(tempDir, "capture.log")
 	rcPath := filepath.Join(tempDir, "bashrc")
 
-	initScript, err := InitScript(Bash, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellBash, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Bash) error: %v", err)
 	}
@@ -804,7 +822,7 @@ func testInitScriptGuardsZsh(t *testing.T) {
 	capturePath := filepath.Join(tempDir, "capture.log")
 	rcPath := filepath.Join(tempDir, ".zshrc")
 
-	initScript, err := InitScript(Zsh, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellZsh, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Zsh) error: %v", err)
 	}
@@ -851,7 +869,7 @@ func testInitScriptGuardsFish(t *testing.T) {
 	capturePath := filepath.Join(tempDir, "capture.log")
 	initPath := filepath.Join(tempDir, "init.fish")
 
-	initScript, err := InitScript(Fish, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellFish, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Fish) error: %v", err)
 	}
@@ -895,7 +913,7 @@ func testInitScriptGuardsPowerShell(t *testing.T) {
 
 	tempDir := t.TempDir()
 
-	initScript, err := InitScript(PowerShell, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellPowerShell, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -943,7 +961,7 @@ func runZshSession(t *testing.T, rc string, input string, records int) zshSessio
 		t.Fatal(err)
 	}
 
-	initScript, err := InitScript(Zsh, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellZsh, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Zsh) error: %v", err)
 	}
@@ -1061,8 +1079,13 @@ func TestZshInitScriptRecordsShellMeasuredDuration(t *testing.T) {
 		t.Fatalf("start = %d, want within [%d, %d]", start, before, after)
 	}
 
-	if duration := capturedInt(t, record, "--duration"); duration < 300 || duration > after-start {
-		t.Fatalf("duration = %d, want between 300 and %d", duration, after-start)
+	if durationMS := capturedInt(
+		t,
+		record,
+		"--duration",
+	); durationMS < 300 ||
+		durationMS > after-start {
+		t.Fatalf("duration = %d, want between 300 and %d", durationMS, after-start)
 	}
 }
 
@@ -1096,7 +1119,7 @@ func TestZshInitScriptSyntax(t *testing.T) {
 		{BinPath: "zgod", DisableAutosuggest: true},
 		{BinPath: "zgod", DisableUpArrow: true, DisableAutosuggest: true},
 	} {
-		script, err := InitScript(Zsh, opts)
+		script, err := InitScript(ShellZsh, opts)
 		if err != nil {
 			t.Fatalf("InitScript(Zsh, %+v) error: %v", opts, err)
 		}
@@ -1115,7 +1138,7 @@ func TestZshTimeHelperHandlesLocaleDecimalSeparators(t *testing.T) {
 		t.Skip("zsh not available")
 	}
 
-	script, err := InitScript(Zsh, InitOptions{BinPath: "zgod"})
+	script, err := InitScript(ShellZsh, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Zsh) error: %v", err)
 	}
@@ -1384,7 +1407,7 @@ func startZshPTY(t *testing.T, opts zshPTYOptions) *zshPTY {
 
 	opts.init.BinPath = bin
 
-	initScript, err := InitScript(Zsh, opts.init)
+	initScript, err := InitScript(ShellZsh, opts.init)
 	if err != nil {
 		t.Fatalf("InitScript(Zsh) error: %v", err)
 	}
@@ -2811,7 +2834,7 @@ func runFishRecording(t *testing.T, opts fishRunOptions, records int) []captured
 		t.Fatal(err)
 	}
 
-	initScript, err := InitScript(Fish, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellFish, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(Fish) error: %v", err)
 	}
@@ -2952,7 +2975,7 @@ emit fish_postexec two
 
 func TestInitScriptWithConfig(t *testing.T) {
 	opts := InitOptions{ConfigPath: "/custom/config.toml"}
-	for _, s := range []Shell{Zsh, Bash, Fish, PowerShell, Pwsh} {
+	for _, s := range []Shell{ShellZsh, ShellBash, ShellFish, ShellPowerShell, ShellPwsh} {
 		script, err := InitScript(s, opts)
 		if err != nil {
 			t.Errorf("InitScript(%v) error: %v", s, err)
@@ -2978,25 +3001,25 @@ func TestInitScriptEscapesConfigPath(t *testing.T) {
 	}{
 		{
 			name:       "bash",
-			shell:      Bash,
+			shell:      ShellBash,
 			configPath: `/tmp/o'hare$cfg`,
 			want:       `export ZGOD_CONFIG='/tmp/o'\''hare$cfg'`,
 		},
 		{
 			name:       "zsh",
-			shell:      Zsh,
+			shell:      ShellZsh,
 			configPath: `/tmp/o'hare$cfg`,
 			want:       `export ZGOD_CONFIG='/tmp/o'\''hare$cfg'`,
 		},
 		{
 			name:       "fish",
-			shell:      Fish,
+			shell:      ShellFish,
 			configPath: `/tmp/$HOME"cfg`,
 			want:       `set -gx ZGOD_CONFIG "/tmp/\$HOME\"cfg"`,
 		},
 		{
 			name:       shellNamePowerShell,
-			shell:      PowerShell,
+			shell:      ShellPowerShell,
 			configPath: `C:\tmp\o'hare`,
 			want:       `$env:ZGOD_CONFIG = 'C:\tmp\o''hare'`,
 		},
@@ -3032,7 +3055,7 @@ func runPowerShellRecording(t *testing.T, body string, records int) ([]capturedR
 		t.Fatal(err)
 	}
 
-	initScript, err := InitScript(PowerShell, InitOptions{BinPath: "zgod"})
+	initScript, err := InitScript(ShellPowerShell, InitOptions{BinPath: "zgod"})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -3132,13 +3155,13 @@ __zgod_postexec
 		t.Fatalf("start = %d, want within [%d, %d]", start, before, after)
 	}
 
-	if duration := capturedInt(
+	if durationMS := capturedInt(
 		t,
 		records[0],
 		"--duration",
-	); duration < 300 ||
-		duration > after-start {
-		t.Fatalf("duration = %d, want between 300 and %d", duration, after-start)
+	); durationMS < 300 ||
+		durationMS > after-start {
+		t.Fatalf("duration = %d, want between 300 and %d", durationMS, after-start)
 	}
 }
 
@@ -3270,7 +3293,7 @@ try { __zgod_search } catch { Write-Output "caught: $($_.Exception.Message)" }
 }
 
 func TestPowerShellInitScriptDoesNotCreateJobsPerCommand(t *testing.T) {
-	script, err := InitScript(PowerShell, InitOptions{})
+	script, err := InitScript(ShellPowerShell, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -3295,7 +3318,7 @@ func TestPowerShellInitScriptDoesNotCreateJobsPerCommand(t *testing.T) {
 // Windows PowerShell 5.1 runs on .NET Framework, which lacks these .NET Core APIs; pwsh tests
 // cannot catch them.
 func TestPowerShellInitScriptAvoidsAPIsMissingFromWindowsPowerShell(t *testing.T) {
-	script, err := InitScript(PowerShell, InitOptions{})
+	script, err := InitScript(ShellPowerShell, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -3312,7 +3335,7 @@ func TestPowerShellInitScriptChecksPSReadLineBeforeHandlers(t *testing.T) {
 		t.Skip("powershell not available")
 	}
 
-	initScript, err := InitScript(PowerShell, InitOptions{})
+	initScript, err := InitScript(ShellPowerShell, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -3332,7 +3355,7 @@ Write-Output "sourced successfully"
 }
 
 func TestPowerShellInitScriptPreservesPostCommandLookupAction(t *testing.T) {
-	script, err := InitScript(PowerShell, InitOptions{})
+	script, err := InitScript(ShellPowerShell, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(PowerShell) error: %v", err)
 	}
@@ -3361,25 +3384,25 @@ if ($called) {
 	}
 }
 
-func TestConfigFilePathFishUsesConfD(t *testing.T) {
+func TestProfilePathFishUsesConfD(t *testing.T) {
 	home := t.TempDir()
 	setTestHome(t, home)
 
-	got, err := ConfigFilePath(Fish)
+	got, err := ProfilePath(ShellFish)
 	if err != nil {
-		t.Fatalf("ConfigFilePath(Fish) error: %v", err)
+		t.Fatalf("ProfilePath(ShellFish) error: %v", err)
 	}
 
 	want := filepath.Join(home, ".config", "fish", "conf.d", "zgod.fish")
 	if got != want {
-		t.Fatalf("ConfigFilePath(Fish) = %q, want %q", got, want)
+		t.Fatalf("ProfilePath(ShellFish) = %q, want %q", got, want)
 	}
 }
 
 func TestPowerShellProfilePathDistinguishesWindowsShells(t *testing.T) {
 	home := filepath.Join("C:", "Users", "me")
 
-	classic := powerShellProfilePathForHome(home, PowerShell, "windows")
+	classic := powerShellProfilePathForHome(home, ShellPowerShell, "windows")
 	if !strings.Contains(
 		classic,
 		filepath.Join("Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1"),
@@ -3387,7 +3410,7 @@ func TestPowerShellProfilePathDistinguishesWindowsShells(t *testing.T) {
 		t.Fatalf("classic PowerShell profile path = %q, want WindowsPowerShell profile", classic)
 	}
 
-	modern := powerShellProfilePathForHome(home, Pwsh, "windows")
+	modern := powerShellProfilePathForHome(home, ShellPwsh, "windows")
 	if !strings.Contains(
 		modern,
 		filepath.Join("Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1"),
@@ -3402,7 +3425,7 @@ func TestInstallFishWritesToConfD(t *testing.T) {
 	binPath := filepath.Join(home, "bin", "zgod")
 	t.Setenv("ZGOD_BIN", binPath)
 
-	if err := Install(Fish, ""); err != nil {
+	if err := Install(ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) error: %v", err)
 	}
 
@@ -3413,7 +3436,7 @@ func TestInstallFishWritesToConfD(t *testing.T) {
 		t.Fatalf("ReadFile(%q) error: %v", configPath, err)
 	}
 
-	want := "# zgod shell integration\n" + setupLineWithBin(Fish, "", binPath) + "\n"
+	want := "# zgod shell integration\n" + setupLine(ShellFish, "", binPath) + "\n"
 	if string(content) != want {
 		t.Fatalf("installed config = %q, want %q", string(content), want)
 	}
@@ -3433,12 +3456,12 @@ func TestInstallFishDetectsLegacyConfigFishInstall(t *testing.T) {
 		t.Fatalf("MkdirAll(%q) error: %v", filepath.Dir(legacyPath), err)
 	}
 
-	legacyContent := "# zgod shell integration\n" + setupLine(Fish, "") + "\n"
+	legacyContent := "# zgod shell integration\n" + legacySetupLine(ShellFish, "") + "\n"
 	if err := os.WriteFile(legacyPath, []byte(legacyContent), 0o644); err != nil {
 		t.Fatalf("WriteFile(%q) error: %v", legacyPath, err)
 	}
 
-	err := Install(Fish, "")
+	err := Install(ShellFish, "")
 	if !errors.Is(err, errAlreadyInstalled) {
 		t.Fatalf("Install(Fish) error = %v, want errAlreadyInstalled", err)
 	}
@@ -3470,14 +3493,14 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 	oldBin := filepath.Join(t.TempDir(), "zgod-old")
 	t.Setenv("ZGOD_BIN", oldBin)
 
-	if err := Install(Bash, "rel/old.toml"); err != nil {
+	if err := Install(ShellBash, "rel/old.toml"); err != nil {
 		t.Fatalf("first Install error: %v", err)
 	}
 
 	absOldCfg := filepath.Join(work, "rel", "old.toml")
 
 	firstContent := mustReadFile(t, rcPath)
-	if !strings.Contains(string(firstContent), setupLineWithBin(Bash, absOldCfg, oldBin)) {
+	if !strings.Contains(string(firstContent), setupLine(ShellBash, absOldCfg, oldBin)) {
 		t.Fatalf(
 			"first install did not resolve relative config path %q:\n%s",
 			absOldCfg,
@@ -3497,7 +3520,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 	newCfg := filepath.Join(t.TempDir(), "new.toml")
 	t.Setenv("ZGOD_BIN", newBin)
 
-	if err := Install(Bash, newCfg); err != nil {
+	if err := Install(ShellBash, newCfg); err != nil {
 		t.Fatalf("second Install error: %v", err)
 	}
 
@@ -3510,7 +3533,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 		t.Fatalf("stale bin or config remained in rc:\n%s", content)
 	}
 
-	wantSetup := setupLineWithBin(Bash, newCfg, newBin)
+	wantSetup := setupLine(ShellBash, newCfg, newBin)
 	if !strings.Contains(content, wantSetup) {
 		t.Fatalf("updated setup line %q missing from rc:\n%s", wantSetup, content)
 	}
@@ -3531,12 +3554,12 @@ func TestInstallZshUsesZDOTDIR(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "zgod")
 	t.Setenv("ZGOD_BIN", bin)
 
-	if err := Install(Zsh, ""); err != nil {
+	if err := Install(ShellZsh, ""); err != nil {
 		t.Fatalf("Install(Zsh) error: %v", err)
 	}
 
 	zshrc := filepath.Join(zdotdir, ".zshrc")
-	if !strings.Contains(string(mustReadFile(t, zshrc)), setupLineWithBin(Zsh, "", bin)) {
+	if !strings.Contains(string(mustReadFile(t, zshrc)), setupLine(ShellZsh, "", bin)) {
 		t.Fatalf("%q missing zsh setup line", zshrc)
 	}
 
@@ -3555,23 +3578,23 @@ func TestInstallFishUsesXDGConfigHomeAndIgnoresRelative(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "zgod")
 	t.Setenv("ZGOD_BIN", bin)
 
-	if err := Install(Fish, ""); err != nil {
+	if err := Install(ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) error: %v", err)
 	}
 
 	xdgFish := filepath.Join(xdgDir, "fish", "conf.d", "zgod.fish")
-	if !strings.Contains(string(mustReadFile(t, xdgFish)), setupLineWithBin(Fish, "", bin)) {
+	if !strings.Contains(string(mustReadFile(t, xdgFish)), setupLine(ShellFish, "", bin)) {
 		t.Fatalf("%q missing fish setup line", xdgFish)
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", "relative/xdg")
 
-	if err := Install(Fish, ""); err != nil {
+	if err := Install(ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) with relative XDG error: %v", err)
 	}
 
 	homeFish := filepath.Join(home, ".config", "fish", "conf.d", "zgod.fish")
-	if !strings.Contains(string(mustReadFile(t, homeFish)), setupLineWithBin(Fish, "", bin)) {
+	if !strings.Contains(string(mustReadFile(t, homeFish)), setupLine(ShellFish, "", bin)) {
 		t.Fatalf("%q missing fish setup line", homeFish)
 	}
 }
@@ -3829,8 +3852,8 @@ func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
 			return
 		}
 
-		if duration, _ := strconv.Atoi(result.records[0].duration); duration < 300 ||
-			duration >= 1000 {
+		if durationMS, _ := strconv.Atoi(result.records[0].duration); durationMS < 300 ||
+			durationMS >= 1000 {
 			t.Fatalf("duration = %sms, want the 300ms the command ran", result.records[0].duration)
 		}
 	})
@@ -3914,13 +3937,13 @@ func TestBashInitScriptRecordsDurationAndExitCode(t *testing.T) {
 
 	record := result.records[0]
 
-	duration, err := strconv.ParseInt(record.duration, 10, 64)
+	durationMS, err := strconv.ParseInt(record.duration, 10, 64)
 	if err != nil {
 		t.Fatalf("duration = %q, want milliseconds: %v", record.duration, err)
 	}
 
-	if duration < 300 || duration > 3000 {
-		t.Fatalf("duration = %dms, want the 300ms the command ran", duration)
+	if durationMS < 300 || durationMS > 3000 {
+		t.Fatalf("duration = %dms, want the 300ms the command ran", durationMS)
 	}
 
 	if record.exitCode != "1" {
@@ -4114,7 +4137,7 @@ func TestBashInitScriptExtractsModifiedHistoryLine(t *testing.T) {
 		t.Skip("bash not available")
 	}
 
-	initScript, err := InitScript(Bash, InitOptions{})
+	initScript, err := InitScript(ShellBash, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(Bash) error: %v", err)
 	}
@@ -4328,7 +4351,7 @@ func runBashInitScriptCommandCaptures(t *testing.T, opts bashCaptureOptions) []s
 func runBashInitScript(t *testing.T, opts bashCaptureOptions) bashRunResult {
 	t.Helper()
 
-	initScript, err := InitScript(Bash, InitOptions{})
+	initScript, err := InitScript(ShellBash, InitOptions{})
 	if err != nil {
 		t.Fatalf("InitScript(Bash) error: %v", err)
 	}

@@ -208,10 +208,10 @@ var schemaMigrations = [...]struct {
 }
 
 var (
-	errHistoryTableMissing    = errors.New("history table is missing")
-	errHistoryColumnsMissing  = errors.New("history table is missing required columns")
-	errUnsupportedSchema      = errors.New("unsupported schema version")
-	requiredHistoryColumnsSet = map[string]bool{
+	errHistoryTableMissing   = errors.New("history table is missing")
+	errHistoryColumnsMissing = errors.New("history table is missing required columns")
+	errUnsupportedSchema     = errors.New("unsupported schema version")
+	requiredHistoryColumns   = map[string]bool{
 		"id":         true,
 		"ts_ms":      true,
 		"duration":   true,
@@ -272,8 +272,8 @@ func validateHistorySchema(ctx context.Context, db rowQueryer) error {
 		return errHistoryTableMissing
 	}
 
-	missing := make([]string, 0, len(requiredHistoryColumnsSet))
-	for col := range requiredHistoryColumnsSet {
+	missing := make([]string, 0, len(requiredHistoryColumns))
+	for col := range requiredHistoryColumns {
 		if !present[col] {
 			missing = append(missing, col)
 		}

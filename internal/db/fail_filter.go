@@ -1,6 +1,7 @@
 package db
 
 const (
+	// FailFilterInclude is the default fail-filter mode.
 	FailFilterInclude FailFilterMode = iota
 	FailFilterExclude
 	FailFilterOnly

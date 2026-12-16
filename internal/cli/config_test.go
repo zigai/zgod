@@ -247,7 +247,7 @@ func TestEditorArgumentRoundTripProperty(t *testing.T) {
 			words[index] = `"` + escaping.Replace(words[index]) + `"`
 		}
 
-		if err := openEditor(strings.Join(words, " "), path); err != nil {
+		if err := runEditor(strings.Join(words, " "), path); err != nil {
 			check.Fatal(err)
 		}
 

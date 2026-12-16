@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func openSuggestTestRepo(t *testing.T) *HistoryRepo {
+func openSuggestTestStore(t *testing.T) *HistoryStore {
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "history.db")
@@ -21,10 +21,10 @@ func openSuggestTestRepo(t *testing.T) *HistoryRepo {
 
 	t.Cleanup(func() { _ = database.Close() })
 
-	return NewHistoryRepo(database)
+	return NewHistoryStore(database)
 }
 
-func insertSuggestFixture(t *testing.T, repo *HistoryRepo, entries []HistoryEntry) {
+func insertSuggestFixture(t *testing.T, repo *HistoryStore, entries []HistoryEntry) {
 	t.Helper()
 
 	for _, entry := range entries {
@@ -34,8 +34,8 @@ func insertSuggestFixture(t *testing.T, repo *HistoryRepo, entries []HistoryEntr
 	}
 }
 
-func TestHistoryRepoSuggestTierOrderingAndDeduplication(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestTierOrderingAndDeduplication(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{
 			TimestampMS: 100,
@@ -103,8 +103,8 @@ func TestHistoryRepoSuggestTierOrderingAndDeduplication(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestIncludeLastFailAndPrefixRules(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestIncludeLastFailAndPrefixRules(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{
 			TimestampMS: 100,
@@ -166,8 +166,8 @@ func TestHistoryRepoSuggestIncludeLastFailAndPrefixRules(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestFiltersSkipExactMultilineMaxLengthAndExcludeGlobal(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestFiltersSkipExactMultilineMaxLengthAndExcludeGlobal(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: "cd /local", Directory: "/here", SessionID: "s1"},
 		{
@@ -235,8 +235,8 @@ func TestHistoryRepoSuggestFiltersSkipExactMultilineMaxLengthAndExcludeGlobal(t 
 	}
 }
 
-func TestHistoryRepoSuggestPrefixMatchingNoCommand(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestPrefixMatchingNoCommand(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: "make build", Directory: "/repo/pkg"},
 		{TimestampMS: 200, ExitCode: 1, Command: "make build", Directory: "/repo/pkg"},
@@ -286,8 +286,8 @@ func TestHistoryRepoSuggestPrefixMatchingNoCommand(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestWithoutLatestCommandUsesHistoryTiers(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestWithoutLatestCommandUsesHistoryTiers(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: "make build", Directory: "/repo"},
 	})
@@ -317,8 +317,8 @@ func TestHistoryRepoSuggestWithoutLatestCommandUsesHistoryTiers(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestGlobalFallbackWithoutLatestCommand(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestGlobalFallbackWithoutLatestCommand(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: "echo legacy", Directory: "/other"},
 		{TimestampMS: 200, ExitCode: 0, Command: "echo newer", Directory: "/elsewhere"},
@@ -352,8 +352,8 @@ func TestHistoryRepoSuggestGlobalFallbackWithoutLatestCommand(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestMaxLengthCountsRunes(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestMaxLengthCountsRunes(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	cmd := "echo αβγδεζηθικλμ" // 17 runes, 29 bytes
 	insertSuggestFixture(t, repo, []HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: cmd, Directory: "/dir"},
@@ -380,8 +380,8 @@ func TestHistoryRepoSuggestMaxLengthCountsRunes(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestKeepsPreviouslySuccessfulCommandAfterFailure(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestKeepsPreviouslySuccessfulCommandAfterFailure(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	now := int64(1_797_000_000_000)
 
 	insertSuggestFixture(t, repo, []HistoryEntry{
@@ -451,8 +451,8 @@ func TestHistoryRepoSuggestKeepsPreviouslySuccessfulCommandAfterFailure(t *testi
 	}
 }
 
-func TestHistoryRepoSuggestFrecencyBeatsStaleOneOff(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestFrecencyBeatsStaleOneOff(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	now := int64(1_797_000_000_000)
 	dayMS := int64(24 * time.Hour / time.Millisecond)
 
@@ -522,8 +522,8 @@ func TestHistoryRepoSuggestFrecencyBeatsStaleOneOff(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestTransitionBoostsFollowUpCommand(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestTransitionBoostsFollowUpCommand(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	now := int64(1_797_000_000_000)
 
 	entries := make([]HistoryEntry, 0, 18)
@@ -581,8 +581,8 @@ func TestHistoryRepoSuggestTransitionBoostsFollowUpCommand(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoSuggestExcludesRepoCDAndMissingCDTargets(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreSuggestExcludesRepoCDAndMissingCDTargets(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	root := t.TempDir()
 	existing := filepath.Join(root, "existing")
 	sub := filepath.Join(root, "sub")
@@ -631,8 +631,8 @@ func TestHistoryRepoSuggestExcludesRepoCDAndMissingCDTargets(t *testing.T) {
 	}
 }
 
-func TestHistoryRepoNormalizesMicrosecondTimestamps(t *testing.T) {
-	repo := openSuggestTestRepo(t)
+func TestHistoryStoreNormalizesMicrosecondTimestamps(t *testing.T) {
+	repo := openSuggestTestStore(t)
 	micros := int64(1_769_549_619_311_147)
 
 	if _, err := repo.Insert(HistoryEntry{

@@ -40,11 +40,11 @@ type suggestServer struct {
 	dbFile os.FileInfo
 
 	//exhaustruct:optional
-	rootCWD string
+	cachedRepoCWD string
 	//exhaustruct:optional
-	rootCWDInfo os.FileInfo
+	cachedRepoCWDInfo os.FileInfo
 	//exhaustruct:optional
-	root string
+	cachedRepoRoot string
 }
 
 type suggestRequest struct {
@@ -152,8 +152,8 @@ func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, 
 			return suggestRequest{}, false, fmt.Errorf("reading suggest request: %w", err)
 		}
 
-		header := string(line[:len(line)-1])
-		switch header {
+		headerLine := string(line[:len(line)-1])
+		switch headerLine {
 		case "":
 			continue
 		case "Q":
@@ -161,12 +161,12 @@ func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, 
 		}
 
 		// Without a valid header the payload length is unknown, so the stream cannot resync.
-		hdr, err := parseSuggestRequestHeader(header)
+		header, err := parseSuggestRequestHeader(headerLine)
 		if err != nil {
 			return suggestRequest{}, false, err
 		}
 
-		totalBytes := hdr.cwdBytes + hdr.prefixBytes + hdr.sessionBytes + hdr.prevBytes
+		totalBytes := header.cwdBytes + header.prefixBytes + header.sessionBytes + header.prevBytes
 
 		*payload = slices.Grow((*payload)[:0], totalBytes)[:totalBytes]
 		if _, err = io.ReadFull(reader, *payload); err != nil {
@@ -179,21 +179,21 @@ func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, 
 		}
 
 		pos := 0
-		cwd := string((*payload)[pos : pos+hdr.cwdBytes])
-		pos += hdr.cwdBytes
-		prefix := string((*payload)[pos : pos+hdr.prefixBytes])
-		pos += hdr.prefixBytes
-		sessionID := string((*payload)[pos : pos+hdr.sessionBytes])
-		pos += hdr.sessionBytes
-		prevCommand := string((*payload)[pos : pos+hdr.prevBytes])
+		cwd := string((*payload)[pos : pos+header.cwdBytes])
+		pos += header.cwdBytes
+		prefix := string((*payload)[pos : pos+header.prefixBytes])
+		pos += header.prefixBytes
+		sessionID := string((*payload)[pos : pos+header.sessionBytes])
+		pos += header.sessionBytes
+		prevCommand := string((*payload)[pos : pos+header.prevBytes])
 
 		return suggestRequest{
-			seq:         hdr.seq,
+			seq:         header.seq,
 			cwd:         cwd,
 			prefix:      prefix,
 			sessionID:   sessionID,
 			prevCommand: prevCommand,
-			index:       hdr.index,
+			index:       header.index,
 		}, true, nil
 	}
 }
@@ -221,11 +221,11 @@ func parseSuggestRequestHeader(header string) (suggestRequestHeader, error) {
 		)
 	}
 
-	cwdBytes, cwdErr := parseBoundedByteLen(fields[2], maxCommandBytes)
-	prefixBytes, prefixErr := parseBoundedByteLen(fields[3], maxCommandBytes)
-	sessionBytes, sessionErr := parseBoundedByteLen(fields[4], maxCommandBytes)
-	prevBytes, prevErr := parseBoundedByteLen(fields[5], maxCommandBytes)
-	index, indexErr := parseBoundedByteLen(fields[6], maxServeSuggestionIndex)
+	cwdBytes, cwdErr := parseBoundedInt(fields[2], maxCommandBytes)
+	prefixBytes, prefixErr := parseBoundedInt(fields[3], maxCommandBytes)
+	sessionBytes, sessionErr := parseBoundedInt(fields[4], maxCommandBytes)
+	prevBytes, prevErr := parseBoundedInt(fields[5], maxCommandBytes)
+	index, indexErr := parseBoundedInt(fields[6], maxServeSuggestionIndex)
 
 	if cwdErr != nil || prefixErr != nil || sessionErr != nil || prevErr != nil || indexErr != nil {
 		return suggestRequestHeader{}, fmt.Errorf(
@@ -245,9 +245,9 @@ func parseSuggestRequestHeader(header string) (suggestRequestHeader, error) {
 	}, nil
 }
 
-func parseBoundedByteLen(raw string, maxVal int) (int, error) {
+func parseBoundedInt(raw string, maxValue int) (int, error) {
 	value, err := strconv.Atoi(raw)
-	if err != nil || value < 0 || value > maxVal {
+	if err != nil || value < 0 || value > maxValue {
 		return 0, errMalformedSuggestRequest
 	}
 
@@ -292,7 +292,7 @@ func (s *suggestServer) query(ctx context.Context, opts db.SuggestOptions) ([]st
 		return nil, err
 	}
 
-	results, err := db.NewHistoryRepo(database).Suggest(ctx, opts)
+	results, err := db.NewHistoryStore(database).Suggest(ctx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("suggesting history: %w", err)
 	}
@@ -345,30 +345,31 @@ func (s *suggestServer) repoRoot(cwd string) string {
 
 	info, err := os.Stat(cwd)
 	if err != nil {
-		s.rootCWDInfo = nil
-		return findGitRoot(cwd)
+		s.cachedRepoCWDInfo = nil
+		return gitRoot(cwd)
 	}
 
 	// Creating .git in cwd changes its modification time, and removing the found root's .git
 	// is checked directly, so typing in one directory repeats neither lookup walk.
-	if s.rootCWDInfo != nil && cwd == s.rootCWD && os.SameFile(info, s.rootCWDInfo) &&
-		info.ModTime().Equal(s.rootCWDInfo.ModTime()) && s.rootStillExists() {
-		return s.root
+	if s.cachedRepoCWDInfo != nil && cwd == s.cachedRepoCWD &&
+		os.SameFile(info, s.cachedRepoCWDInfo) &&
+		info.ModTime().Equal(s.cachedRepoCWDInfo.ModTime()) && s.cachedRepoRootExists() {
+		return s.cachedRepoRoot
 	}
 
-	s.rootCWD = cwd
-	s.rootCWDInfo = info
-	s.root = findGitRoot(cwd)
+	s.cachedRepoCWD = cwd
+	s.cachedRepoCWDInfo = info
+	s.cachedRepoRoot = gitRoot(cwd)
 
-	return s.root
+	return s.cachedRepoRoot
 }
 
-func (s *suggestServer) rootStillExists() bool {
-	if s.root == "" {
+func (s *suggestServer) cachedRepoRootExists() bool {
+	if s.cachedRepoRoot == "" {
 		return false
 	}
 
-	_, err := os.Stat(filepath.Join(s.root, ".git"))
+	_, err := os.Stat(filepath.Join(s.cachedRepoRoot, ".git"))
 
 	return err == nil
 }

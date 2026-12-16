@@ -43,9 +43,9 @@ func TestOpenSearchDatabaseReadsExistingDatabase(t *testing.T) {
 		t.Fatalf("db.Open() error: %v", err)
 	}
 
-	repo := db.NewHistoryRepo(database)
-	if _, err = repo.Insert(db.HistoryEntry{TimestampMS: 1000, Command: "echo ok"}); err != nil {
-		t.Fatalf("repo.Insert() error: %v", err)
+	store := db.NewHistoryStore(database)
+	if _, err = store.Insert(db.HistoryEntry{TimestampMS: 1000, Command: "echo ok"}); err != nil {
+		t.Fatalf("store.Insert() error: %v", err)
 	}
 
 	if err = database.Close(); err != nil {
@@ -59,7 +59,9 @@ func TestOpenSearchDatabaseReadsExistingDatabase(t *testing.T) {
 
 	defer func() { _ = searchDB.Close() }()
 
-	entries, err := db.NewHistoryRepo(searchDB).FetchCandidates(10, false, db.FailFilterInclude)
+	entries, err := db.NewHistoryStore(searchDB).FetchCandidates(
+		db.CandidateOptions{Limit: 10, Dedupe: false, FailFilter: db.FailFilterInclude},
+	)
 	if err != nil {
 		t.Fatalf("FetchCandidates() error: %v", err)
 	}
@@ -153,13 +155,13 @@ func TestDrainPendingRecordsForSearchFlushesQueuedRecords(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	entries, err := db.NewHistoryRepo(database).ListAll()
+	entries, err := db.NewHistoryStore(database).List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {
-		t.Fatalf("ListAll() returned %d entries, want 1", len(entries))
+		t.Fatalf("List() returned %d entries, want 1", len(entries))
 	}
 
 	got := entries[0]
@@ -178,7 +180,7 @@ func TestOpenSearchDatabaseCreatesMissingDatabaseUnderWriteLock(t *testing.T) {
 
 	dbPath := filepath.Join(t.TempDir(), "history.db")
 
-	err := db.WithDatabaseWriteLock(context.Background(), dbPath, func() error {
+	err := db.WithWriteLock(context.Background(), dbPath, func() error {
 		database, err := openSearchDatabase(dbPath)
 		if err == nil {
 			_ = database.Close()
@@ -186,7 +188,7 @@ func TestOpenSearchDatabaseCreatesMissingDatabaseUnderWriteLock(t *testing.T) {
 
 		return err
 	})
-	if !errors.Is(err, db.ErrDatabaseWriteLockTimeout) {
+	if !errors.Is(err, db.ErrWriteLockTimeout) {
 		t.Fatalf("openSearchDatabase() under a held write lock error = %v, want lock timeout", err)
 	}
 

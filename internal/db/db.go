@@ -70,11 +70,7 @@ func Open(dbPath string) (*sql.DB, error) {
 	return db, nil
 }
 
-func OpenReadOnly(dbPath string) (*sql.DB, error) {
-	return OpenReadOnlyContext(context.Background(), dbPath)
-}
-
-func OpenReadOnlyContext(ctx context.Context, dbPath string) (*sql.DB, error) {
+func OpenReadOnly(ctx context.Context, dbPath string) (*sql.DB, error) {
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

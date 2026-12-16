@@ -242,7 +242,7 @@ func TestHandleToggleFailsCyclesFailFilterModesAndReloadsEntries(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	entries := []db.HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 0, Command: "echo ok one"},
 		{TimestampMS: 2000, ExitCode: 1, Command: "echo fail"},
@@ -250,13 +250,13 @@ func TestHandleToggleFailsCyclesFailFilterModesAndReloadsEntries(t *testing.T) {
 	}
 
 	for _, entry := range entries {
-		if _, err = repo.Insert(entry); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", entry.Command, err)
+		if _, err = store.Insert(entry); err != nil {
+			t.Fatalf("store.Insert(%q) error: %v", entry.Command, err)
 		}
 	}
 
 	cfg := config.Default()
-	m := NewModel(cfg, repo, "", "", 10, false, "")
+	m := NewModel(cfg, store, ModelOptions{Height: 10})
 	m.loadEntries()
 
 	if got, want := m.failFilter, db.FailFilterInclude; got != want {
@@ -358,22 +358,22 @@ func TestNewModelUsesConfiguredDefaultFailFilter(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	entries := []db.HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 0, Command: "echo ok"},
 		{TimestampMS: 2000, ExitCode: 1, Command: "echo fail"},
 	}
 
 	for _, entry := range entries {
-		if _, err = repo.Insert(entry); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", entry.Command, err)
+		if _, err = store.Insert(entry); err != nil {
+			t.Fatalf("store.Insert(%q) error: %v", entry.Command, err)
 		}
 	}
 
 	cfg := config.Default()
 	cfg.Display.DefaultFailFilter = "exclude"
 
-	m := NewModel(cfg, repo, "", "", 10, false, "")
+	m := NewModel(cfg, store, ModelOptions{Height: 10})
 	m.loadEntries()
 
 	if got, want := m.failFilter, db.FailFilterExclude; got != want {
@@ -401,20 +401,20 @@ func TestNewModelAppliesCWDFilterBeforeDedupe(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	entries := []db.HistoryEntry{
 		{TimestampMS: 1000, Command: "repeat", Directory: "/repo"},
 		{TimestampMS: 2000, Command: "repeat", Directory: "/elsewhere"},
 	}
 
 	for _, entry := range entries {
-		if _, err = repo.Insert(entry); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", entry.Command, err)
+		if _, err = store.Insert(entry); err != nil {
+			t.Fatalf("store.Insert(%q) error: %v", entry.Command, err)
 		}
 	}
 
 	cfg := config.Default()
-	m := NewModel(cfg, repo, "/repo", "", 10, true, "")
+	m := NewModel(cfg, store, ModelOptions{CWD: "/repo", Height: 10, CWDMode: true})
 	m.loadEntries()
 
 	if got, want := len(m.allEntries), 1; got != want {
@@ -436,7 +436,7 @@ func TestNewModelSearchesBeyondTenThousandEntries(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 
 	tx, err := database.Begin()
 	if err != nil {
@@ -473,16 +473,16 @@ func TestNewModelSearchesBeyondTenThousandEntries(t *testing.T) {
 	}
 
 	for i := range 10000 {
-		cmdStr := fmt.Sprintf("filler command %d", i)
+		command := fmt.Sprintf("filler command %d", i)
 		ts := int64(i + 2)
 
-		res, err = stmtHist.Exec(ts, cmdStr)
+		res, err = stmtHist.Exec(ts, command)
 		if err != nil {
 			t.Fatalf("insert filler error: %v", err)
 		}
 
 		id, _ = res.LastInsertId()
-		if _, err = stmtLatest.Exec(cmdStr, id, ts); err != nil {
+		if _, err = stmtLatest.Exec(command, id, ts); err != nil {
 			t.Fatalf("insert filler latest error: %v", err)
 		}
 	}
@@ -492,7 +492,7 @@ func TestNewModelSearchesBeyondTenThousandEntries(t *testing.T) {
 	}
 
 	cfg := config.Default()
-	m := NewModel(cfg, repo, "", "", 10, false, "target")
+	m := NewModel(cfg, store, ModelOptions{Height: 10, InitialQuery: "target"})
 
 	cmd := m.loadEntriesCmd(m.startupLimit(), false, m.historyLoadGen)
 	next := runHistoryLoadCmd(t, m, cmd)
@@ -544,19 +544,19 @@ func TestHistoryLoadsInLimitedBatchThenFullSet(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for i, command := range []string{"old target", "middle command", "new command"} {
-		if _, err = repo.Insert(
+		if _, err = store.Insert(
 			db.HistoryEntry{TimestampMS: int64(i + 1), Command: command},
 		); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", command, err)
+			t.Fatalf("store.Insert(%q) error: %v", command, err)
 		}
 	}
 
 	cfg := config.Default()
 	cfg.Display.StartupLimit = 2
 
-	m := NewModel(cfg, repo, "", "", 10, false, "")
+	m := NewModel(cfg, store, ModelOptions{Height: 10})
 	if len(m.allEntries) != 0 {
 		t.Fatalf("len(allEntries) before loading = %d, want 0", len(m.allEntries))
 	}
@@ -603,19 +603,19 @@ func TestInitialQueryDefersFallbackUntilFullHistoryLoads(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for i, command := range []string{"old unique target", "new filler", "newer filler"} {
-		if _, err = repo.Insert(
+		if _, err = store.Insert(
 			db.HistoryEntry{TimestampMS: int64(i + 1), Command: command},
 		); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", command, err)
+			t.Fatalf("store.Insert(%q) error: %v", command, err)
 		}
 	}
 
 	cfg := config.Default()
 	cfg.Display.StartupLimit = 2
 
-	m := NewModel(cfg, repo, "", "", 10, false, "target")
+	m := NewModel(cfg, store, ModelOptions{Height: 10, InitialQuery: "target"})
 	if got, want := m.startupLimit(), 2; got != want {
 		t.Fatalf("startupLimit() = %d, want %d", got, want)
 	}
@@ -672,19 +672,19 @@ func TestLimitedBatchCompletesWhenFewerThanLimitLoaded(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for i, command := range []string{"one", "two", "three"} {
-		if _, err = repo.Insert(
+		if _, err = store.Insert(
 			db.HistoryEntry{TimestampMS: int64(i + 1), Command: command},
 		); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", command, err)
+			t.Fatalf("store.Insert(%q) error: %v", command, err)
 		}
 	}
 
 	cfg := config.Default()
 	cfg.Display.StartupLimit = 10
 
-	m := NewModel(cfg, repo, "", "", 10, false, "")
+	m := NewModel(cfg, store, ModelOptions{Height: 10})
 	cmd := m.loadEntriesCmd(m.startupLimit(), false, m.historyLoadGen)
 	next := runHistoryLoadCmd(t, m, cmd)
 
@@ -863,19 +863,19 @@ func TestProgressiveHistoryPagingIsBoundedAndPreservesSelection(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for i, command := range []string{"cmd one", "cmd two", "cmd three", "cmd four", "cmd five"} {
-		if _, err = repo.Insert(
+		if _, err = store.Insert(
 			db.HistoryEntry{TimestampMS: int64(i + 1), Command: command},
 		); err != nil {
-			t.Fatalf("repo.Insert(%q) error: %v", command, err)
+			t.Fatalf("store.Insert(%q) error: %v", command, err)
 		}
 	}
 
 	cfg := config.Default()
 	cfg.Display.StartupLimit = 2
 
-	m := NewModel(cfg, repo, "", "", 10, false, "")
+	m := NewModel(cfg, store, ModelOptions{Height: 10})
 	next := runHistoryLoadCmd(t, m, m.loadEntriesCmd(m.startupLimit(), false, m.historyLoadGen))
 
 	if got, want := len(m.allEntries), 2; got != want || m.historyComplete {
@@ -915,7 +915,7 @@ func TestProgressiveHistoryPagingIsBoundedAndPreservesSelection(t *testing.T) {
 func TestApplyLoadedEntriesPreservesSelectionWhenEarlierMatchArrives(t *testing.T) {
 	t.Parallel()
 
-	m := NewModel(config.Default(), nil, "", "", 10, false, "deploy")
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10, InitialQuery: "deploy"})
 	firstBatch := []db.HistoryEntry{
 		{ID: 10, TimestampMS: 100, Command: "deploy staging"},
 		{ID: 11, TimestampMS: 90, Command: "deploy prod"},

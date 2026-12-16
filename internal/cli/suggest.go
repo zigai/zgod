@@ -117,7 +117,7 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 
 	defer func() { _ = database.Close() }()
 
-	results, err := db.NewHistoryRepo(database).Suggest(cmd.Context(), suggestOpts)
+	results, err := db.NewHistoryStore(database).Suggest(cmd.Context(), suggestOpts)
 	if err != nil {
 		return fmt.Errorf("suggesting history: %w", err)
 	}
@@ -128,7 +128,7 @@ func runSuggest(cmd *cobra.Command, _ []string) error {
 // openSuggestDatabase skips the history column check that search does: suggest runs on
 // every keystroke, and a missing or malformed history table fails its query loudly.
 func openSuggestDatabase(ctx context.Context, dbPath string) (*sql.DB, error) {
-	database, err := db.OpenReadOnlyContext(ctx, dbPath)
+	database, err := db.OpenReadOnly(ctx, dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("opening suggest database read-only %q: %w", dbPath, err)
 	}
@@ -154,7 +154,7 @@ func buildSuggestRequest(cmd *cobra.Command) (string, db.SuggestOptions, error) 
 
 	repoRoot := flagString(cmd, "repo-root")
 	if repoRoot == "" && cfg.Suggest.UseRepoRoot {
-		repoRoot = findGitRoot(cwd)
+		repoRoot = gitRoot(cwd)
 	}
 
 	limit, _ := cmd.Flags().GetInt("limit")
@@ -234,7 +234,7 @@ func writeSuggestions(cmd *cobra.Command, results []string, nullDelimited bool) 
 	return nil
 }
 
-func findGitRoot(startDir string) string {
+func gitRoot(startDir string) string {
 	if startDir == "" {
 		return ""
 	}

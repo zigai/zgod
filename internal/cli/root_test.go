@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -262,7 +263,7 @@ func TestCLIRejectionHasNoEffectsProperty(t *testing.T) {
 func assertRecordedStdin(check *rapid.T, path string, command string) {
 	check.Helper()
 
-	database, err := db.OpenReadOnly(path)
+	database, err := db.OpenReadOnly(context.Background(), path)
 	if err != nil {
 		check.Fatal(err)
 	}

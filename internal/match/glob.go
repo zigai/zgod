@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	// globDoublestar is the default fallback glob kind.
 	globDoublestar globKind = iota
 	globLiteral
 	globStarSegments
@@ -24,10 +25,10 @@ type compiledGlob struct {
 }
 
 type starSegment struct {
-	prefix string
-	middle []string
-	suffix string
-	star   bool
+	prefix  string
+	middle  []string
+	suffix  string
+	hasStar bool
 }
 
 func (m *GlobMatcher) Match(pattern string, candidates []string) []Match {
@@ -99,14 +100,14 @@ func compileGlob(pattern string) compiledGlob {
 func compileStarSegment(pattern string) starSegment {
 	parts := strings.Split(pattern, "*")
 	if len(parts) == 1 {
-		return starSegment{prefix: pattern, middle: nil, suffix: "", star: false}
+		return starSegment{prefix: pattern, middle: nil, suffix: "", hasStar: false}
 	}
 
 	return starSegment{
-		prefix: parts[0],
-		middle: parts[1 : len(parts)-1],
-		suffix: parts[len(parts)-1],
-		star:   true,
+		prefix:  parts[0],
+		middle:  parts[1 : len(parts)-1],
+		suffix:  parts[len(parts)-1],
+		hasStar: true,
 	}
 }
 
@@ -145,7 +146,7 @@ func (g *compiledGlob) matchSegments(name string) bool {
 }
 
 func (s *starSegment) match(name string) bool {
-	if !s.star {
+	if !s.hasStar {
 		return name == s.prefix
 	}
 

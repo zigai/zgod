@@ -36,7 +36,8 @@ CREATE TEMP TABLE import_stage (
 )
 
 const (
-	importPathExists importPathCheckStatus = iota
+	importPathUnspecified importPathStatus = iota
+	importPathExists
 	importPathMissing
 	importPathError
 )
@@ -55,12 +56,12 @@ type importOptions struct {
 }
 
 type importSummary struct {
-	total              int
-	imported           int
-	skippedFailed      int
-	skippedMissingPath int
-	skippedPathError   int
-	skippedDuplicate   int
+	total               int
+	imported            int
+	skippedFailed       int
+	skippedMissingPaths int
+	skippedPathErrors   int
+	skippedDuplicates   int
 }
 
 type historyEntryStreamer func(context.Context, func(db.HistoryEntry) error) error
@@ -77,10 +78,10 @@ type importStageBuilder struct {
 	result      importStageResult
 }
 
-type importPathCheckStatus int
+type importPathStatus int
 
 type importPathCheckCache struct {
-	commands map[importCommandPathKey]importPathCheckStatus
+	commands map[importCommandPathKey]importPathStatus
 	paths    map[importResolvedPathKey]importPathCheckResult
 }
 
@@ -175,7 +176,7 @@ func runImport(cmd *cobra.Command, args []string) error {
 
 	var summary importSummary
 
-	err = db.WithDatabaseWriteLock(context.Background(), targetPath, func() error {
+	err = db.WithWriteLock(context.Background(), targetPath, func() error {
 		// Queued records must land first so the import's duplicate check sees them;
 		// draining them afterwards would insert rows the import already copied.
 		pendingPaths, err := pendingRecordPaths(targetPath)
@@ -251,7 +252,7 @@ func resolveTargetImportPath(cmd *cobra.Command) (string, error) {
 }
 
 func openImportSourceDatabase(sourcePath string) (*sql.DB, error) {
-	sourceDB, err := db.OpenReadOnly(sourcePath)
+	sourceDB, err := db.OpenReadOnly(context.Background(), sourcePath)
 	if err != nil {
 		return nil, wrapImportSourceAccessError("opening", sourcePath, err)
 	}
@@ -280,9 +281,9 @@ func printImportSummary(cmd *cobra.Command, summary importSummary) error {
 			"total":               summary.total,
 			"imported":            summary.imported,
 			"skippedFailed":       summary.skippedFailed,
-			"skippedMissingPaths": summary.skippedMissingPath,
-			"skippedPathErrors":   summary.skippedPathError,
-			"skippedDuplicates":   summary.skippedDuplicate,
+			"skippedMissingPaths": summary.skippedMissingPaths,
+			"skippedPathErrors":   summary.skippedPathErrors,
+			"skippedDuplicates":   summary.skippedDuplicates,
 		})
 	}
 
@@ -293,9 +294,9 @@ func printImportSummary(cmd *cobra.Command, summary importSummary) error {
 		summary.total,
 		summary.imported,
 		summary.skippedFailed,
-		summary.skippedMissingPath,
-		summary.skippedPathError,
-		summary.skippedDuplicate,
+		summary.skippedMissingPaths,
+		summary.skippedPathErrors,
+		summary.skippedDuplicates,
 	)
 	if err != nil {
 		return fmt.Errorf("writing import summary: %w", err)
@@ -423,9 +424,9 @@ func importSourceHistoryEntries(
 	sourceDB *sql.DB,
 	opts importOptions,
 ) (importSummary, error) {
-	sourceRepo := db.NewHistoryRepo(sourceDB)
+	sourceStore := db.NewHistoryStore(sourceDB)
 
-	return importHistoryEntriesFromStreamer(targetDB, opts, sourceRepo.ForEach)
+	return importHistoryEntriesFromStreamer(targetDB, opts, sourceStore.ForEach)
 }
 
 func importHistoryEntries(
@@ -490,7 +491,7 @@ func importHistoryEntriesFromStreamer(
 
 	summary := stageResult.summary
 	summary.imported = imported
-	summary.skippedDuplicate += stageResult.stagedCount - imported
+	summary.skippedDuplicates += stageResult.stagedCount - imported
 
 	if stageResult.stagedCount > 0 {
 		if err := upsertLatestCommandsForImportStageTx(ctx, tx); err != nil {
@@ -558,7 +559,7 @@ func (b *importStageBuilder) stage(ctx context.Context, entry db.HistoryEntry) e
 		return nil
 	}
 
-	b.result.summary.skippedDuplicate++
+	b.result.summary.skippedDuplicates++
 
 	return nil
 }
@@ -574,12 +575,12 @@ func (b *importStageBuilder) skip(entry db.HistoryEntry) bool {
 	}
 
 	switch b.pathChecker.commandPathStatus(entry.Command, entry.Directory) {
-	case importPathExists:
+	case importPathUnspecified, importPathExists:
 		return false
 	case importPathMissing:
-		b.result.summary.skippedMissingPath++
+		b.result.summary.skippedMissingPaths++
 	case importPathError:
-		b.result.summary.skippedPathError++
+		b.result.summary.skippedPathErrors++
 	}
 
 	return true
@@ -771,7 +772,7 @@ func rebuildSuggestCachesForImportStageTx(ctx context.Context, tx *sql.Tx) error
 
 func newImportPathCheckCache() *importPathCheckCache {
 	return &importPathCheckCache{
-		commands: map[importCommandPathKey]importPathCheckStatus{},
+		commands: map[importCommandPathKey]importPathStatus{},
 		paths:    map[importResolvedPathKey]importPathCheckResult{},
 	}
 }
@@ -779,7 +780,7 @@ func newImportPathCheckCache() *importPathCheckCache {
 func (c *importPathCheckCache) commandPathStatus(
 	command string,
 	workingDirectory string,
-) importPathCheckStatus {
+) importPathStatus {
 	key := importCommandPathKey{
 		command:          command,
 		workingDirectory: workingDirectory,
@@ -830,11 +831,11 @@ func (c *importPathCheckCache) pathMatchesRequirement(
 
 func newImportSummary() importSummary {
 	return importSummary{
-		total:              0,
-		imported:           0,
-		skippedFailed:      0,
-		skippedMissingPath: 0,
-		skippedPathError:   0,
-		skippedDuplicate:   0,
+		total:               0,
+		imported:            0,
+		skippedFailed:       0,
+		skippedMissingPaths: 0,
+		skippedPathErrors:   0,
+		skippedDuplicates:   0,
 	}
 }

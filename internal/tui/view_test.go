@@ -431,12 +431,12 @@ func TestRenderResultLineFitsWideUnicodeCommand(t *testing.T) {
 		},
 	}
 
-	layout := m.calcResultLayout()
+	layout := m.resultLayout()
 
-	rendered := m.renderResultLineWithLayout(0, false, layout, time.Unix(0, 0))
+	rendered := m.renderResultLine(0, false, layout, time.Unix(0, 0))
 	if got := lipgloss.Width(rendered); got > layout.width {
 		t.Fatalf(
-			"renderResultLineWithLayout() width = %d, want <= %d: %q",
+			"renderResultLine() width = %d, want <= %d: %q",
 			got,
 			layout.width,
 			rendered,
@@ -659,11 +659,11 @@ func TestRegexRenderRangesReplacesCachedPattern(t *testing.T) {
 func TestTruncateWithRangesCentersHiddenMatch(t *testing.T) {
 	t.Parallel()
 
-	info := match.Match{
+	matched := match.Match{
 		MatchedRanges: []match.Range{{Start: 29, End: 35}},
 	}
 
-	got, gotInfo := truncateWithRanges("prefix text that is too long needle suffix", &info, 20)
+	got, gotMatch := truncateWithRanges("prefix text that is too long needle suffix", &matched, 20)
 
 	if !strings.Contains(got, "needle") {
 		t.Fatalf("truncateWithRanges() text = %q, expected to contain hidden match", got)
@@ -673,11 +673,11 @@ func TestTruncateWithRangesCentersHiddenMatch(t *testing.T) {
 		t.Fatalf("truncateWithRanges() text = %q, expected prefix ellipsis", got)
 	}
 
-	if gotInfo == nil || len(gotInfo.MatchedRanges) != 1 {
-		t.Fatalf("truncateWithRanges() ranges = %+v, want one remapped range", gotInfo)
+	if gotMatch == nil || len(gotMatch.MatchedRanges) != 1 {
+		t.Fatalf("truncateWithRanges() ranges = %+v, want one remapped range", gotMatch)
 	}
 
-	r := gotInfo.MatchedRanges[0]
+	r := gotMatch.MatchedRanges[0]
 	if got[r.Start:r.End] != "needle" {
 		t.Fatalf("remapped range points to %q, want needle in %q", got[r.Start:r.End], got)
 	}
@@ -688,13 +688,13 @@ func TestTruncateWithRangesUsesCellWidth(t *testing.T) {
 
 	want := wideTestRune + "..."
 
-	got, gotInfo := truncateWithRanges(strings.Repeat(wideTestRune, 3)+"a", nil, 5)
+	got, gotMatch := truncateWithRanges(strings.Repeat(wideTestRune, 3)+"a", nil, 5)
 	if got != want {
 		t.Fatalf("truncateWithRanges() text = %q, want %q", got, want)
 	}
 
-	if gotInfo != nil {
-		t.Fatalf("truncateWithRanges() match info = %+v, want nil", gotInfo)
+	if gotMatch != nil {
+		t.Fatalf("truncateWithRanges() match info = %+v, want nil", gotMatch)
 	}
 
 	if width := lipgloss.Width(got); width > 5 {
@@ -728,7 +728,11 @@ func TestHelpViewFitsTerminalWithFooterVisible(t *testing.T) {
 		{60, 20},
 		{44, 20},
 	} {
-		m := NewModel(config.Default(), nil, "/tmp", "/home/tester", 20, false, "")
+		m := NewModel(
+			config.Default(),
+			nil,
+			ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 20},
+		)
 		_, _ = m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
 		m.showHelp = true
 
@@ -759,7 +763,11 @@ func TestPreviewPopupFits80x24WithFooterVisible(t *testing.T) {
 	t.Parallel()
 
 	for _, repeat := range []int{10, 40} {
-		m := NewModel(config.Default(), nil, "/tmp", "/home/tester", 20, false, "")
+		m := NewModel(
+			config.Default(),
+			nil,
+			ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 20},
+		)
 		_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 		m.showPreview = true
 		m.previewCommand = strings.Repeat("echo "+strings.Repeat("x", 64)+"\n", repeat)
@@ -786,7 +794,11 @@ func TestExpandedMultilineLaterLineMatchDoesNotDuplicateFirstLine(t *testing.T) 
 	cfg := config.Default()
 	cfg.Display.MultilinePreview = "expand"
 
-	m := NewModel(cfg, nil, "/tmp", "/home/tester", 20, false, "ZZMARKER")
+	m := NewModel(
+		cfg,
+		nil,
+		ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 20, InitialQuery: "ZZMARKER"},
+	)
 	m.loadingHistory = false
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
@@ -796,8 +808,8 @@ func TestExpandedMultilineLaterLineMatchDoesNotDuplicateFirstLine(t *testing.T) 
 	m.styles.MatchFullLine = renderer.NewStyle().Foreground(lipgloss.Color("196"))
 
 	m.displayEntries = []history.ScoredEntry{{
-		Entry:     db.HistoryEntry{Command: "echo hello\nZZMARKER second line"},
-		MatchInfo: match.Match{MatchedRanges: []match.Range{{Start: 11, End: 19}}},
+		Entry: db.HistoryEntry{Command: "echo hello\nZZMARKER second line"},
+		Match: match.Match{MatchedRanges: []match.Range{{Start: 11, End: 19}}},
 	}}
 
 	lines := m.renderExpandedResultLines(0)
@@ -819,7 +831,7 @@ func TestExpandedMultilineLaterLineMatchDoesNotDuplicateFirstLine(t *testing.T) 
 		t.Fatalf("first line width = %d, want <= %d", got, m.width)
 	}
 
-	m.displayEntries[0].MatchInfo.MatchedRanges = nil
+	m.displayEntries[0].Match.MatchedRanges = nil
 	plainInput := m.input.Value()
 	m.input.SetValue("")
 	unhighlighted := m.renderExpandedResultLines(0)
@@ -838,7 +850,7 @@ func TestHighlightMatchesOutOfBoundsRangeDoesNotDuplicateText(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.Default()
-	m := NewModel(cfg, nil, "", "", 10, false, "")
+	m := NewModel(cfg, nil, ModelOptions{Height: 10})
 	base := lipgloss.NewStyle()
 	hit := lipgloss.NewStyle()
 

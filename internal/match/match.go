@@ -1,6 +1,7 @@
 package match
 
 const (
+	// ModeFuzzy is the default match mode.
 	ModeFuzzy Mode = iota
 	ModeRegex
 	ModeGlob

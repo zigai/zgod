@@ -12,13 +12,13 @@ import (
 
 const databaseWriteLockPollInterval = 25 * time.Millisecond
 
-var ErrDatabaseWriteLockTimeout = errors.New("timed out waiting for database write lock")
+var ErrWriteLockTimeout = errors.New("timed out waiting for database write lock")
 
 type databaseWriteLock struct {
 	file *os.File
 }
 
-func WithDatabaseWriteLock(ctx context.Context, dbPath string, fn func() error) error {
+func WithWriteLock(ctx context.Context, dbPath string, fn func() error) error {
 	lock, err := acquireDatabaseWriteLock(ctx, dbPath)
 	if err != nil {
 		return err
@@ -44,12 +44,12 @@ func WithDatabaseWriteLock(ctx context.Context, dbPath string, fn func() error) 
 	return fnErr
 }
 
-func DatabaseWriteLockPath(dbPath string) string {
+func WriteLockPath(dbPath string) string {
 	return dbPath + ".lock"
 }
 
 func acquireDatabaseWriteLock(ctx context.Context, dbPath string) (*databaseWriteLock, error) {
-	lockPath := DatabaseWriteLockPath(dbPath)
+	lockPath := WriteLockPath(dbPath)
 	if err := paths.EnsureParentDir(lockPath, 0o700); err != nil {
 		return nil, fmt.Errorf("ensuring database lock parent directory for %q: %w", lockPath, err)
 	}
@@ -71,23 +71,23 @@ func acquireDatabaseWriteLock(ctx context.Context, dbPath string) (*databaseWrit
 func lockDatabaseFile(ctx context.Context, file *os.File) error {
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("%w: %w", ErrDatabaseWriteLockTimeout, err)
+			return fmt.Errorf("%w: %w", ErrWriteLockTimeout, err)
 		}
 
-		err := tryLockDatabaseFile(file)
-		if err == nil {
-			return nil
-		}
-
-		if !isDatabaseFileLockBusy(err) {
+		acquired, err := tryLockDatabaseFile(file)
+		if err != nil {
 			return fmt.Errorf("locking database lock file %q: %w", file.Name(), err)
+		}
+
+		if acquired {
+			return nil
 		}
 
 		timer := time.NewTimer(databaseWriteLockPollInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("%w: %w", ErrDatabaseWriteLockTimeout, ctx.Err())
+			return fmt.Errorf("%w: %w", ErrWriteLockTimeout, ctx.Err())
 		case <-timer.C:
 		}
 	}

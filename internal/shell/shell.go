@@ -6,11 +6,12 @@ import (
 )
 
 const (
-	Zsh Shell = iota
-	Bash
-	Fish
-	PowerShell
-	Pwsh
+	ShellUnspecified Shell = iota
+	ShellZsh
+	ShellBash
+	ShellFish
+	ShellPowerShell
+	ShellPwsh
 )
 
 const shellNamePowerShell = "powershell"
@@ -22,17 +23,17 @@ type Shell int
 func Parse(name string) (Shell, error) {
 	switch name {
 	case "zsh":
-		return Zsh, nil
+		return ShellZsh, nil
 	case "bash":
-		return Bash, nil
+		return ShellBash, nil
 	case "fish":
-		return Fish, nil
+		return ShellFish, nil
 	case shellNamePowerShell:
-		return PowerShell, nil
+		return ShellPowerShell, nil
 	case "pwsh":
-		return Pwsh, nil
+		return ShellPwsh, nil
 	default:
-		return 0, fmt.Errorf(
+		return ShellUnspecified, fmt.Errorf(
 			"%w: %s (supported: zsh, bash, fish, powershell, pwsh)",
 			errUnsupportedShell,
 			name,
@@ -42,17 +43,18 @@ func Parse(name string) (Shell, error) {
 
 func (s Shell) String() string {
 	switch s {
-	case Zsh:
+	case ShellZsh:
 		return "zsh"
-	case Bash:
+	case ShellBash:
 		return "bash"
-	case Fish:
+	case ShellFish:
 		return "fish"
-	case PowerShell:
+	case ShellPowerShell:
 		return shellNamePowerShell
-	case Pwsh:
+	case ShellPwsh:
 		return "pwsh"
-	default:
-		return "unknown"
+	case ShellUnspecified:
 	}
+
+	return "unknown"
 }

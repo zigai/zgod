@@ -14,7 +14,7 @@ import (
 func TestInterruptBypassesTransientViews(t *testing.T) {
 	for _, overlay := range []string{"help", "preview", "none"} {
 		t.Run(overlay, func(t *testing.T) {
-			m := NewModel(config.Default(), nil, "", "", 10, false, "")
+			m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 			m.showHelp = overlay == "help"
 			m.showPreview = overlay == "preview"
 
@@ -31,7 +31,7 @@ func TestInterruptBypassesTransientViews(t *testing.T) {
 }
 
 func TestNarrowTerminalShowsResizeNotice(t *testing.T) {
-	m := NewModel(config.Default(), nil, "", "", 10, false, "")
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 30, Height: 22})
 
 	view := m.View()
@@ -46,14 +46,14 @@ func TestNarrowTerminalShowsResizeNotice(t *testing.T) {
 }
 
 func TestEOFAndViewerQuitPreserveSearchTyping(t *testing.T) {
-	m := NewModel(config.Default(), nil, "", "", 10, false, "")
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 
 	_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
 	if command == nil || !m.Canceled() || m.Interrupted() {
 		t.Fatal("empty Ctrl-D must cancel without SIGINT")
 	}
 
-	m = NewModel(config.Default(), nil, "", "", 10, false, "")
+	m = NewModel(config.Default(), nil, ModelOptions{Height: 10})
 
 	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
 	if m.quitting || m.input.Value() != "q" {

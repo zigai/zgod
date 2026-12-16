@@ -23,7 +23,7 @@ type Styles struct {
 	HelpDesc        lipgloss.Style
 	Dimmed          lipgloss.Style
 	Meta            lipgloss.Style
-	ExitOk          lipgloss.Style
+	ExitOK          lipgloss.Style
 	ExitFail        lipgloss.Style
 	ColumnHeader    lipgloss.Style
 	ColumnHeaderBar lipgloss.Style
@@ -32,7 +32,7 @@ type Styles struct {
 	Cmd             lipgloss.Style
 
 	FullLineFill         lipgloss.Style
-	ExitOkFullLine       lipgloss.Style
+	ExitOKFullLine       lipgloss.Style
 	ExitFailFullLine     lipgloss.Style
 	MetaFullLine         lipgloss.Style
 	SelectedCmdFullLine  lipgloss.Style
@@ -54,7 +54,7 @@ func NewStyles(theme config.ThemeConfig) Styles {
 	selectedBg := parseColor(theme.SelectedBg)
 	hoverBg := lipgloss.Color(footerHoverBg)
 
-	exitOk := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true)
+	exitOK := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true)
 	exitFail := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true)
 	meta := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	selectedCmd := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Bold(true)
@@ -101,7 +101,7 @@ func NewStyles(theme config.ThemeConfig) Styles {
 		Dimmed: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("240")),
 		Meta:     meta,
-		ExitOk:   exitOk,
+		ExitOK:   exitOK,
 		ExitFail: exitFail,
 		ColumnHeader: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("244")).
@@ -114,7 +114,7 @@ func NewStyles(theme config.ThemeConfig) Styles {
 			Foreground(lipgloss.Color("250")),
 
 		FullLineFill:         lipgloss.NewStyle().Background(selectedBg),
-		ExitOkFullLine:       exitOk.Background(selectedBg),
+		ExitOKFullLine:       exitOK.Background(selectedBg),
 		ExitFailFullLine:     exitFail.Background(selectedBg),
 		MetaFullLine:         meta.Background(selectedBg),
 		SelectedCmdFullLine:  selectedCmd.Background(selectedBg),

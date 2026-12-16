@@ -58,13 +58,18 @@ func (m *RegexMatcher) Match(pattern string, candidates []string) []Match {
 	return matches
 }
 
-func (m *RegexMatcher) MatchCommands(pattern string, candidates []string, dst []Match) []Match {
+// MatchWithoutRangesInto matches like Match but omits MatchedRanges and reuses dst.
+func (m *RegexMatcher) MatchWithoutRangesInto(
+	pattern string,
+	candidates []string,
+	dst []Match,
+) []Match {
 	if pattern == "" {
 		return nil
 	}
 
 	if IsLiteralRegex(pattern) {
-		return LiteralCommandsFold(pattern, candidates, dst)
+		return MatchLiteralFoldInto(pattern, candidates, dst)
 	}
 
 	re, err := regexp.Compile("(?i)" + pattern)
@@ -72,7 +77,7 @@ func (m *RegexMatcher) MatchCommands(pattern string, candidates []string, dst []
 		return nil
 	}
 
-	return RegexCommands(re, candidates, dst)
+	return MatchRegexpInto(re, candidates, dst)
 }
 
 func IsLiteralRegex(pattern string) bool {
@@ -90,7 +95,7 @@ func IsLiteralRegex(pattern string) bool {
 	return true
 }
 
-func LiteralCommandsFold(pattern string, candidates []string, dst []Match) []Match {
+func MatchLiteralFoldInto(pattern string, candidates []string, dst []Match) []Match {
 	matches := dst[:0]
 	if cap(matches) == 0 {
 		matches = make([]Match, 0, min(len(candidates), defaultLiteralMatchCapacity))
@@ -127,7 +132,7 @@ func LiteralCommandsFold(pattern string, candidates []string, dst []Match) []Mat
 	return matches
 }
 
-func RegexCommands(re *regexp.Regexp, candidates []string, dst []Match) []Match {
+func MatchRegexpInto(re *regexp.Regexp, candidates []string, dst []Match) []Match {
 	matches := dst[:0]
 	if cap(matches) < len(candidates) {
 		matches = make([]Match, 0, len(candidates))

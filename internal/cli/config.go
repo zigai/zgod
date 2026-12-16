@@ -87,7 +87,7 @@ func runConfigEdit(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
-	return openEditor(editor, path)
+	return runEditor(editor, path)
 }
 
 func configShowRaw(cmd *cobra.Command) (bool, error) {
@@ -104,7 +104,7 @@ func configShowRaw(cmd *cobra.Command) (bool, error) {
 	return raw, nil
 }
 
-func openEditor(editor string, path string) error {
+func runEditor(editor string, path string) error {
 	args, err := splitCommandLine(editor)
 	if err != nil {
 		return err

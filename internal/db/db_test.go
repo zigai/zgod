@@ -29,7 +29,7 @@ func TestOpenAndInsert(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 
 	id, err := repo.Insert(HistoryEntry{
 		TimestampMS: 1000,
@@ -59,7 +59,7 @@ func TestRecent(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 
 	for i, cmd := range []string{"first", "second", "third"} {
 		if _, err = repo.Insert(HistoryEntry{
@@ -94,7 +94,7 @@ func TestDelete(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 
 	targetID, err := repo.Insert(HistoryEntry{TimestampMS: 1000, Command: "delete me"})
 	if err != nil {
@@ -134,7 +134,7 @@ func TestRecentInDir(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	if _, err = repo.Insert(
 		HistoryEntry{TimestampMS: 1000, Command: "in dir", Directory: "/home"},
 	); err != nil {
@@ -171,7 +171,7 @@ func TestFetchCandidatesDedupe(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	if _, err = repo.Insert(HistoryEntry{TimestampMS: 1000, Command: "echo hello"}); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestFetchCandidatesDedupe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, _ := repo.FetchCandidates(100, true, FailFilterInclude)
+	entries, _ := repo.FetchCandidates(CandidateOptions{Limit: 100, Dedupe: true})
 	if len(entries) != 2 {
 		t.Errorf("FetchCandidates(dedupe=true) returned %d entries, want 2", len(entries))
 	}
@@ -200,7 +200,7 @@ func TestFetchCandidatesFailFilterModes(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	entries := []HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 0, Command: "echo ok one"},
 		{TimestampMS: 2000, ExitCode: 1, Command: "echo fail one"},
@@ -243,7 +243,9 @@ func TestFetchCandidatesFailFilterModes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := repo.FetchCandidates(100, tc.dedupe, tc.mode)
+			got, err := repo.FetchCandidates(
+				CandidateOptions{Limit: 100, Dedupe: tc.dedupe, FailFilter: tc.mode},
+			)
 			if err != nil {
 				t.Fatalf("FetchCandidates() error: %v", err)
 			}
@@ -271,7 +273,7 @@ func TestFetchCandidatesAppliesDedupeAfterFailFilter(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	entries := []HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 1, Command: "echo boom"},
 		{TimestampMS: 2000, ExitCode: 0, Command: "echo boom"},
@@ -284,7 +286,9 @@ func TestFetchCandidatesAppliesDedupeAfterFailFilter(t *testing.T) {
 		}
 	}
 
-	got, err := repo.FetchCandidates(100, true, FailFilterOnly)
+	got, err := repo.FetchCandidates(
+		CandidateOptions{Limit: 100, Dedupe: true, FailFilter: FailFilterOnly},
+	)
 	if err != nil {
 		t.Fatalf("FetchCandidates() error: %v", err)
 	}
@@ -308,14 +312,14 @@ func TestFetchCandidatesOrdersEqualTimestampsByNewestID(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	for _, command := range []string{"first", "second"} {
 		if _, err = repo.Insert(HistoryEntry{TimestampMS: 1000, Command: command}); err != nil {
 			t.Fatalf("Insert(%q) error: %v", command, err)
 		}
 	}
 
-	got, err := repo.FetchCandidates(100, false, FailFilterInclude)
+	got, err := repo.FetchCandidates(CandidateOptions{Limit: 100})
 	if err != nil {
 		t.Fatalf("FetchCandidates() error: %v", err)
 	}
@@ -333,7 +337,7 @@ func TestFetchCandidatesOrdersEqualTimestampsByNewestID(t *testing.T) {
 	}
 }
 
-func TestFetchCandidatesInDir(t *testing.T) {
+func TestFetchCandidatesFiltersByCWD(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 
 	database, err := Open(dbPath)
@@ -343,7 +347,7 @@ func TestFetchCandidatesInDir(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	entries := []HistoryEntry{
 		{TimestampMS: 1000, Command: "old cwd", Directory: "/repo"},
 		{TimestampMS: 2000, Command: "other", Directory: "/elsewhere"},
@@ -356,25 +360,25 @@ func TestFetchCandidatesInDir(t *testing.T) {
 		}
 	}
 
-	got, err := repo.FetchCandidatesInDir(100, false, FailFilterInclude, "/repo")
+	got, err := repo.FetchCandidates(CandidateOptions{Limit: 100, CWD: "/repo"})
 	if err != nil {
-		t.Fatalf("FetchCandidatesInDir() error: %v", err)
+		t.Fatalf("FetchCandidates() error: %v", err)
 	}
 
 	if len(got) != 2 {
-		t.Fatalf("len(FetchCandidatesInDir()) = %d, want 2", len(got))
+		t.Fatalf("len(FetchCandidates()) = %d, want 2", len(got))
 	}
 
 	if got[0].Command != "new cwd" || got[1].Command != "old cwd" {
 		t.Fatalf(
-			"FetchCandidatesInDir() order = %q, %q; want new cwd, old cwd",
+			"FetchCandidates() order = %q, %q; want new cwd, old cwd",
 			got[0].Command,
 			got[1].Command,
 		)
 	}
 }
 
-func TestFetchCandidatesInDirMatchesModel(t *testing.T) {
+func TestFetchCandidatesMatchesModel(t *testing.T) {
 	fixture := []HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 0, Command: "make", Directory: "/dir"},
 		{TimestampMS: 2000, ExitCode: 1, Command: "make", Directory: "/dir"},
@@ -397,7 +401,7 @@ func TestFetchCandidatesInDirMatchesModel(t *testing.T) {
 
 			defer func() { _ = database.Close() }()
 
-			repo := NewHistoryRepo(database)
+			repo := NewHistoryStore(database)
 			model := slices.Clone(fixture)
 
 			for i := range model {
@@ -421,15 +425,20 @@ func TestFetchCandidatesInDirMatchesModel(t *testing.T) {
 						for _, limit := range []int{0, 2, 100} {
 							want := expectedHistoryCandidates(model, limit, dedupe, mode, dir)
 
-							got, err := repo.FetchCandidatesInDir(limit, dedupe, mode, dir)
+							opts := CandidateOptions{
+								Limit:      limit,
+								Dedupe:     dedupe,
+								FailFilter: mode,
+								CWD:        dir,
+							}
+
+							got, err := repo.FetchCandidates(opts)
 							if err != nil {
-								t.Fatalf("FetchCandidatesInDir(%d, %t, %v, %q) error: %v",
-									limit, dedupe, mode, dir, err)
+								t.Fatalf("FetchCandidates(%+v) error: %v", opts, err)
 							}
 
 							if !slices.Equal(got, want) {
-								t.Fatalf("FetchCandidatesInDir(%d, %t, %v, %q) = %+v, want %+v",
-									limit, dedupe, mode, dir, got, want)
+								t.Fatalf("FetchCandidates(%+v) = %+v, want %+v", opts, got, want)
 							}
 						}
 					}
@@ -442,7 +451,7 @@ func TestFetchCandidatesInDirMatchesModel(t *testing.T) {
 func TestOpenReadOnlyMissingFile(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), "missing.db")
 
-	_, err := OpenReadOnly(missingPath)
+	_, err := OpenReadOnly(t.Context(), missingPath)
 	if err == nil {
 		t.Fatal("OpenReadOnly() should fail for missing file")
 	}
@@ -509,7 +518,7 @@ func TestOpenReadOnlyAllowsReadsAndRejectsWrites(t *testing.T) {
 		t.Fatalf("Open() error: %v", err)
 	}
 
-	repo := NewHistoryRepo(writableDB)
+	repo := NewHistoryStore(writableDB)
 	if _, err = repo.Insert(HistoryEntry{TimestampMS: 1000, Command: "echo seeded"}); err != nil {
 		_ = writableDB.Close()
 
@@ -520,22 +529,22 @@ func TestOpenReadOnlyAllowsReadsAndRejectsWrites(t *testing.T) {
 		t.Fatalf("Close() writable DB error: %v", err)
 	}
 
-	readOnlyDB, err := OpenReadOnly(dbPath)
+	readOnlyDB, err := OpenReadOnly(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("OpenReadOnly() error: %v", err)
 	}
 
 	defer func() { _ = readOnlyDB.Close() }()
 
-	readOnlyRepo := NewHistoryRepo(readOnlyDB)
+	readOnlyRepo := NewHistoryStore(readOnlyDB)
 
-	entries, err := readOnlyRepo.ListAll()
+	entries, err := readOnlyRepo.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {
-		t.Fatalf("ListAll() returned %d entries, want 1", len(entries))
+		t.Fatalf("List() returned %d entries, want 1", len(entries))
 	}
 
 	_, err = readOnlyDB.ExecContext(
@@ -570,7 +579,7 @@ func TestOpenReadOnlySupportsURIUnsafePathCharacters(t *testing.T) {
 		t.Fatalf("Close() writable DB error: %v", err)
 	}
 
-	readOnlyDB, err := OpenReadOnly(dbPath)
+	readOnlyDB, err := OpenReadOnly(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("OpenReadOnly() error: %v", err)
 	}
@@ -807,7 +816,7 @@ func TestOpenUpgradesV2SchemaAndDropsUnusedObjects(t *testing.T) {
 		t.Fatalf("Open() error: %v", err)
 	}
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	for _, entry := range []HistoryEntry{
 		{TimestampMS: 1000, ExitCode: 0, Command: "make", Directory: "/dir"},
 		{TimestampMS: 2000, ExitCode: 1, Command: "make", Directory: "/dir"},
@@ -842,9 +851,9 @@ func TestOpenUpgradesV2SchemaAndDropsUnusedObjects(t *testing.T) {
 		t.Fatalf("seeding v2 schema objects: %v", err)
 	}
 
-	historyBefore, err := repo.ListAll()
+	historyBefore, err := repo.List()
 	if err != nil {
-		t.Fatalf("ListAll() before upgrade error: %v", err)
+		t.Fatalf("List() before upgrade error: %v", err)
 	}
 
 	latestBefore := readLatestCommandRows(t, database)
@@ -898,9 +907,9 @@ func TestOpenUpgradesV2SchemaAndDropsUnusedObjects(t *testing.T) {
 		}
 	}
 
-	repo = NewHistoryRepo(database)
+	repo = NewHistoryStore(database)
 
-	historyAfter, err := repo.ListAll()
+	historyAfter, err := repo.List()
 	if err != nil || !slices.Equal(historyAfter, historyBefore) {
 		t.Fatalf(
 			"history after upgrade = %+v, error: %v; want %+v",
@@ -1037,7 +1046,7 @@ func TestValidateHistorySchemaMissingIDColumn(t *testing.T) {
 	}
 }
 
-func TestListAll(t *testing.T) {
+func TestList(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "history.db")
 
 	database, err := Open(dbPath)
@@ -1047,7 +1056,7 @@ func TestListAll(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 
 	first := HistoryEntry{
 		TimestampMS: 2000,
@@ -1076,17 +1085,17 @@ func TestListAll(t *testing.T) {
 		t.Fatalf("Insert(second) error: %v", err)
 	}
 
-	entries, err := repo.ListAll()
+	entries, err := repo.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 2 {
-		t.Fatalf("ListAll() returned %d entries, want 2", len(entries))
+		t.Fatalf("List() returned %d entries, want 2", len(entries))
 	}
 
 	if entries[0].TimestampMS != 1000 || entries[1].TimestampMS != 2000 {
-		t.Fatalf("ListAll() returned unexpected order: %+v", entries)
+		t.Fatalf("List() returned unexpected order: %+v", entries)
 	}
 }
 
@@ -1100,7 +1109,7 @@ func TestInsertIfNotExistsTx(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 	existing := HistoryEntry{
 		TimestampMS: 2000,
 		DurationMS:  50,
@@ -1160,13 +1169,13 @@ func TestInsertIfNotExistsTx(t *testing.T) {
 		t.Fatalf("Commit() error: %v", err)
 	}
 
-	entries, err := repo.ListAll()
+	entries, err := repo.List()
 	if err != nil {
-		t.Fatalf("ListAll() after commit error: %v", err)
+		t.Fatalf("List() after commit error: %v", err)
 	}
 
 	if len(entries) != 2 {
-		t.Fatalf("ListAll() returned %d entries after commit, want 2", len(entries))
+		t.Fatalf("List() returned %d entries after commit, want 2", len(entries))
 	}
 }
 
@@ -1180,7 +1189,7 @@ func TestLatestCommandCacheTracksNewestCommand(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	repo := NewHistoryRepo(database)
+	repo := NewHistoryStore(database)
 
 	oldID, err := repo.Insert(HistoryEntry{TimestampMS: 1000, Command: "repeat", Directory: "/old"})
 	if err != nil {
@@ -1326,7 +1335,7 @@ func TestHistoryPersistenceRoundTripProperty(t *testing.T) {
 			check.Fatal(err)
 		}
 
-		repo := NewHistoryRepo(database)
+		repo := NewHistoryStore(database)
 		for index := range entries {
 			entries[index].ID, err = repo.Insert(entries[index])
 			if err != nil {
@@ -1349,7 +1358,7 @@ func TestHistoryPersistenceRoundTripProperty(t *testing.T) {
 			}
 		})
 
-		repo = NewHistoryRepo(database)
+		repo = NewHistoryStore(database)
 
 		slices.SortFunc(entries, func(left, right HistoryEntry) int {
 			if order := cmp.Compare(left.TimestampMS, right.TimestampMS); order != 0 {
@@ -1359,7 +1368,7 @@ func TestHistoryPersistenceRoundTripProperty(t *testing.T) {
 			return cmp.Compare(left.ID, right.ID)
 		})
 
-		got, err := repo.ListAll()
+		got, err := repo.List()
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -1399,7 +1408,7 @@ func TestHistoryCandidateLifecycleProperty(t *testing.T) {
 			}
 		})
 
-		repo := NewHistoryRepo(database)
+		repo := NewHistoryStore(database)
 
 		var model []HistoryEntry
 
@@ -1444,7 +1453,7 @@ func TestHistoryCandidateLifecycleProperty(t *testing.T) {
 					step.Fatal(err)
 				}
 
-				repo = NewHistoryRepo(database)
+				repo = NewHistoryStore(database)
 			},
 			"": func(step *rapid.T) {
 				assertHistoryRecords(step, repo, model)
@@ -1456,7 +1465,12 @@ func TestHistoryCandidateLifecycleProperty(t *testing.T) {
 				directory := rapid.SampledFrom([]string{"", "/one", "/two"}).Draw(step, "scope")
 				want := expectedHistoryCandidates(model, limit, dedupe, mode, directory)
 
-				got, fetchErr := repo.FetchCandidatesInDir(limit, dedupe, mode, directory)
+				got, fetchErr := repo.FetchCandidates(CandidateOptions{
+					Limit:      limit,
+					Dedupe:     dedupe,
+					FailFilter: mode,
+					CWD:        directory,
+				})
 				if fetchErr != nil {
 					step.Fatal(fetchErr)
 				}
@@ -1469,19 +1483,19 @@ func TestHistoryCandidateLifecycleProperty(t *testing.T) {
 	})
 }
 
-func assertHistoryRecords(check *rapid.T, repo *HistoryRepo, expected []HistoryEntry) {
+func assertHistoryRecords(check *rapid.T, repo *HistoryStore, want []HistoryEntry) {
 	check.Helper()
 
-	all, err := repo.ListAll()
+	all, err := repo.List()
 	if err != nil {
 		check.Fatal(err)
 	}
 
-	if len(all) != len(expected) {
-		check.Fatalf("history count=%d, want=%d", len(all), len(expected))
+	if len(all) != len(want) {
+		check.Fatalf("history count=%d, want=%d", len(all), len(want))
 	}
 
-	for _, entry := range expected {
+	for _, entry := range want {
 		if !slices.Contains(all, entry) {
 			check.Fatalf("lost or changed record=%+v; history=%+v", entry, all)
 		}
@@ -1561,7 +1575,7 @@ func TestSQLiteFilenameAndReadOnlyProperty(t *testing.T) {
 			check.Fatal(err)
 		}
 
-		entry.ID, err = NewHistoryRepo(database).Insert(entry)
+		entry.ID, err = NewHistoryStore(database).Insert(entry)
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -1570,7 +1584,7 @@ func TestSQLiteFilenameAndReadOnlyProperty(t *testing.T) {
 			check.Fatal(err)
 		}
 
-		readOnly, err := OpenReadOnly(path)
+		readOnly, err := OpenReadOnly(t.Context(), path)
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -1583,7 +1597,7 @@ func TestSQLiteFilenameAndReadOnlyProperty(t *testing.T) {
 		readOnly.SetMaxIdleConns(0)
 
 		for range rapid.IntRange(1, 4).Draw(check, "connections") {
-			got, readErr := NewHistoryRepo(readOnly).ListAll()
+			got, readErr := NewHistoryStore(readOnly).List()
 			if readErr != nil {
 				check.Fatal(readErr)
 			}
@@ -1592,7 +1606,7 @@ func TestSQLiteFilenameAndReadOnlyProperty(t *testing.T) {
 				check.Fatalf("opened different data=%+v, want=%+v", got, entry)
 			}
 
-			if _, writeErr := NewHistoryRepo(readOnly).Insert(entry); writeErr == nil {
+			if _, writeErr := NewHistoryStore(readOnly).Insert(entry); writeErr == nil {
 				check.Fatal("read-only connection permitted insertion")
 			}
 		}
@@ -1656,7 +1670,7 @@ func assertUpgradedHistory(
 ) {
 	check.Helper()
 
-	got, err := NewHistoryRepo(database).ListAll()
+	got, err := NewHistoryStore(database).List()
 	if err != nil {
 		check.Fatal(err)
 	}
@@ -1673,7 +1687,7 @@ func assertUpgradedHistory(
 		check.Fatalf("upgrade changed records: got=%#v, want=%#v", got, entries)
 	}
 
-	after, err := NewHistoryRepo(database).FetchCandidates(0, true, FailFilterInclude)
+	after, err := NewHistoryStore(database).FetchCandidates(CandidateOptions{Dedupe: true})
 	if err != nil || !slices.Equal(after, candidates) {
 		check.Fatalf(
 			"upgrade changed candidates: got=%#v, want=%#v, error=%v",
@@ -1695,7 +1709,7 @@ func TestHistorySchemaUpgradePreservesRecordsProperty(t *testing.T) {
 
 		entries := rapid.SliceOfN(historyEntryGenerator(), 0, 12).Draw(check, "history")
 		for index, entry := range entries {
-			entries[index].ID, err = NewHistoryRepo(database).Insert(entry)
+			entries[index].ID, err = NewHistoryStore(database).Insert(entry)
 			if err != nil {
 				_ = database.Close()
 
@@ -1703,7 +1717,7 @@ func TestHistorySchemaUpgradePreservesRecordsProperty(t *testing.T) {
 			}
 		}
 
-		before, err := NewHistoryRepo(database).FetchCandidates(0, true, FailFilterInclude)
+		before, err := NewHistoryStore(database).FetchCandidates(CandidateOptions{Dedupe: true})
 		if err != nil {
 			_ = database.Close()
 
@@ -1733,12 +1747,12 @@ func TestHistorySchemaUpgradePreservesRecordsProperty(t *testing.T) {
 
 		pending := historyEntryGenerator().Draw(check, "pending")
 		for range rapid.IntRange(2, 4).Draw(check, "replays") {
-			if err = NewHistoryRepo(database).InsertPending("pending.json", pending); err != nil {
+			if err = NewHistoryStore(database).InsertPending("pending.json", pending); err != nil {
 				check.Fatal(err)
 			}
 		}
 
-		got, err := NewHistoryRepo(database).ListAll()
+		got, err := NewHistoryStore(database).List()
 		if err != nil || len(got) != len(entries)+1 {
 			check.Fatalf("upgraded queue replay: records=%#v, error=%v", got, err)
 		}
@@ -1756,7 +1770,7 @@ func TestUnsupportedSchemaPreservesDataProperty(t *testing.T) {
 
 		entry := historyEntryGenerator().Draw(check, "entry")
 
-		entry.ID, err = NewHistoryRepo(database).Insert(entry)
+		entry.ID, err = NewHistoryStore(database).Insert(entry)
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -1812,7 +1826,7 @@ func assertUnsupportedSchemaPreserved(
 		check.Fatal(err)
 	}
 
-	got, err := NewHistoryRepo(database).ListAll()
+	got, err := NewHistoryStore(database).List()
 	if err != nil {
 		check.Fatal(err)
 	}
@@ -1869,7 +1883,7 @@ func TestOpenRecreatesMissingSchemaObjectsAtCurrentVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err = NewHistoryRepo(
+	if _, err = NewHistoryStore(
 		database,
 	).Insert(HistoryEntry{TimestampMS: 1, Command: "echo existing"}); err != nil {
 		_ = database.Close()
@@ -1894,7 +1908,7 @@ func TestOpenRecreatesMissingSchemaObjectsAtCurrentVersion(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	if _, err = NewHistoryRepo(
+	if _, err = NewHistoryStore(
 		database,
 	).Insert(HistoryEntry{TimestampMS: 2, Command: "echo new"}); err != nil {
 		t.Fatalf("Insert() after schema repair error: %v", err)
@@ -1967,7 +1981,7 @@ func TestOpenReadOnlyWALInReadOnlyDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err = NewHistoryRepo(
+	if _, err = NewHistoryStore(
 		writable,
 	).Insert(HistoryEntry{TimestampMS: 1000, Command: "echo stored"}); err != nil {
 		_ = writable.Close()
@@ -1995,19 +2009,19 @@ func TestOpenReadOnlyWALInReadOnlyDirectory(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
-	ro, err := OpenReadOnly(dbPath)
+	ro, err := OpenReadOnly(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("OpenReadOnly() in read-only directory error: %v", err)
 	}
 
 	defer func() { _ = ro.Close() }()
 
-	entries, err := NewHistoryRepo(ro).ListAll()
+	entries, err := NewHistoryStore(ro).List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 || entries[0].Command != "echo stored" {
-		t.Fatalf("ListAll() = %+v, want [echo stored]", entries)
+		t.Fatalf("List() = %+v, want [echo stored]", entries)
 	}
 }

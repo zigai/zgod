@@ -74,10 +74,10 @@ type Model struct {
 	//exhaustruct:optional
 	previewCommand string
 	//exhaustruct:optional
-	hoverFooterAction footerShortcutAction
-	repo              *db.HistoryRepo
+	hoveredFooterAction footerAction
+	store               *db.HistoryStore
 	//exhaustruct:optional
-	dbError        error
+	dbErr          error
 	loadingHistory bool
 	//exhaustruct:optional
 	historyComplete bool
@@ -103,9 +103,9 @@ type Model struct {
 	//exhaustruct:optional
 	headerCache cachedResultsHeader
 	//exhaustruct:optional
-	regexCache regexRenderCache
+	regexCache compiledRegexCache
 	//exhaustruct:optional
-	searchRegex regexRenderCache
+	searchRegex compiledRegexCache
 }
 
 //exhaustruct:optional
@@ -128,7 +128,7 @@ type indicatorCacheKey struct {
 type footerCache struct {
 	maxWidth        int
 	showPreviewHint bool
-	hoveredAction   footerShortcutAction
+	hoveredAction   footerAction
 	left            string
 	valid           bool
 }
@@ -179,43 +179,42 @@ type cachedResultsHeader struct {
 }
 
 type resultsHeaderCacheKey struct {
-	width      int
-	cmdWidth   int
-	dirWidth   int
-	timeWidth  int
-	showDir    bool
-	barChar    string
-	prefixSize int
+	width       int
+	cmdWidth    int
+	dirWidth    int
+	timeWidth   int
+	showDir     bool
+	barChar     string
+	prefixWidth int
 }
 
 //exhaustruct:optional
-type regexRenderCache struct {
+type compiledRegexCache struct {
 	pattern string
 	re      *regexp.Regexp
 	valid   bool
 }
 
-func NewModel(
-	cfg config.Config,
-	repo *db.HistoryRepo,
-	cwd string,
-	homeDir string,
-	height int,
-	cwdMode bool,
-	initialQuery string,
-) *Model {
+//exhaustruct:optional
+type ModelOptions struct {
+	CWD          string
+	HomeDir      string
+	Height       int
+	CWDMode      bool
+	InitialQuery string
+}
+
+func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Model {
 	width := 80
 
-	if height < 1 {
-		height = 1
-	}
+	height := max(opts.Height, 1)
 
 	ti := textinput.New()
 	ti.Focus()
 	ti.CharLimit = 256
 	ti.Width = width - 4
 	ti.Prompt = ""
-	ti.SetValue(initialQuery)
+	ti.SetValue(opts.InitialQuery)
 
 	var enabledModes []match.Mode
 	if cfg.Display.EnableFuzzy {
@@ -237,6 +236,7 @@ func NewModel(
 		}
 	}
 
+	cwdMode := opts.CWDMode
 	if cfg.Display.DefaultScope == "cwd" {
 		cwdMode = true
 	}
@@ -255,9 +255,9 @@ func NewModel(
 		cwdMode:        cwdMode,
 		dedupe:         true,
 		failFilter:     failFilter,
-		cwd:            cwd,
-		homeDir:        homeDir,
-		repo:           repo,
+		cwd:            opts.CWD,
+		homeDir:        opts.HomeDir,
+		store:          store,
 		loadingHistory: true,
 		historyLoadGen: 1,
 	}
@@ -335,7 +335,7 @@ func (m *Model) loadEntriesCmd(limit int, done bool, generation uint64) tea.Cmd 
 		candidateCWD = m.cwd
 	}
 
-	opts := history.CandidateOpts{
+	opts := db.CandidateOptions{
 		Limit:      limit,
 		Dedupe:     m.dedupe,
 		FailFilter: m.failFilter,
@@ -343,7 +343,7 @@ func (m *Model) loadEntriesCmd(limit int, done bool, generation uint64) tea.Cmd 
 	}
 
 	return func() tea.Msg {
-		entries, err := history.FetchCandidates(m.repo, opts)
+		entries, err := history.FetchCandidates(m.store, opts)
 		batchDone := done || limit <= 0 || (err == nil && limit > 0 && len(entries) < limit)
 
 		return historyBatchLoadedMsg{
@@ -359,7 +359,7 @@ func (m *Model) startLoadingEntries() tea.Cmd {
 	m.historyLoadGen++
 	m.loadingHistory = true
 	m.historyComplete = false
-	m.dbError = nil
+	m.dbErr = nil
 	m.allEntries = nil
 	m.candidates = nil
 	m.displayEntries = nil
@@ -402,7 +402,7 @@ func (m *Model) nextHistoryBatchLimit(loaded int) (int, bool) {
 func (m *Model) applyLoadedEntries(entries []db.HistoryEntry, err error, done bool) {
 	m.historyComplete = done
 
-	m.dbError = err
+	m.dbErr = err
 	if err != nil {
 		m.loadingHistory = false
 		m.allEntries = nil
@@ -462,7 +462,7 @@ func (m *Model) loadEntries() {
 		candidateCWD = m.cwd
 	}
 
-	entries, err := history.FetchCandidates(m.repo, history.CandidateOpts{
+	entries, err := history.FetchCandidates(m.store, db.CandidateOptions{
 		Dedupe:     m.dedupe,
 		FailFilter: m.failFilter,
 		CWD:        candidateCWD,
@@ -499,8 +499,8 @@ func (m *Model) prepareEntries(entries []db.HistoryEntry) []db.HistoryEntry {
 func (m *Model) invalidateHistoryCaches() {
 	m.lineCache = nil
 	m.resultsCache = cachedResultsBlock{}
-	m.regexCache = regexRenderCache{}
-	m.searchRegex = regexRenderCache{}
+	m.regexCache = compiledRegexCache{}
+	m.searchRegex = compiledRegexCache{}
 	m.footerCache = footerCache{}
 }
 
@@ -519,7 +519,7 @@ func (m *Model) updateMatches() {
 
 	matches := m.matchCandidates(query)
 
-	opts := history.DefaultScoringOpts(m.cwd)
+	opts := history.DefaultScoringOptions(m.cwd)
 	opts.CWDBonus = cwdBonus
 
 	m.displayEntries = history.ScoreAndSortInto(m.displayEntries, m.allEntries, matches, opts)
@@ -529,11 +529,11 @@ func (m *Model) updateMatches() {
 
 	m.resultsCache = cachedResultsBlock{}
 	if m.mode != match.ModeRegex || query != m.regexCache.pattern {
-		m.regexCache = regexRenderCache{}
+		m.regexCache = compiledRegexCache{}
 	}
 
 	if m.mode != match.ModeRegex || query != m.searchRegex.pattern {
-		m.searchRegex = regexRenderCache{}
+		m.searchRegex = compiledRegexCache{}
 	}
 
 	m.lastQuery = query
@@ -542,7 +542,7 @@ func (m *Model) updateMatches() {
 }
 
 func (m *Model) updateEmptyQueryMatches(query string, cwdBonus int) {
-	opts := history.DefaultScoringOpts(m.cwd)
+	opts := history.DefaultScoringOptions(m.cwd)
 	opts.CWDBonus = cwdBonus
 
 	matches := m.matchBuf[:0]
@@ -561,8 +561,8 @@ func (m *Model) updateEmptyQueryMatches(query string, cwdBonus int) {
 	m.cursor = 0
 	m.lineCache = nil
 	m.resultsCache = cachedResultsBlock{}
-	m.regexCache = regexRenderCache{}
-	m.searchRegex = regexRenderCache{}
+	m.regexCache = compiledRegexCache{}
+	m.searchRegex = compiledRegexCache{}
 	m.lastQuery = query
 	m.lastMode = m.mode
 	m.lastEntryCount = len(m.candidates)
@@ -621,7 +621,7 @@ func (m *Model) matchCandidates(query string) []match.Match {
 		}
 
 		for _, entry := range m.displayEntries {
-			indexes = append(indexes, entry.MatchInfo.Index)
+			indexes = append(indexes, entry.Match.Index)
 		}
 
 		m.indexBuf = indexes
@@ -644,7 +644,7 @@ func (m *Model) matchCandidates(query string) []match.Match {
 
 	if m.mode == match.ModeRegex {
 		if match.IsLiteralRegex(query) {
-			m.matchBuf = match.LiteralCommandsFold(query, m.candidates, m.matchBuf)
+			m.matchBuf = match.MatchLiteralFoldInto(query, m.candidates, m.matchBuf)
 
 			return m.matchBuf
 		}
@@ -656,7 +656,7 @@ func (m *Model) matchCandidates(query string) []match.Match {
 				return nil
 			}
 
-			m.searchRegex = regexRenderCache{
+			m.searchRegex = compiledRegexCache{
 				pattern: query,
 				re:      compiled,
 				valid:   true,
@@ -664,7 +664,7 @@ func (m *Model) matchCandidates(query string) []match.Match {
 			re = compiled
 		}
 
-		m.matchBuf = match.RegexCommands(re, m.candidates, m.matchBuf)
+		m.matchBuf = match.MatchRegexpInto(re, m.candidates, m.matchBuf)
 
 		return m.matchBuf
 	}

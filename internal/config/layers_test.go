@@ -245,7 +245,7 @@ func configurationLayer(
 	t.Helper()
 
 	sections := reflect.TypeFor[Config]()
-	expected := reflect.ValueOf(want).Elem()
+	wantValue := reflect.ValueOf(want).Elem()
 
 	var assignments []string
 
@@ -263,7 +263,7 @@ func configurationLayer(
 			}
 
 			fieldValue := generated.Field(section.Index[0]).Field(field.Index[0])
-			expected.Field(section.Index[0]).Field(field.Index[0]).Set(fieldValue)
+			wantValue.Field(section.Index[0]).Field(field.Index[0]).Set(fieldValue)
 			value := fieldValue.Interface()
 
 			if values[sectionName] == nil {

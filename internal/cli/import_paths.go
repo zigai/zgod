@@ -18,6 +18,7 @@ const (
 	windowsDrivePrefixLength = 3
 	minSedScriptLength       = 4
 	shortOptionLength        = 2
+	twoRuneOperatorLength    = 2
 	optionValuePairLength    = 2
 	sedScriptDelimiters      = "/|#:,@!%+~"
 	backslashEscapeRunes     = `ntrsSdDwWbB0"'.()[]{}+*?|^$\;`
@@ -26,12 +27,14 @@ const (
 )
 
 const (
-	pathParentMustExist pathRequirement = iota
-	pathMustExist
+	pathRequirementUnspecified pathRequirement = iota
+	pathRequirementParentMustExist
+	pathRequirementMustExist
 )
 
 const (
-	optionValue optionKind = iota
+	optionUnspecified optionKind = iota
+	optionValue
 	optionValuePair
 	optionCode
 	optionProgramFile
@@ -122,11 +125,11 @@ type commandPathChecker struct {
 }
 
 type argumentSpec struct {
-	options               map[string]optionKind
-	positionalProgram     bool
-	codeEndsArguments     bool
-	singleDashLongOptions bool
-	inputOperands         bool
+	options                   map[string]optionKind
+	hasPositionalProgram      bool
+	codeEndsArguments         bool
+	usesSingleDashLongOptions bool
+	hasInputOperands          bool
 }
 
 type pendingArgument struct {
@@ -161,13 +164,13 @@ type redirection struct {
 }
 
 type commandToken struct {
-	text             string
-	operator         bool
-	quoted           bool
-	leadingQuoted    bool
-	literalDollar    bool
-	expandableDollar bool
-	dynamic          bool
+	text                string
+	isOperator          bool
+	quoted              bool
+	leadingQuoted       bool
+	hasLiteralDollar    bool
+	hasExpandableDollar bool
+	dynamic             bool
 }
 
 type heredoc struct {
@@ -212,7 +215,7 @@ func commandReferencesExistingPathsWithMatcher(
 	segment := make([]commandToken, 0, len(tokens))
 
 	for _, token := range tokens {
-		if !token.operator {
+		if !token.isOperator {
 			if token.text != "" {
 				segment = append(segment, token)
 			}
@@ -312,13 +315,15 @@ func (c *commandPathChecker) checkCandidate(
 
 func (c *commandPathChecker) createdSatisfies(path string, requirement pathRequirement) bool {
 	switch requirement {
-	case pathParentMustExist:
-		return c.created[path] || c.created[filepath.Dir(path)]
-	case pathMustExist:
-		return c.created[path]
-	default:
+	case pathRequirementUnspecified:
 		return false
+	case pathRequirementParentMustExist:
+		return c.created[path] || c.created[filepath.Dir(path)]
+	case pathRequirementMustExist:
+		return c.created[path]
 	}
+
+	return false
 }
 
 func (c *commandPathChecker) markCreated(created createdPath, location shellLocation) {
@@ -398,9 +403,11 @@ func newPathExtractor(
 		lastOperandIndex:     lastOperandIndex,
 		directoryTargetIndex: directoryTargetIndex,
 		token:                zeroCommandToken(),
-		pending:              pendingArgument{kind: pendingNone, requirement: 0, remaining: 0},
-		seen:                 map[pathCandidateKey]pathRequirement{},
-		created:              nil,
+		pending: pendingArgument{
+			kind: pendingNone, requirement: pathRequirementUnspecified, remaining: 0,
+		},
+		seen:    map[pathCandidateKey]pathRequirement{},
+		created: nil,
 	}
 }
 
@@ -425,7 +432,7 @@ func (e *pathExtractor) consume(index int, token commandToken) {
 	}
 
 	if isPathLike(text) {
-		e.add(text, pathMustExist)
+		e.add(text, pathRequirementMustExist)
 	}
 }
 
@@ -457,7 +464,9 @@ func (e *pathExtractor) consumePending(text string) bool {
 
 	e.pending.remaining--
 	if e.pending.remaining == 0 {
-		e.pending = pendingArgument{kind: pendingNone, requirement: 0, remaining: 0}
+		e.pending = pendingArgument{
+			kind: pendingNone, requirement: pathRequirementUnspecified, remaining: 0,
+		}
 	}
 
 	switch pending.kind {
@@ -486,23 +495,23 @@ func (e *pathExtractor) consumeRedirection() bool {
 	switch redir.operator {
 	case "<<<", "<<", "<<-", "<&":
 		if target == "" {
-			e.expect(pendingSkip, pathMustExist, 1)
+			e.expect(pendingSkip, pathRequirementMustExist, 1)
 		}
 	case "<":
 		if target == "" {
-			e.expect(pendingPath, pathMustExist, 1)
+			e.expect(pendingPath, pathRequirementMustExist, 1)
 		} else {
-			e.add(target, pathMustExist)
+			e.add(target, pathRequirementMustExist)
 		}
 	case ">&":
 		if target == "" {
-			e.expect(pendingDescriptorOutput, pathParentMustExist, 1)
+			e.expect(pendingDescriptorOutput, pathRequirementParentMustExist, 1)
 		} else {
 			e.consumeDescriptorOutput(target)
 		}
 	default:
 		if target == "" {
-			e.expect(pendingOutput, pathParentMustExist, 1)
+			e.expect(pendingOutput, pathRequirementParentMustExist, 1)
 		} else {
 			e.addOutput(target)
 		}
@@ -534,7 +543,7 @@ func (e *pathExtractor) consumeCommandToken(index int, text string) bool {
 		}
 
 		if isPathLike(text) {
-			e.add(text, pathMustExist)
+			e.add(text, pathRequirementMustExist)
 		}
 
 		return true
@@ -551,11 +560,11 @@ func (e *pathExtractor) consumeCommandToken(index int, text string) bool {
 func (e *pathExtractor) consumeGitGlobalArgument(text string) bool {
 	switch text {
 	case "-c", "--config-env", "--namespace", "--super-prefix":
-		e.expect(pendingSkip, pathMustExist, 1)
+		e.expect(pendingSkip, pathRequirementMustExist, 1)
 
 		return true
 	case "-C", "--git-dir", "--work-tree":
-		e.expect(pendingPath, pathMustExist, 1)
+		e.expect(pendingPath, pathRequirementMustExist, 1)
 
 		return true
 	}
@@ -588,7 +597,7 @@ func (e *pathExtractor) consumeOption(index int, text string) bool {
 }
 
 func (e *pathExtractor) consumeSpecOption(text string) bool {
-	if strings.HasPrefix(text, "--") || e.spec.singleDashLongOptions {
+	if strings.HasPrefix(text, "--") || e.spec.usesSingleDashLongOptions {
 		name, value, hasValue := strings.Cut(text, "=")
 
 		kind, ok := e.spec.options[name]
@@ -618,9 +627,10 @@ func (e *pathExtractor) consumeSpecOption(text string) bool {
 
 func (e *pathExtractor) applyOption(kind optionKind, value string, hasValue bool) {
 	switch kind {
+	case optionUnspecified:
 	case optionValue:
 		if !hasValue {
-			e.expect(pendingSkip, pathMustExist, 1)
+			e.expect(pendingSkip, pathRequirementMustExist, 1)
 		}
 	case optionValuePair:
 		remaining := optionValuePairLength
@@ -628,20 +638,20 @@ func (e *pathExtractor) applyOption(kind optionKind, value string, hasValue bool
 			remaining--
 		}
 
-		e.expect(pendingSkip, pathMustExist, remaining)
+		e.expect(pendingSkip, pathRequirementMustExist, remaining)
 	case optionCode:
 		e.programConsumed = true
 		if hasValue {
 			e.endArgumentsAfterCode()
 		} else {
-			e.expect(pendingCode, pathMustExist, 1)
+			e.expect(pendingCode, pathRequirementMustExist, 1)
 		}
 	case optionProgramFile:
 		e.programConsumed = true
 		if hasValue {
-			e.add(value, pathMustExist)
+			e.add(value, pathRequirementMustExist)
 		} else {
-			e.expect(pendingPath, pathMustExist, 1)
+			e.expect(pendingPath, pathRequirementMustExist, 1)
 		}
 	}
 }
@@ -659,12 +669,12 @@ func (e *pathExtractor) consumeFlagPath(text string) {
 	}
 
 	if directory != "" {
-		e.add(directory, pathMustExist)
+		e.add(directory, pathRequirementMustExist)
 
 		return
 	}
 
-	e.expect(pendingPath, pathMustExist, 1)
+	e.expect(pendingPath, pathRequirementMustExist, 1)
 }
 
 func (e *pathExtractor) flagAssignmentPath(text string) (string, pathRequirement, bool) {
@@ -672,7 +682,7 @@ func (e *pathExtractor) flagAssignmentPath(text string) (string, pathRequirement
 
 	value = strings.TrimSpace(value)
 	if !found || value == "" {
-		return "", 0, false
+		return "", pathRequirementUnspecified, false
 	}
 
 	if requirement, ok := pathRequirementForFlag(name); ok {
@@ -680,14 +690,14 @@ func (e *pathExtractor) flagAssignmentPath(text string) (string, pathRequirement
 	}
 
 	if e.skipsBareOperands() && !hasExplicitPathPrefix(value) {
-		return "", 0, false
+		return "", pathRequirementUnspecified, false
 	}
 
 	if isPathLike(value) || e.bareTokenResolvesToExistingPath(value) {
-		return value, pathMustExist, true
+		return value, pathRequirementMustExist, true
 	}
 
-	return "", 0, false
+	return "", pathRequirementUnspecified, false
 }
 
 func (e *pathExtractor) consumeGitOperand(text string) bool {
@@ -699,12 +709,12 @@ func (e *pathExtractor) consumeGitOperand(text string) bool {
 		return shouldSkipGitRefToken(e.commandName, e.gitSubcommand, text, e.afterDoubleDash)
 	}
 
-	if candidate, ok := e.candidate(text, pathParentMustExist); ok {
+	if candidate, ok := e.candidate(text, pathRequirementParentMustExist); ok {
 		e.gitOperands = append(e.gitOperands, candidate)
 	}
 
 	if hasExplicitPathPrefix(text) {
-		e.add(text, pathParentMustExist)
+		e.add(text, pathRequirementParentMustExist)
 	}
 
 	return true
@@ -715,7 +725,7 @@ func (e *pathExtractor) shouldSkipOperand(index int, text string) bool {
 		return false
 	}
 
-	if e.spec != nil && e.spec.positionalProgram && !e.programConsumed {
+	if e.spec != nil && e.spec.hasPositionalProgram && !e.programConsumed {
 		e.programConsumed = true
 
 		return true
@@ -730,7 +740,7 @@ func (e *pathExtractor) shouldSkipOperand(index int, text string) bool {
 	}
 
 	if hostPath, _, found := strings.Cut(text, ":"); found && !hasWindowsDrivePrefix(text) {
-		e.add(hostPath, pathParentMustExist)
+		e.add(hostPath, pathRequirementParentMustExist)
 
 		return true
 	}
@@ -745,7 +755,7 @@ func (e *pathExtractor) consumeContextualPath(index int, text string) bool {
 
 	if index == e.directoryTargetIndex {
 		if !strings.HasPrefix(text, "+") {
-			e.add(text, pathMustExist)
+			e.add(text, pathRequirementMustExist)
 		}
 
 		return true
@@ -755,7 +765,7 @@ func (e *pathExtractor) consumeContextualPath(index int, text string) bool {
 		e.recordCreated(text, e.createsParents)
 
 		if !e.createsParents {
-			e.add(text, pathParentMustExist)
+			e.add(text, pathRequirementParentMustExist)
 		}
 
 		return true
@@ -772,15 +782,15 @@ func (e *pathExtractor) consumeContextualPath(index int, text string) bool {
 func (e *pathExtractor) operandPathRequirement(index int) (pathRequirement, bool) {
 	switch {
 	case isEditorCommand(e.commandName):
-		return pathParentMustExist, true
-	case e.spec != nil && e.spec.inputOperands && e.programConsumed:
-		return pathMustExist, true
+		return pathRequirementParentMustExist, true
+	case e.spec != nil && e.spec.hasInputOperands && e.programConsumed:
+		return pathRequirementMustExist, true
 	case isBareFileReaderCommand(e.commandName):
-		return pathMustExist, true
+		return pathRequirementMustExist, true
 	case isCopyOrMoveCommand(e.commandName):
 		return copyOrMovePathRequirement(index, e.lastOperandIndex), true
 	default:
-		return 0, false
+		return pathRequirementUnspecified, false
 	}
 }
 
@@ -817,12 +827,12 @@ func (e *pathExtractor) add(value string, requirement pathRequirement) {
 }
 
 func (e *pathExtractor) addOutput(value string) {
-	e.add(value, pathParentMustExist)
+	e.add(value, pathRequirementParentMustExist)
 	e.recordCreated(value, false)
 }
 
 func (e *pathExtractor) recordCreated(value string, withParents bool) {
-	if candidate, ok := e.candidate(value, pathParentMustExist); ok {
+	if candidate, ok := e.candidate(value, pathRequirementParentMustExist); ok {
 		e.created = append(e.created, createdPath{candidate: candidate, withParents: withParents})
 	}
 }
@@ -837,7 +847,7 @@ func (e *pathExtractor) bareTokenResolvesToExistingPath(token string) bool {
 		return false
 	}
 
-	candidate, ok := e.candidate(token, pathMustExist)
+	candidate, ok := e.candidate(token, pathRequirementMustExist)
 	if !ok {
 		return false
 	}
@@ -881,7 +891,7 @@ func (e *pathExtractor) directoryChange() *directoryChange {
 	}
 
 	if e.directoryTargetIndex < 0 {
-		home := pathCandidate{value: "~", requirement: pathMustExist, expandEnv: false}
+		home := pathCandidate{value: "~", requirement: pathRequirementMustExist, expandEnv: false}
 
 		return &directoryChange{target: home, resolvable: e.commandName == "cd"}
 	}
@@ -889,7 +899,7 @@ func (e *pathExtractor) directoryChange() *directoryChange {
 	token := e.tokens[e.directoryTargetIndex]
 	text := strings.TrimSpace(token.text)
 
-	target, ok := tokenPathCandidate(token, text, pathMustExist)
+	target, ok := tokenPathCandidate(token, text, pathRequirementMustExist)
 	if !ok || text == "-" || strings.HasPrefix(text, "+") {
 		return &directoryChange{target: zeroPathCandidate(), resolvable: false}
 	}
@@ -904,14 +914,14 @@ func tokenPathCandidate(
 ) (pathCandidate, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" || token.dynamic || hasBraceExpansion(value) ||
-		(token.literalDollar && token.expandableDollar) {
+		(token.hasLiteralDollar && token.hasExpandableDollar) {
 		return pathCandidate{}, false
 	}
 
 	return pathCandidate{
 		value:       value,
 		requirement: requirement,
-		expandEnv:   !token.literalDollar,
+		expandEnv:   !token.hasLiteralDollar,
 	}, true
 }
 
@@ -1201,7 +1211,7 @@ func isFileDescriptorTarget(target string) bool {
 }
 
 func parseRedirectionToken(token commandToken) (redirection, bool) {
-	if token.operator || token.leadingQuoted {
+	if token.isOperator || token.leadingQuoted {
 		return redirection{}, false
 	}
 
@@ -1413,11 +1423,11 @@ func usesShortDirectoryFlag(commandName string) bool {
 func pathRequirementForFlag(name string) (pathRequirement, bool) {
 	switch name {
 	case "--dir", "--directory", "--file", "--input", "--path":
-		return pathMustExist, true
+		return pathRequirementMustExist, true
 	case "--output", "--out":
-		return pathParentMustExist, true
+		return pathRequirementParentMustExist, true
 	default:
-		return 0, false
+		return pathRequirementUnspecified, false
 	}
 }
 
@@ -1468,10 +1478,10 @@ func ignoresPathArguments(commandName string) bool {
 
 func copyOrMovePathRequirement(index int, lastOperandIndex int) pathRequirement {
 	if index == lastOperandIndex {
-		return pathParentMustExist
+		return pathRequirementParentMustExist
 	}
 
-	return pathMustExist
+	return pathRequirementMustExist
 }
 
 func isDirectoryChangeCommand(commandName string) bool {
@@ -1542,10 +1552,10 @@ func newArgumentSpecs() map[string]*argumentSpec {
 				"-F", "--field-separator", "-v", "--assign", "-i", "--include", "-l", "--load",
 			},
 		}),
-		positionalProgram:     true,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         false,
+		hasPositionalProgram:      true,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          false,
 	}, "awk", "gawk", "mawk", "nawk")
 	register(&argumentSpec{
 		options: optionKinds(map[optionKind][]string{
@@ -1553,10 +1563,10 @@ func newArgumentSpecs() map[string]*argumentSpec {
 			optionProgramFile: {"-f", "--file"},
 			optionValue:       {"-l", "--line-length"},
 		}),
-		positionalProgram:     true,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         true,
+		hasPositionalProgram:      true,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          true,
 	}, "sed", "gsed")
 	register(&argumentSpec{
 		options: optionKinds(map[optionKind][]string{
@@ -1564,10 +1574,10 @@ func newArgumentSpecs() map[string]*argumentSpec {
 			optionValue:       {"--indent", "-L"},
 			optionValuePair:   {"--arg", "--argjson", "--slurpfile", "--rawfile"},
 		}),
-		positionalProgram:     true,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         false,
+		hasPositionalProgram:      true,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          false,
 	}, "jq", "gojq")
 	register(findArgumentSpec(), "find", "gfind")
 	register(gitArgumentSpec(), "git")
@@ -1583,10 +1593,10 @@ func registerInterpreterArgumentSpecs(register func(*argumentSpec, ...string)) {
 				optionCode:  code,
 				optionValue: values,
 			}),
-			positionalProgram:     false,
-			codeEndsArguments:     true,
-			singleDashLongOptions: singleDashLong,
-			inputOperands:         false,
+			hasPositionalProgram:      false,
+			codeEndsArguments:         true,
+			usesSingleDashLongOptions: singleDashLong,
+			hasInputOperands:          false,
 		}
 	}
 
@@ -1626,10 +1636,10 @@ func patternSearchArgumentSpec() *argumentSpec {
 				"--group-separator",
 			},
 		}),
-		positionalProgram:     true,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         false,
+		hasPositionalProgram:      true,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          false,
 	}
 }
 
@@ -1648,10 +1658,10 @@ func ripgrepArgumentSpec() *argumentSpec {
 				"--regex-size-limit",
 			},
 		}),
-		positionalProgram:     true,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         false,
+		hasPositionalProgram:      true,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          false,
 	}
 }
 
@@ -1666,10 +1676,10 @@ func findArgumentSpec() *argumentSpec {
 				"-links", "-inum",
 			},
 		}),
-		positionalProgram:     false,
-		codeEndsArguments:     false,
-		singleDashLongOptions: true,
-		inputOperands:         false,
+		hasPositionalProgram:      false,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: true,
+		hasInputOperands:          false,
 	}
 }
 
@@ -1682,10 +1692,10 @@ func gitArgumentSpec() *argumentSpec {
 				"--shallow-since", "--shallow-exclude", "--author", "--grep",
 			},
 		}),
-		positionalProgram:     false,
-		codeEndsArguments:     false,
-		singleDashLongOptions: false,
-		inputOperands:         false,
+		hasPositionalProgram:      false,
+		codeEndsArguments:         false,
+		usesSingleDashLongOptions: false,
+		hasInputOperands:          false,
 	}
 }
 
@@ -1718,10 +1728,10 @@ func hasWindowsDrivePrefix(path string) bool {
 	return path[2] == '\\' || path[2] == '/'
 }
 
-func resolveCommandPath(pathCandidate string, workingDirectory string) (string, error) {
-	expandedPath, err := paths.ExpandTilde(pathCandidate)
+func resolveCommandPath(rawPath string, workingDirectory string) (string, error) {
+	expandedPath, err := paths.ExpandTilde(rawPath)
 	if err != nil {
-		return "", fmt.Errorf("expanding home directory in path %q: %w", pathCandidate, err)
+		return "", fmt.Errorf("expanding home directory in path %q: %w", rawPath, err)
 	}
 
 	if hasWindowsDrivePrefix(expandedPath) || filepath.IsAbs(expandedPath) {
@@ -1740,7 +1750,7 @@ func resolveCommandPath(pathCandidate string, workingDirectory string) (string, 
 }
 
 func commandPathMatchesRequirement(path string, requirement pathRequirement) (bool, error) {
-	if requirement == pathParentMustExist {
+	if requirement == pathRequirementParentMustExist {
 		parent := filepath.Dir(path)
 
 		return commandPathExists(parent)
@@ -1875,7 +1885,7 @@ func (t *commandTokenizer) consumeEscapedRune(char rune) {
 	}
 
 	if char == '$' {
-		t.token.literalDollar = true
+		t.token.hasLiteralDollar = true
 	}
 
 	if t.keepEscapeBackslash(char) {
@@ -1901,7 +1911,7 @@ func (t *commandTokenizer) consumeSingleQuotedRune(char rune) {
 	}
 
 	if char == '$' {
-		t.token.literalDollar = true
+		t.token.hasLiteralDollar = true
 	}
 
 	t.write(char)
@@ -2030,7 +2040,7 @@ func (t *commandTokenizer) consumeGroupingRune(index int) int {
 		t.substitutionDepth = 1
 		t.token.dynamic = true
 
-		return shortOptionLength
+		return twoRuneOperatorLength
 	case char == '(' && t.hasToken && !t.token.quoted &&
 		(t.current.String() == "<" || t.current.String() == ">"):
 		t.write(char)
@@ -2051,7 +2061,7 @@ func (t *commandTokenizer) emitOperatorRun(index int, single string, doubles map
 	if double, ok := doubles[t.peek(index)]; ok {
 		t.emitOperator(double)
 
-		return shortOptionLength
+		return twoRuneOperatorLength
 	}
 
 	t.emitOperator(single)
@@ -2077,7 +2087,7 @@ func (t *commandTokenizer) markDollar(index int) {
 	if char == '`' || (char == '$' && t.peek(index) == '(') {
 		t.token.dynamic = true
 	} else if char == '$' {
-		t.token.expandableDollar = true
+		t.token.hasExpandableDollar = true
 	}
 }
 
@@ -2106,13 +2116,13 @@ func (t *commandTokenizer) write(char rune) {
 func (t *commandTokenizer) emitOperator(operator string) {
 	t.appendToken()
 	t.tokens = append(t.tokens, commandToken{
-		text:             operator,
-		operator:         true,
-		quoted:           false,
-		leadingQuoted:    false,
-		literalDollar:    false,
-		expandableDollar: false,
-		dynamic:          false,
+		text:                operator,
+		isOperator:          true,
+		quoted:              false,
+		leadingQuoted:       false,
+		hasLiteralDollar:    false,
+		hasExpandableDollar: false,
+		dynamic:             false,
 	})
 }
 
@@ -2194,20 +2204,20 @@ func (t *commandTokenizer) skipHeredocBodies(start int) int {
 
 func zeroCommandToken() commandToken {
 	return commandToken{
-		text:             "",
-		operator:         false,
-		quoted:           false,
-		leadingQuoted:    false,
-		literalDollar:    false,
-		expandableDollar: false,
-		dynamic:          false,
+		text:                "",
+		isOperator:          false,
+		quoted:              false,
+		leadingQuoted:       false,
+		hasLiteralDollar:    false,
+		hasExpandableDollar: false,
+		dynamic:             false,
 	}
 }
 
 func zeroPathCandidate() pathCandidate {
 	return pathCandidate{
 		value:       "",
-		requirement: 0,
+		requirement: pathRequirementUnspecified,
 		expandEnv:   false,
 	}
 }

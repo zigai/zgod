@@ -24,7 +24,7 @@ import (
 
 func TestPublishPendingRecordDoesNotOverwriteExistingFile(t *testing.T) {
 	dir := t.TempDir()
-	tmpPath := filepath.Join(dir, ".tmp-record.json")
+	tempPath := filepath.Join(dir, ".tmp-record.json")
 
 	finalPath := filepath.Join(dir, "record.json")
 	if err := os.WriteFile(finalPath, []byte("first"), 0o600); err != nil {
@@ -32,7 +32,7 @@ func TestPublishPendingRecordDoesNotOverwriteExistingFile(t *testing.T) {
 	}
 
 	if err := publishPendingRecordFile(
-		tmpPath,
+		tempPath,
 		finalPath,
 		[]byte("second"),
 	); !errors.Is(
@@ -47,7 +47,7 @@ func TestPublishPendingRecordDoesNotOverwriteExistingFile(t *testing.T) {
 		t.Fatalf("existing record = %q, error: %v", data, err)
 	}
 
-	if _, err = os.Lstat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+	if _, err = os.Lstat(tempPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary record remains: %v", err)
 	}
 }
@@ -97,15 +97,15 @@ func TestInsertRecordWithRetryWaitsForBusyDatabase(t *testing.T) {
 
 	<-committed
 
-	repo := db.NewHistoryRepo(locker)
+	store := db.NewHistoryStore(locker)
 
-	entries, err := repo.ListAll()
+	entries, err := store.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 2 {
-		t.Fatalf("ListAll() returned %d entries, want 2", len(entries))
+		t.Fatalf("List() returned %d entries, want 2", len(entries))
 	}
 
 	if got, want := entries[1].Command, "recorded after lock"; got != want {
@@ -127,7 +127,7 @@ func TestInsertRecordWithRetryQueuesAndFlushesWhenWriteLockUnavailable(t *testin
 	lockDone := make(chan error, 1)
 
 	go func() {
-		err := db.WithDatabaseWriteLock(context.Background(), dbPath, func() error {
+		err := db.WithWriteLock(context.Background(), dbPath, func() error {
 			close(lockAcquired)
 			<-releaseLock
 
@@ -171,13 +171,13 @@ func TestInsertRecordWithRetryQueuesAndFlushesWhenWriteLockUnavailable(t *testin
 
 	defer func() { _ = database.Close() }()
 
-	entries, err := db.NewHistoryRepo(database).ListAll()
+	entries, err := db.NewHistoryStore(database).List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 2 {
-		t.Fatalf("ListAll() returned %d entries, want 2", len(entries))
+		t.Fatalf("List() returned %d entries, want 2", len(entries))
 	}
 
 	if got, want := entries[0].Command, "queued while lock held"; got != want {
@@ -309,7 +309,7 @@ func TestPendingRecordRemovalFailureDoesNotReplay(t *testing.T) {
 
 	defer func() { _ = database.Close() }()
 
-	entries, err := db.NewHistoryRepo(database).ListAll()
+	entries, err := db.NewHistoryStore(database).List()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func storePropertyHistory(
 
 	stored := append([]db.HistoryEntry(nil), entries...)
 	for index, entry := range entries {
-		id, err := db.NewHistoryRepo(database).Insert(entry)
+		id, err := db.NewHistoryStore(database).Insert(entry)
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -376,7 +376,7 @@ func storePropertyHistory(
 func readPropertyHistory(check historyTestReporter, database *sql.DB) []db.HistoryEntry {
 	check.Helper()
 
-	entries, err := db.NewHistoryRepo(database).ListAll()
+	entries, err := db.NewHistoryStore(database).List()
 	if err != nil {
 		check.Fatal(err)
 	}

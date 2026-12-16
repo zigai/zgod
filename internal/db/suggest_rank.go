@@ -20,25 +20,25 @@ const (
 	msPerHour = float64(time.Hour / time.Millisecond)
 	msPerDay  = 24 * msPerHour
 
-	halfLifeShortMS   = 12 * msPerHour
-	halfLifeMediumMS  = 14 * msPerDay
-	halfLifeLongMS    = 90 * msPerDay
-	halfLifeSessionMS = 2 * msPerHour
-	halfLifeTransMS   = 30 * msPerDay
+	halfLifeShortMS      = 12 * msPerHour
+	halfLifeMediumMS     = 14 * msPerDay
+	halfLifeLongMS       = 90 * msPerDay
+	halfLifeSessionMS    = 2 * msPerHour
+	halfLifeTransitionMS = 30 * msPerDay
 
 	freshnessWeightShort  = 0.45
 	freshnessWeightMedium = 0.40
 	freshnessWeightLong   = 0.15
 
-	scopeWeightCWD         = 4.0
-	scopeWeightSession     = 3.0
-	scopeWeightRepo        = 2.2
-	scopeWeightGlobal      = 1.0
-	scopeWeightTransDir    = 2.5
-	scopeWeightTransGlobal = 1.2
+	scopeWeightCWD              = 4.0
+	scopeWeightSession          = 3.0
+	scopeWeightRepo             = 2.2
+	scopeWeightGlobal           = 1.0
+	scopeWeightTransitionDir    = 2.5
+	scopeWeightTransitionGlobal = 1.2
 
-	transDecayFloor = 0.30
-	transDecaySpan  = 0.70
+	transitionDecayFloor = 0.30
+	transitionDecaySpan  = 0.70
 
 	oneOffGraceAgeMS      = int64(time.Hour / time.Millisecond)
 	oneOffStaleAgeMS      = int64(24 * time.Hour / time.Millisecond)
@@ -55,35 +55,35 @@ const (
 type suggestCandidate struct {
 	command string
 
-	globalRuns      int
-	globalSuccesses int
-	globalLastTS    int64
-	globalLastOKTS  int64
-	globalLastExit  int
+	globalRuns       int
+	globalSuccesses  int
+	globalLastTSMS   int64
+	globalLastOKTSMS int64
+	globalLastExit   int
 
-	cwdRuns      int
-	cwdSuccesses int
-	cwdLastTS    int64
-	cwdLastOKTS  int64
+	cwdRuns       int
+	cwdSuccesses  int
+	cwdLastTSMS   int64
+	cwdLastOKTSMS int64
 
-	repoRuns      int
-	repoSuccesses int
-	repoLastTS    int64
-	repoLastOKTS  int64
+	repoRuns       int
+	repoSuccesses  int
+	repoLastTSMS   int64
+	repoLastOKTSMS int64
 
-	sessionRuns   int
-	sessionLastTS int64
+	sessionRuns     int
+	sessionLastTSMS int64
 
-	transDirCount     int
-	transDirLastTS    int64
-	transGlobalCount  int
-	transGlobalLastTS int64
+	transitionDirCount       int
+	transitionDirLastTSMS    int64
+	transitionGlobalCount    int
+	transitionGlobalLastTSMS int64
 }
 
 type rankedSuggestion struct {
-	command string
-	score   float64
-	lastTS  int64
+	command  string
+	score    float64
+	lastTSMS int64
 }
 
 func rankSuggestCandidates(
@@ -107,9 +107,9 @@ func rankSuggestCandidates(
 		}
 
 		ranked = append(ranked, rankedSuggestion{
-			command: candidate.command,
-			score:   scoreSuggestCandidate(candidate, refMS),
-			lastTS:  candidateEffectiveTS(candidate),
+			command:  candidate.command,
+			score:    scoreSuggestCandidate(candidate, refMS),
+			lastTSMS: candidateEffectiveTSMS(candidate),
 		})
 	}
 
@@ -179,28 +179,28 @@ func isCleanTerminationExit(exitCode int) bool {
 }
 
 func referenceTimestampMS(candidates map[string]*suggestCandidate, nowMS int64) int64 {
-	var maxTS int64
+	var maxTSMS int64
 	for _, c := range candidates {
-		if ts := candidateEffectiveTS(c); ts > maxTS {
-			maxTS = ts
+		if ts := candidateEffectiveTSMS(c); ts > maxTSMS {
+			maxTSMS = ts
 		}
 	}
 
-	if maxTS < realEpochThresholdMS {
-		return maxTS
+	if maxTSMS < realEpochThresholdMS {
+		return maxTSMS
 	}
 
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
 	}
 
-	return max(nowMS, maxTS)
+	return max(nowMS, maxTSMS)
 }
 
-func candidateEffectiveTS(c *suggestCandidate) int64 {
-	best := max(c.globalLastOKTS, c.cwdLastOKTS, c.repoLastOKTS, c.sessionLastTS)
+func candidateEffectiveTSMS(c *suggestCandidate) int64 {
+	best := max(c.globalLastOKTSMS, c.cwdLastOKTSMS, c.repoLastOKTSMS, c.sessionLastTSMS)
 	if best == 0 || c.globalSuccesses > 0 || isCleanTerminationExit(c.globalLastExit) {
-		best = max(best, c.cwdLastTS, c.repoLastTS, c.globalLastTS)
+		best = max(best, c.cwdLastTSMS, c.repoLastTSMS, c.globalLastTSMS)
 	}
 
 	return best
@@ -210,53 +210,53 @@ func scoreSuggestCandidate(c *suggestCandidate, refMS int64) float64 {
 	var score float64
 
 	if c.cwdRuns > 0 {
-		ts := max(c.cwdLastTS, c.cwdLastOKTS)
+		ts := max(c.cwdLastTSMS, c.cwdLastOKTSMS)
 		score += scopeWeightCWD * scopeFrecency(c.cwdRuns, refMS-ts)
 	}
 
 	if c.repoRuns > 0 {
-		ts := max(c.repoLastTS, c.repoLastOKTS)
+		ts := max(c.repoLastTSMS, c.repoLastOKTSMS)
 		score += scopeWeightRepo * scopeFrecency(c.repoRuns, refMS-ts)
 	}
 
 	if c.sessionRuns > 0 {
-		age := max(refMS-c.sessionLastTS, 0)
+		ageMS := max(refMS-c.sessionLastTSMS, 0)
 		score += scopeWeightSession * (1.0 + math.Log1p(float64(c.sessionRuns))) * recencyDecay(
-			age,
+			ageMS,
 			halfLifeSessionMS,
 		)
 	}
 
 	if c.globalRuns > 0 {
-		ts := c.globalLastOKTS
+		ts := c.globalLastOKTSMS
 		if ts == 0 {
-			ts = c.globalLastTS
+			ts = c.globalLastTSMS
 		}
 
 		score += scopeWeightGlobal * scopeFrecency(c.globalRuns, refMS-ts)
 	}
 
-	if c.transDirCount > 0 {
-		age := max(refMS-c.transDirLastTS, 0)
-		score += scopeWeightTransDir * math.Log1p(float64(c.transDirCount)) *
-			(transDecayFloor + transDecaySpan*recencyDecay(age, halfLifeTransMS))
+	if c.transitionDirCount > 0 {
+		ageMS := max(refMS-c.transitionDirLastTSMS, 0)
+		score += scopeWeightTransitionDir * math.Log1p(float64(c.transitionDirCount)) *
+			(transitionDecayFloor + transitionDecaySpan*recencyDecay(ageMS, halfLifeTransitionMS))
 	}
 
-	if c.transGlobalCount > 0 {
-		age := max(refMS-c.transGlobalLastTS, 0)
-		score += scopeWeightTransGlobal * math.Log1p(float64(c.transGlobalCount)) *
-			(transDecayFloor + transDecaySpan*recencyDecay(age, halfLifeTransMS))
+	if c.transitionGlobalCount > 0 {
+		ageMS := max(refMS-c.transitionGlobalLastTSMS, 0)
+		score += scopeWeightTransitionGlobal * math.Log1p(float64(c.transitionGlobalCount)) *
+			(transitionDecayFloor + transitionDecaySpan*recencyDecay(ageMS, halfLifeTransitionMS))
 	}
 
 	if c.globalRuns == 1 {
-		age := max(refMS-candidateEffectiveTS(c), 0)
-		if age > oneOffStaleAgeMS {
+		ageMS := max(refMS-candidateEffectiveTSMS(c), 0)
+		if ageMS > oneOffStaleAgeMS {
 			score *= oneOffStaleMultiplier
-		} else if age > oneOffGraceAgeMS {
+		} else if ageMS > oneOffGraceAgeMS {
 			score *= oneOffWarmMultiplier
 		}
 
-		if age > oneOffGraceAgeMS && hasEphemeralPath(c.command) {
+		if ageMS > oneOffGraceAgeMS && hasEphemeralPath(c.command) {
 			score *= ephemeralMultiplier
 		}
 	}
@@ -295,8 +295,8 @@ func compareRankedSuggestions(a rankedSuggestion, b rankedSuggestion) int {
 		return cmp.Compare(b.score, a.score)
 	}
 
-	if a.lastTS != b.lastTS {
-		return cmp.Compare(b.lastTS, a.lastTS)
+	if a.lastTSMS != b.lastTSMS {
+		return cmp.Compare(b.lastTSMS, a.lastTSMS)
 	}
 
 	return cmp.Compare(a.command, b.command)

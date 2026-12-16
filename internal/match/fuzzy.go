@@ -17,16 +17,16 @@ const (
 type (
 	FuzzyMatcher    struct{}
 	fuzzyScoreState struct {
-		lastRune               rune
-		lastASCII              byte
-		patternIndex           int
-		bestScore              int
-		matchedIndex           int
-		currAdjacentMatchBonus int
-		lastMatchedIndex       int
-		matchedCount           int
-		totalScore             int
-		lastIndex              int
+		lastRune                  rune
+		lastASCII                 byte
+		patternIndex              int
+		bestScore                 int
+		matchedIndex              int
+		currentAdjacentMatchBonus int
+		lastMatchedIndex          int
+		matchedCount              int
+		totalScore                int
+		lastIndex                 int
 	}
 )
 
@@ -258,16 +258,16 @@ func fuzzyScore(patternRunes []rune, candidate string) (int, bool) {
 
 func newFuzzyScoreState() fuzzyScoreState {
 	return fuzzyScoreState{
-		lastRune:               0,
-		lastASCII:              0,
-		patternIndex:           0,
-		bestScore:              -1,
-		matchedIndex:           -1,
-		currAdjacentMatchBonus: 0,
-		lastMatchedIndex:       -1,
-		matchedCount:           0,
-		totalScore:             0,
-		lastIndex:              0,
+		lastRune:                  0,
+		lastASCII:                 0,
+		patternIndex:              0,
+		bestScore:                 -1,
+		matchedIndex:              -1,
+		currentAdjacentMatchBonus: 0,
+		lastMatchedIndex:          -1,
+		matchedCount:              0,
+		totalScore:                0,
+		lastIndex:                 0,
 	}
 }
 
@@ -310,8 +310,8 @@ func (s *fuzzyScoreState) scoreWithAdjacency(score int) int {
 		return score
 	}
 
-	bonus := fuzzyAdjacentCharBonus(s.lastIndex, s.lastMatchedIndex, s.currAdjacentMatchBonus)
-	s.currAdjacentMatchBonus += bonus
+	bonus := fuzzyAdjacentCharBonus(s.lastIndex, s.lastMatchedIndex, s.currentAdjacentMatchBonus)
+	s.currentAdjacentMatchBonus += bonus
 
 	return score + bonus
 }

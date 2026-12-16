@@ -122,7 +122,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 	}
 
 	sessionID, _ := cmd.Flags().GetString("session")
-	hostname := getHostname()
+	hostname := currentHostname()
 
 	entry := db.HistoryEntry{
 		ID:          0,
@@ -146,7 +146,7 @@ func insertRecordWithRetry(dbPath string, entry db.HistoryEntry) error {
 	ctx, cancel := context.WithTimeout(context.Background(), recordWriteLockTimeout)
 	defer cancel()
 
-	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err := db.WithWriteLock(ctx, dbPath, func() error {
 		return insertRecordWithQuarantine(dbPath, entry)
 	})
 	if shouldQueuePendingRecord(err) {
@@ -211,18 +211,18 @@ func shouldQueuePendingRecord(err error) bool {
 }
 
 func isRecordWriterContention(err error) bool {
-	return db.IsBusyError(err) || errors.Is(err, db.ErrDatabaseWriteLockTimeout)
+	return db.IsBusyError(err) || errors.Is(err, db.ErrWriteLockTimeout)
 }
 
 func insertRecordLocked(database *sql.DB, entry db.HistoryEntry, pendingName string) error {
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 
 	return retryRecordOnBusy(func() error {
 		var err error
 		if pendingName == "" {
-			_, err = repo.Insert(entry)
+			_, err = store.Insert(entry)
 		} else {
-			err = repo.InsertPending(pendingName, entry)
+			err = store.InsertPending(pendingName, entry)
 		}
 
 		if err != nil {
@@ -293,10 +293,10 @@ func queuePendingRecord(dbPath string, entry db.HistoryEntry) error {
 
 	for attempt := range recordPendingNameAttempts {
 		name := pendingRecordFileName(entry, attempt)
-		tmpPath := filepath.Join(dir, recordPendingTempPrefix+name)
+		tempPath := filepath.Join(dir, recordPendingTempPrefix+name)
 		finalPath := filepath.Join(dir, name)
 
-		if err = publishPendingRecordFile(tmpPath, finalPath, data); errors.Is(err, os.ErrExist) {
+		if err = publishPendingRecordFile(tempPath, finalPath, data); errors.Is(err, os.ErrExist) {
 			continue
 		}
 
@@ -321,18 +321,18 @@ func pendingRecordFileName(entry db.HistoryEntry, attempt int) string {
 	)
 }
 
-func publishPendingRecordFile(tmpPath string, finalPath string, data []byte) error {
-	if err := writePendingRecordFile(tmpPath, data); err != nil {
+func publishPendingRecordFile(tempPath string, finalPath string, data []byte) error {
+	if err := writePendingRecordFile(tempPath, data); err != nil {
 		return err
 	}
 
 	// The exclusive temporary name prevents another publisher from racing this destination check.
 	_, err := os.Lstat(finalPath)
 	if err == nil {
-		if removeErr := os.Remove(tmpPath); removeErr != nil {
+		if removeErr := os.Remove(tempPath); removeErr != nil {
 			return fmt.Errorf(
 				"removing temporary pending history record %q: %w",
-				tmpPath,
+				tempPath,
 				removeErr,
 			)
 		}
@@ -341,7 +341,7 @@ func publishPendingRecordFile(tmpPath string, finalPath string, data []byte) err
 	}
 
 	if !errors.Is(err, os.ErrNotExist) {
-		removeErr := os.Remove(tmpPath)
+		removeErr := os.Remove(tempPath)
 
 		return fmt.Errorf(
 			"checking pending history record %q: %w",
@@ -350,8 +350,8 @@ func publishPendingRecordFile(tmpPath string, finalPath string, data []byte) err
 		)
 	}
 
-	if err = os.Rename(tmpPath, finalPath); err != nil {
-		removeErr := os.Remove(tmpPath)
+	if err = os.Rename(tempPath, finalPath); err != nil {
+		removeErr := os.Remove(tempPath)
 
 		return fmt.Errorf(
 			"publishing pending history record %q: %w",
@@ -397,7 +397,7 @@ func pendingRecordPaths(dbPath string) ([]string, error) {
 		return nil, fmt.Errorf("reading pending history directory %q: %w", dir, err)
 	}
 
-	paths := make([]string, 0, len(entries))
+	pendingPaths := make([]string, 0, len(entries))
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -407,16 +407,16 @@ func pendingRecordPaths(dbPath string) ([]string, error) {
 			continue
 		}
 
-		paths = append(paths, filepath.Join(dir, name))
+		pendingPaths = append(pendingPaths, filepath.Join(dir, name))
 	}
 
-	return paths, nil
+	return pendingPaths, nil
 }
 
-func drainPendingRecordsLocked(database *sql.DB, paths []string) error {
+func drainPendingRecordsLocked(database *sql.DB, pendingPaths []string) error {
 	var failures []error
 
-	for _, path := range paths {
+	for _, path := range pendingPaths {
 		err := flushPendingRecordLocked(database, path)
 		if err == nil || errors.Is(err, errPendingRecordUnreadable) {
 			continue
@@ -463,7 +463,7 @@ func flushPendingRecordLocked(database *sql.DB, path string) error {
 			removed = true
 		}
 
-		if err := db.NewHistoryRepo(database).
+		if err := db.NewHistoryStore(database).
 			DeletePendingReceipt(filepath.Base(path)); err != nil {
 			return fmt.Errorf("cleaning up pending history receipt: %w", err)
 		}
@@ -539,7 +539,7 @@ func parseRecordTimingMS(cmd *cobra.Command, nowMS int64) (int64, int64, error) 
 	return timestampMS, durationMS, nil
 }
 
-func getHostname() string {
+func currentHostname() string {
 	h, _ := os.Hostname()
 	return h
 }

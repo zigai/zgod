@@ -225,8 +225,8 @@ func validateSubcommandArgs(root *cobra.Command, args []string) error {
 			return nil
 		}
 
-		next := findSubcommand(cur, arg)
-		if next == nil {
+		next, ok := lookupSubcommand(cur, arg)
+		if !ok {
 			return fmt.Errorf("%w: unknown command %q for %q", errUsage, arg, cur.CommandPath())
 		}
 
@@ -236,14 +236,14 @@ func validateSubcommandArgs(root *cobra.Command, args []string) error {
 	return nil
 }
 
-func findSubcommand(cmd *cobra.Command, name string) *cobra.Command {
+func lookupSubcommand(cmd *cobra.Command, name string) (*cobra.Command, bool) {
 	for _, child := range cmd.Commands() {
 		if child.Name() == name || slices.Contains(child.Aliases, name) {
-			return child
+			return child, true
 		}
 	}
 
-	return nil
+	return nil, false
 }
 
 func flagConsumesNextArg(cmd *cobra.Command, arg string) bool {

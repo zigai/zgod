@@ -173,7 +173,7 @@ func TestRegexMatcherLiteralFastPathMatchesCaseInsensitiveSubstring(t *testing.T
 	m := &RegexMatcher{}
 	candidates := []string{"Git Checkout", "go build", "docker compose"}
 
-	matches := m.MatchCommands("git", candidates, nil)
+	matches := m.MatchWithoutRangesInto("git", candidates, nil)
 	if len(matches) != 1 {
 		t.Fatalf("literal regex matched %d candidates, want 1", len(matches))
 	}
@@ -207,7 +207,7 @@ func TestRegexMatcherLiteralUnicodeFoldDifferential(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fullMatches := m.Match(tt.pattern, candidates)
-			literalMatches := m.MatchCommands(tt.pattern, candidates, nil)
+			literalMatches := m.MatchWithoutRangesInto(tt.pattern, candidates, nil)
 
 			if len(literalMatches) != len(fullMatches) {
 				t.Fatalf(

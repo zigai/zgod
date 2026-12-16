@@ -47,7 +47,7 @@ func runFishSearchProtocol(t *testing.T, result string, code string, want string
 		t.Fatal(err)
 	}
 
-	script, err := InitScript(Fish, InitOptions{BinPath: fake})
+	script, err := InitScript(ShellFish, InitOptions{BinPath: fake})
 	if err != nil {
 		t.Fatal(err)
 	}

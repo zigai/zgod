@@ -10,21 +10,27 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func tryLockDatabaseFile(file *os.File) error {
+func tryLockDatabaseFile(file *os.File) (bool, error) {
 	var overlapped windows.Overlapped
 
-	if err := windows.LockFileEx(
+	err := windows.LockFileEx(
 		windows.Handle(file.Fd()),
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
 		0,
 		1,
 		0,
 		&overlapped,
-	); err != nil {
-		return fmt.Errorf("locking database lock file with LockFileEx: %w", err)
+	)
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return false, nil
 	}
 
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("locking database lock file with LockFileEx: %w", err)
+	}
+
+	return true, nil
 }
 
 func unlockDatabaseFile(file *os.File) error {
@@ -35,9 +41,4 @@ func unlockDatabaseFile(file *os.File) error {
 	}
 
 	return nil
-}
-
-func isDatabaseFileLockBusy(err error) bool {
-	return errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
-		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }

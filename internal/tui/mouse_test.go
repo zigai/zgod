@@ -110,7 +110,7 @@ func TestHandleMouseFooterShortcutCyclesMode(t *testing.T) {
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
-		testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
+		testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
 		m.footerBodyY(),
 	)
 
@@ -168,7 +168,7 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
-		testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
+		testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
 		m.footerBodyY(),
 	)
 
@@ -179,12 +179,12 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 		Action: tea.MouseActionMotion,
 	})
 
-	if got, want := m.hoverFooterAction, footerShortcutModeNext; got != want {
-		t.Fatalf("hoverFooterAction = %v, want %v", got, want)
+	if got, want := m.hoveredFooterAction, footerActionModeNext; got != want {
+		t.Fatalf("hoveredFooterAction = %v, want %v", got, want)
 	}
 
 	_ = m.renderFooterLeft(m.width)
-	if got, want := m.footerCache.hoveredAction, footerShortcutModeNext; got != want {
+	if got, want := m.footerCache.hoveredAction, footerActionModeNext; got != want {
 		t.Fatalf("footerCache.hoveredAction = %v, want %v", got, want)
 	}
 }
@@ -196,7 +196,7 @@ func TestHandleMouseClickIndicatorSetsMode(t *testing.T) {
 	m.width = 200
 	m.input.Width = max(m.width-4, 1)
 	m.terminalHeight = 24
-	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, indicatorModeGlob), 0)
+	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, indicatorActionModeGlob), 0)
 
 	_, cmd := m.handleMouse(tea.MouseMsg{
 		X:      x,
@@ -216,7 +216,7 @@ func TestHandleMouseClickIndicatorSetsMode(t *testing.T) {
 
 func testMouseModel(entryCount int, height int) *Model {
 	cfg := config.Default()
-	m := NewModel(cfg, nil, "", "", height, false, "")
+	m := NewModel(cfg, nil, ModelOptions{Height: height})
 	m.loadingHistory = false
 	m.historyComplete = true
 	m.terminalHeight = 24
@@ -250,7 +250,7 @@ func testMouseFirstResultBodyY(m *Model) int {
 	return layout.resultsStartY + headerRows
 }
 
-func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action footerShortcutAction) int {
+func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action footerAction) int {
 	t.Helper()
 
 	x := 1
@@ -355,7 +355,7 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 
 	layout := m.panelLayout()
 	_, _ = m.handleMouse(tea.MouseMsg{
-		X:      layout.bodyOriginX + testMouseFooterShortcutBodyX(t, m, footerShortcutModeNext),
+		X:      layout.bodyOriginX + testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
 		Y:      footerScreenY,
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,

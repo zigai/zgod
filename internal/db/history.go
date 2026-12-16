@@ -9,16 +9,16 @@ import (
 )
 
 const (
-	maxCandidatePrealloc  = 10000
-	nanosecondThresholdMS = 100_000_000_000_000_000
-	microsecondThreshold  = 100_000_000_000_000
-	nanosPerMillisecond   = 1_000_000
-	microsPerMillisecond  = 1_000
-	commandNotFoundExit   = 127
+	maxCandidatePrealloc = 10000
+	nanosecondThreshold  = 100_000_000_000_000_000
+	microsecondThreshold = 100_000_000_000_000
+	nanosPerMillisecond  = 1_000_000
+	microsPerMillisecond = 1_000
+	commandNotFoundExit  = 127
 )
 
 func NormalizeTimestampMS(tsMS int64) int64 {
-	if tsMS >= nanosecondThresholdMS {
+	if tsMS >= nanosecondThreshold {
 		return tsMS / nanosPerMillisecond
 	}
 
@@ -40,12 +40,12 @@ type HistoryEntry struct {
 	Hostname    string
 }
 
-type HistoryRepo struct {
+type HistoryStore struct {
 	db *sql.DB
 }
 
-func NewHistoryRepo(db *sql.DB) *HistoryRepo {
-	return &HistoryRepo{db: db}
+func NewHistoryStore(db *sql.DB) *HistoryStore {
+	return &HistoryStore{db: db}
 }
 
 func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
@@ -118,17 +118,17 @@ func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
 	return rowsAffected > 0, nil
 }
 
-func (r *HistoryRepo) Insert(entry HistoryEntry) (int64, error) {
-	return r.insert(entry, "")
+func (s *HistoryStore) Insert(entry HistoryEntry) (int64, error) {
+	return s.insert(entry, "")
 }
 
-func (r *HistoryRepo) InsertPending(name string, entry HistoryEntry) error {
-	_, err := r.insert(entry, name)
+func (s *HistoryStore) InsertPending(name string, entry HistoryEntry) error {
+	_, err := s.insert(entry, name)
 	return err
 }
 
-func (r *HistoryRepo) DeletePendingReceipt(name string) error {
-	_, err := r.db.ExecContext(
+func (s *HistoryStore) DeletePendingReceipt(name string) error {
+	_, err := s.db.ExecContext(
 		context.Background(),
 		`DELETE FROM pending_record WHERE name = ?`,
 		name,
@@ -140,10 +140,10 @@ func (r *HistoryRepo) DeletePendingReceipt(name string) error {
 	return nil
 }
 
-func (r *HistoryRepo) Delete(id int64) error {
+func (s *HistoryStore) Delete(id int64) error {
 	ctx := context.Background()
 
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("starting delete transaction: %w", err)
 	}
@@ -179,8 +179,8 @@ func (r *HistoryRepo) Delete(id int64) error {
 	return nil
 }
 
-func (r *HistoryRepo) Recent(limit int) ([]HistoryEntry, error) {
-	rows, err := r.db.QueryContext(
+func (s *HistoryStore) Recent(limit int) ([]HistoryEntry, error) {
+	rows, err := s.db.QueryContext(
 		context.Background(),
 		`SELECT id, ts_ms, duration, exit_code, command, directory, session_id, hostname
 		 FROM history
@@ -196,8 +196,8 @@ func (r *HistoryRepo) Recent(limit int) ([]HistoryEntry, error) {
 	return scanEntries(rows)
 }
 
-func (r *HistoryRepo) RecentInDir(dir string, limit int) ([]HistoryEntry, error) {
-	rows, err := r.db.QueryContext(
+func (s *HistoryStore) RecentInDir(dir string, limit int) ([]HistoryEntry, error) {
+	rows, err := s.db.QueryContext(
 		context.Background(),
 		`SELECT id, ts_ms, duration, exit_code, command, directory, session_id, hostname
 		 FROM history WHERE directory = ?
@@ -213,8 +213,8 @@ func (r *HistoryRepo) RecentInDir(dir string, limit int) ([]HistoryEntry, error)
 	return scanEntries(rows)
 }
 
-func (r *HistoryRepo) ListAll() ([]HistoryEntry, error) {
-	rows, err := r.db.QueryContext(
+func (s *HistoryStore) List() ([]HistoryEntry, error) {
+	rows, err := s.db.QueryContext(
 		context.Background(),
 		`SELECT id, ts_ms, duration, exit_code, command, directory, session_id, hostname
 		 FROM history
@@ -229,8 +229,8 @@ func (r *HistoryRepo) ListAll() ([]HistoryEntry, error) {
 	return scanEntries(rows)
 }
 
-func (r *HistoryRepo) ForEach(ctx context.Context, visit func(HistoryEntry) error) error {
-	rows, err := r.db.QueryContext(
+func (s *HistoryStore) ForEach(ctx context.Context, visit func(HistoryEntry) error) error {
+	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, ts_ms, duration, exit_code, command, directory, session_id, hostname
 		 FROM history
@@ -263,47 +263,42 @@ func (r *HistoryRepo) ForEach(ctx context.Context, visit func(HistoryEntry) erro
 	return nil
 }
 
-func (r *HistoryRepo) FetchCandidates(
-	limit int,
-	dedupe bool,
-	failFilter FailFilterMode,
-) ([]HistoryEntry, error) {
-	return r.FetchCandidatesInDir(limit, dedupe, failFilter, "")
+//exhaustruct:optional
+type CandidateOptions struct {
+	Limit      int
+	Dedupe     bool
+	FailFilter FailFilterMode
+	CWD        string
 }
 
-func (r *HistoryRepo) FetchCandidatesInDir(
-	limit int,
-	dedupe bool,
-	failFilter FailFilterMode,
-	dir string,
-) ([]HistoryEntry, error) {
+func (s *HistoryStore) FetchCandidates(opts CandidateOptions) ([]HistoryEntry, error) {
 	ctx := context.Background()
 
-	if dedupe && failFilter == FailFilterInclude && dir == "" {
-		entries, err := r.fetchLatestCommandCandidates(ctx, limit)
+	if opts.Dedupe && opts.FailFilter == FailFilterInclude && opts.CWD == "" {
+		entries, err := s.fetchLatestCommandCandidates(ctx, opts.Limit)
 		if !isMissingTableError(err, "latest_command") {
 			return entries, err
 		}
 	}
 
-	query, args := candidateQuery(failFilter, dir)
+	query, args := candidateQuery(opts.FailFilter, opts.CWD)
 
 	query += " ORDER BY ts_ms DESC, id DESC"
 	// Deduplication skips rows in Go, so SQL cannot know how many rows reach the limit.
-	if !dedupe && limit > 0 {
+	if !opts.Dedupe && opts.Limit > 0 {
 		query += " LIMIT ?"
 
-		args = append(args, limit)
+		args = append(args, opts.Limit)
 	}
 
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying history candidates: %w", err)
 	}
 
 	defer func() { _ = rows.Close() }()
 
-	entries, err := scanCandidateEntries(rows, limit, dedupe)
+	entries, err := scanCandidateEntries(rows, opts.Limit, opts.Dedupe)
 	if err != nil {
 		return nil, fmt.Errorf("scanning history candidates: %w", err)
 	}
@@ -311,7 +306,7 @@ func (r *HistoryRepo) FetchCandidatesInDir(
 	return entries, nil
 }
 
-func (r *HistoryRepo) fetchLatestCommandCandidates(
+func (s *HistoryStore) fetchLatestCommandCandidates(
 	ctx context.Context,
 	limit int,
 ) ([]HistoryEntry, error) {
@@ -327,7 +322,7 @@ func (r *HistoryRepo) fetchLatestCommandCandidates(
 		args = append(args, limit)
 	}
 
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying latest command candidates: %w", err)
 	}
@@ -342,10 +337,10 @@ func (r *HistoryRepo) fetchLatestCommandCandidates(
 	return entries, nil
 }
 
-func (r *HistoryRepo) insert(entry HistoryEntry, pendingName string) (int64, error) {
+func (s *HistoryStore) insert(entry HistoryEntry, pendingName string) (int64, error) {
 	ctx := context.Background()
 
-	tx, err := r.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("starting insert transaction: %w", err)
 	}

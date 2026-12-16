@@ -86,7 +86,7 @@ func (c *suggestCollector) add(command string, nonCWD bool) {
 	c.results = append(c.results, command)
 }
 
-func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]string, error) {
+func (s *HistoryStore) Suggest(ctx context.Context, opts SuggestOptions) ([]string, error) {
 	if opts.Limit <= 0 {
 		return nil, nil
 	}
@@ -97,13 +97,13 @@ func (r *HistoryRepo) Suggest(ctx context.Context, opts SuggestOptions) ([]strin
 	}
 
 	if opts.Prefix != "" {
-		return r.suggestByPrefix(ctx, opts, excludeGlobal)
+		return s.suggestByPrefix(ctx, opts, excludeGlobal)
 	}
 
-	return r.suggestChronological(ctx, opts, excludeGlobal)
+	return s.suggestChronological(ctx, opts, excludeGlobal)
 }
 
-func (r *HistoryRepo) suggestChronological(
+func (s *HistoryStore) suggestChronological(
 	ctx context.Context,
 	opts SuggestOptions,
 	excludeGlobal []*regexp.Regexp,
@@ -119,11 +119,11 @@ func (r *HistoryRepo) suggestChronological(
 	}
 
 	steps := []func() error{
-		func() error { return r.maybeCollectSessionLastFailure(ctx, opts, collector) },
-		func() error { return r.maybeCollectSessionDirSuggestions(ctx, opts, collector) },
-		func() error { return r.maybeCollectDirSuggestions(ctx, opts, collector) },
-		func() error { return r.maybeCollectRepoSuggestions(ctx, opts, collector) },
-		func() error { return r.collectGlobalSuggestions(ctx, collector) },
+		func() error { return s.maybeCollectSessionLastFailure(ctx, opts, collector) },
+		func() error { return s.maybeCollectSessionDirSuggestions(ctx, opts, collector) },
+		func() error { return s.maybeCollectDirSuggestions(ctx, opts, collector) },
+		func() error { return s.maybeCollectRepoSuggestions(ctx, opts, collector) },
+		func() error { return s.collectGlobalSuggestions(ctx, collector) },
 	}
 	for _, step := range steps {
 		if collector.full() {
@@ -138,12 +138,12 @@ func (r *HistoryRepo) suggestChronological(
 	return collector.results, nil
 }
 
-func (r *HistoryRepo) suggestByPrefix(
+func (s *HistoryStore) suggestByPrefix(
 	ctx context.Context,
 	opts SuggestOptions,
 	excludeGlobal []*regexp.Regexp,
 ) ([]string, error) {
-	candidates, err := r.collectGlobalPrefixCandidates(ctx, opts.Prefix)
+	candidates, err := s.collectGlobalPrefixCandidates(ctx, opts.Prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -153,13 +153,13 @@ func (r *HistoryRepo) suggestByPrefix(
 	}
 
 	if opts.CWD != "" {
-		if err := r.enrichCWDPrefixCandidates(ctx, opts.CWD, opts.Prefix, candidates); err != nil {
+		if err := s.enrichCWDPrefixCandidates(ctx, opts.CWD, opts.Prefix, candidates); err != nil {
 			return nil, err
 		}
 	}
 
 	if opts.RepoRoot != "" {
-		if err := r.enrichRepoPrefixCandidates(
+		if err := s.enrichRepoPrefixCandidates(
 			ctx,
 			opts.RepoRoot,
 			opts.CWD,
@@ -171,7 +171,7 @@ func (r *HistoryRepo) suggestByPrefix(
 	}
 
 	if opts.SessionID != "" {
-		if err := r.enrichSessionPrefixCandidates(
+		if err := s.enrichSessionPrefixCandidates(
 			ctx,
 			opts.SessionID,
 			opts.Prefix,
@@ -182,7 +182,7 @@ func (r *HistoryRepo) suggestByPrefix(
 	}
 
 	if opts.PrevCommand != "" {
-		if err := r.enrichTransitionPrefixCandidates(
+		if err := s.enrichTransitionPrefixCandidates(
 			ctx,
 			opts.PrevCommand,
 			opts.CWD,
@@ -196,30 +196,30 @@ func (r *HistoryRepo) suggestByPrefix(
 	return rankSuggestCandidates(candidates, opts, excludeGlobal), nil
 }
 
-func (r *HistoryRepo) collectGlobalPrefixCandidates(
+func (s *HistoryStore) collectGlobalPrefixCandidates(
 	ctx context.Context,
 	prefix string,
 ) (map[string]*suggestCandidate, error) {
 	var (
-		sqlQuery string
-		args     []any
+		query string
+		args  []any
 	)
 
 	if upper, ok := utf8PrefixUpperBound(prefix); ok {
-		sqlQuery = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
+		query = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
 			 FROM command_stats
 			 WHERE command >= ? AND command < ?`
 		args = []any{prefix, upper}
 	} else {
-		sqlQuery = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
+		query = `SELECT command, run_count, success_count, last_ts_ms, last_exit_code, last_success_ts_ms
 			 FROM command_stats
 			 WHERE substr(command, 1, ?) = ?`
 		args = []any{utf8.RuneCountInString(prefix), prefix}
 	}
 
-	rows, err := r.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if isMissingTableError(err, "command_stats") {
-		return r.collectGlobalPrefixCandidatesFromHistory(ctx, prefix)
+		return s.collectGlobalPrefixCandidatesFromHistory(ctx, prefix)
 	}
 
 	if err != nil {
@@ -236,9 +236,9 @@ func (r *HistoryRepo) collectGlobalPrefixCandidates(
 			&c.command,
 			&c.globalRuns,
 			&c.globalSuccesses,
-			&c.globalLastTS,
+			&c.globalLastTSMS,
 			&c.globalLastExit,
-			&c.globalLastOKTS,
+			&c.globalLastOKTSMS,
 		); err != nil {
 			return nil, fmt.Errorf("scanning command stats candidate: %w", err)
 		}
@@ -253,30 +253,30 @@ func (r *HistoryRepo) collectGlobalPrefixCandidates(
 	return candidates, nil
 }
 
-func (r *HistoryRepo) collectGlobalPrefixCandidatesFromHistory(
+func (s *HistoryStore) collectGlobalPrefixCandidatesFromHistory(
 	ctx context.Context,
 	prefix string,
 ) (map[string]*suggestCandidate, error) {
 	var (
-		sqlQuery string
-		args     []any
+		query string
+		args  []any
 	)
 
 	if upper, ok := utf8PrefixUpperBound(prefix); ok {
-		sqlQuery = `SELECT command, exit_code, ts_ms
+		query = `SELECT command, exit_code, ts_ms
 			 FROM history
 			 WHERE command >= ? AND command < ?
 			 ORDER BY ts_ms DESC, id DESC`
 		args = []any{prefix, upper}
 	} else {
-		sqlQuery = `SELECT command, exit_code, ts_ms
+		query = `SELECT command, exit_code, ts_ms
 			 FROM history
 			 WHERE substr(command, 1, ?) = ?
 			 ORDER BY ts_ms DESC, id DESC`
 		args = []any{utf8.RuneCountInString(prefix), prefix}
 	}
 
-	rows, err := r.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying history prefix candidates: %w", err)
 	}
@@ -300,7 +300,7 @@ func (r *HistoryRepo) collectGlobalPrefixCandidatesFromHistory(
 		if !exists {
 			c = &suggestCandidate{
 				command:        command,
-				globalLastTS:   tsMS,
+				globalLastTSMS: tsMS,
 				globalLastExit: exitCode,
 			}
 			candidates[command] = c
@@ -309,8 +309,8 @@ func (r *HistoryRepo) collectGlobalPrefixCandidatesFromHistory(
 		c.globalRuns++
 		if exitCode == 0 {
 			c.globalSuccesses++
-			if tsMS > c.globalLastOKTS {
-				c.globalLastOKTS = tsMS
+			if tsMS > c.globalLastOKTSMS {
+				c.globalLastOKTSMS = tsMS
 			}
 		}
 	}
@@ -322,7 +322,7 @@ func (r *HistoryRepo) collectGlobalPrefixCandidatesFromHistory(
 	return candidates, nil
 }
 
-func (r *HistoryRepo) enrichCWDPrefixCandidates(
+func (s *HistoryStore) enrichCWDPrefixCandidates(
 	ctx context.Context,
 	dir string,
 	prefix string,
@@ -349,27 +349,27 @@ func (r *HistoryRepo) enrichCWDPrefixCandidates(
 		args = []any{dir, utf8.RuneCountInString(prefix), prefix, prefixCWDScanLimit}
 	}
 
-	return r.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
+	return s.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
 		c, ok := candidates[command]
 		if !ok {
 			return
 		}
 
 		c.cwdRuns++
-		if tsMS > c.cwdLastTS {
-			c.cwdLastTS = tsMS
+		if tsMS > c.cwdLastTSMS {
+			c.cwdLastTSMS = tsMS
 		}
 
 		if exitCode == 0 {
 			c.cwdSuccesses++
-			if tsMS > c.cwdLastOKTS {
-				c.cwdLastOKTS = tsMS
+			if tsMS > c.cwdLastOKTSMS {
+				c.cwdLastOKTSMS = tsMS
 			}
 		}
 	})
 }
 
-func (r *HistoryRepo) enrichRepoPrefixCandidates(
+func (s *HistoryStore) enrichRepoPrefixCandidates(
 	ctx context.Context,
 	repoRoot string,
 	excludeDir string,
@@ -393,27 +393,27 @@ func (r *HistoryRepo) enrichRepoPrefixCandidates(
 	query := "SELECT command, exit_code, ts_ms FROM history WHERE " +
 		strings.Join(clauses, " AND ") + " ORDER BY ts_ms DESC, id DESC LIMIT ?"
 
-	return r.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
+	return s.scanScopePrefixRows(ctx, query, args, func(command string, exitCode int, tsMS int64) {
 		c, ok := candidates[command]
 		if !ok {
 			return
 		}
 
 		c.repoRuns++
-		if tsMS > c.repoLastTS {
-			c.repoLastTS = tsMS
+		if tsMS > c.repoLastTSMS {
+			c.repoLastTSMS = tsMS
 		}
 
 		if exitCode == 0 {
 			c.repoSuccesses++
-			if tsMS > c.repoLastOKTS {
-				c.repoLastOKTS = tsMS
+			if tsMS > c.repoLastOKTSMS {
+				c.repoLastOKTSMS = tsMS
 			}
 		}
 	})
 }
 
-func (r *HistoryRepo) enrichSessionPrefixCandidates(
+func (s *HistoryStore) enrichSessionPrefixCandidates(
 	ctx context.Context,
 	sessionID string,
 	prefix string,
@@ -440,20 +440,20 @@ func (r *HistoryRepo) enrichSessionPrefixCandidates(
 		args = []any{sessionID, utf8.RuneCountInString(prefix), prefix, prefixSessionScanLimit}
 	}
 
-	return r.scanScopePrefixRows(ctx, query, args, func(command string, _ int, tsMS int64) {
+	return s.scanScopePrefixRows(ctx, query, args, func(command string, _ int, tsMS int64) {
 		c, ok := candidates[command]
 		if !ok {
 			return
 		}
 
 		c.sessionRuns++
-		if tsMS > c.sessionLastTS {
-			c.sessionLastTS = tsMS
+		if tsMS > c.sessionLastTSMS {
+			c.sessionLastTSMS = tsMS
 		}
 	})
 }
 
-func (r *HistoryRepo) enrichTransitionPrefixCandidates(
+func (s *HistoryStore) enrichTransitionPrefixCandidates(
 	ctx context.Context,
 	prevCommand string,
 	cwd string,
@@ -477,7 +477,7 @@ func (r *HistoryRepo) enrichTransitionPrefixCandidates(
 		args = []any{prevCommand, utf8.RuneCountInString(prefix), prefix}
 	}
 
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if isMissingTableError(err, "command_transition") {
 		return nil
 	}
@@ -493,10 +493,10 @@ func (r *HistoryRepo) enrichTransitionPrefixCandidates(
 			nextCommand string
 			directory   string
 			count       int
-			lastTS      int64
+			lastTSMS    int64
 		)
 
-		if err = rows.Scan(&nextCommand, &directory, &count, &lastTS); err != nil {
+		if err = rows.Scan(&nextCommand, &directory, &count, &lastTSMS); err != nil {
 			return fmt.Errorf("scanning command transition: %w", err)
 		}
 
@@ -505,15 +505,15 @@ func (r *HistoryRepo) enrichTransitionPrefixCandidates(
 			continue
 		}
 
-		c.transGlobalCount += count
-		if lastTS > c.transGlobalLastTS {
-			c.transGlobalLastTS = lastTS
+		c.transitionGlobalCount += count
+		if lastTSMS > c.transitionGlobalLastTSMS {
+			c.transitionGlobalLastTSMS = lastTSMS
 		}
 
 		if cwd != "" && directory == cwd {
-			c.transDirCount += count
-			if lastTS > c.transDirLastTS {
-				c.transDirLastTS = lastTS
+			c.transitionDirCount += count
+			if lastTSMS > c.transitionDirLastTSMS {
+				c.transitionDirLastTSMS = lastTSMS
 			}
 		}
 	}
@@ -525,13 +525,13 @@ func (r *HistoryRepo) enrichTransitionPrefixCandidates(
 	return nil
 }
 
-func (r *HistoryRepo) scanScopePrefixRows(
+func (s *HistoryStore) scanScopePrefixRows(
 	ctx context.Context,
 	query string,
 	args []any,
 	visit func(command string, exitCode int, tsMS int64),
 ) error {
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("querying scoped suggestions: %w", err)
 	}
@@ -559,7 +559,7 @@ func (r *HistoryRepo) scanScopePrefixRows(
 	return nil
 }
 
-func (r *HistoryRepo) maybeCollectSessionLastFailure(
+func (s *HistoryStore) maybeCollectSessionLastFailure(
 	ctx context.Context,
 	opts SuggestOptions,
 	collector *suggestCollector,
@@ -568,10 +568,10 @@ func (r *HistoryRepo) maybeCollectSessionLastFailure(
 		return nil
 	}
 
-	return r.collectSessionLastFailure(ctx, opts.SessionID, collector)
+	return s.collectSessionLastFailure(ctx, opts.SessionID, collector)
 }
 
-func (r *HistoryRepo) maybeCollectSessionDirSuggestions(
+func (s *HistoryStore) maybeCollectSessionDirSuggestions(
 	ctx context.Context,
 	opts SuggestOptions,
 	collector *suggestCollector,
@@ -587,20 +587,20 @@ func (r *HistoryRepo) maybeCollectSessionDirSuggestions(
 		   AND (h.exit_code = 0 OR h.exit_code IN (130, 143) OR COALESCE(cs.success_count, 0) > 0)
 		 ORDER BY h.ts_ms DESC, h.id DESC`
 
-	err := r.scanSuggestions(ctx, query, []any{opts.SessionID, opts.CWD}, false, collector)
+	err := s.scanSuggestions(ctx, query, []any{opts.SessionID, opts.CWD}, false, collector)
 	if isMissingTableError(err, "command_stats") {
 		fallback := `SELECT command
 			 FROM history
 			 WHERE session_id = ? AND directory = ? AND exit_code = 0
 			 ORDER BY ts_ms DESC, id DESC`
 
-		return r.scanSuggestions(ctx, fallback, []any{opts.SessionID, opts.CWD}, false, collector)
+		return s.scanSuggestions(ctx, fallback, []any{opts.SessionID, opts.CWD}, false, collector)
 	}
 
 	return err
 }
 
-func (r *HistoryRepo) maybeCollectDirSuggestions(
+func (s *HistoryStore) maybeCollectDirSuggestions(
 	ctx context.Context,
 	opts SuggestOptions,
 	collector *suggestCollector,
@@ -616,20 +616,20 @@ func (r *HistoryRepo) maybeCollectDirSuggestions(
 		   AND (h.exit_code = 0 OR h.exit_code IN (130, 143) OR COALESCE(cs.success_count, 0) > 0)
 		 ORDER BY h.ts_ms DESC, h.id DESC`
 
-	err := r.scanSuggestions(ctx, query, []any{opts.CWD}, false, collector)
+	err := s.scanSuggestions(ctx, query, []any{opts.CWD}, false, collector)
 	if isMissingTableError(err, "command_stats") {
 		fallback := `SELECT command
 			 FROM history
 			 WHERE directory = ? AND exit_code = 0
 			 ORDER BY ts_ms DESC, id DESC`
 
-		return r.scanSuggestions(ctx, fallback, []any{opts.CWD}, false, collector)
+		return s.scanSuggestions(ctx, fallback, []any{opts.CWD}, false, collector)
 	}
 
 	return err
 }
 
-func (r *HistoryRepo) maybeCollectRepoSuggestions(
+func (s *HistoryStore) maybeCollectRepoSuggestions(
 	ctx context.Context,
 	opts SuggestOptions,
 	collector *suggestCollector,
@@ -656,15 +656,15 @@ func (r *HistoryRepo) maybeCollectRepoSuggestions(
 		 WHERE ` + strings.Join(clauses, " AND ") + `
 		 ORDER BY h.ts_ms DESC, h.id DESC`
 
-	err := r.scanSuggestions(ctx, query, args, true, collector)
+	err := s.scanSuggestions(ctx, query, args, true, collector)
 	if isMissingTableError(err, "command_stats") {
-		return r.collectRepoSuggestionsLegacy(ctx, opts.RepoRoot, opts.CWD, collector)
+		return s.collectRepoSuggestionsLegacy(ctx, opts.RepoRoot, opts.CWD, collector)
 	}
 
 	return err
 }
 
-func (r *HistoryRepo) collectRepoSuggestionsLegacy(
+func (s *HistoryStore) collectRepoSuggestionsLegacy(
 	ctx context.Context,
 	repoRoot string,
 	excludeDir string,
@@ -682,10 +682,10 @@ func (r *HistoryRepo) collectRepoSuggestionsLegacy(
 	query := "SELECT command FROM history WHERE " + strings.Join(clauses, " AND ") +
 		" ORDER BY ts_ms DESC, id DESC"
 
-	return r.scanSuggestions(ctx, query, args, true, collector)
+	return s.scanSuggestions(ctx, query, args, true, collector)
 }
 
-func (r *HistoryRepo) collectSessionLastFailure(
+func (s *HistoryStore) collectSessionLastFailure(
 	ctx context.Context,
 	sessionID string,
 	collector *suggestCollector,
@@ -695,7 +695,7 @@ func (r *HistoryRepo) collectSessionLastFailure(
 		exitCode int
 	)
 
-	err := r.db.QueryRowContext(
+	err := s.db.QueryRowContext(
 		ctx,
 		`SELECT command, exit_code
 		 FROM history
@@ -719,7 +719,7 @@ func (r *HistoryRepo) collectSessionLastFailure(
 	return nil
 }
 
-func (r *HistoryRepo) collectGlobalSuggestions(
+func (s *HistoryStore) collectGlobalSuggestions(
 	ctx context.Context,
 	collector *suggestCollector,
 ) error {
@@ -734,7 +734,7 @@ func (r *HistoryRepo) collectGlobalSuggestions(
 		   END DESC,
 		   last_id DESC`
 
-	err := r.scanSuggestions(ctx, query, nil, true, collector)
+	err := s.scanSuggestions(ctx, query, nil, true, collector)
 	if !isMissingTableError(err, "command_stats") {
 		return err
 	}
@@ -744,27 +744,27 @@ func (r *HistoryRepo) collectGlobalSuggestions(
 		 WHERE exit_code = 0
 		 ORDER BY ts_ms DESC, history_id DESC`
 
-	err = r.scanSuggestions(ctx, legacy, nil, true, collector)
+	err = s.scanSuggestions(ctx, legacy, nil, true, collector)
 	if isMissingTableError(err, "latest_command") {
 		fallback := `SELECT command
 			 FROM history
 			 WHERE exit_code = 0
 			 ORDER BY ts_ms DESC, id DESC`
 
-		return r.scanSuggestions(ctx, fallback, nil, true, collector)
+		return s.scanSuggestions(ctx, fallback, nil, true, collector)
 	}
 
 	return err
 }
 
-func (r *HistoryRepo) scanSuggestions(
+func (s *HistoryStore) scanSuggestions(
 	ctx context.Context,
 	query string,
 	args []any,
 	nonCWD bool,
 	collector *suggestCollector,
 ) error {
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("querying suggestions: %w", err)
 	}

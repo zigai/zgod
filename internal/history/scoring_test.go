@@ -24,7 +24,7 @@ func TestScoreAndSortUsesRecencyOrderForTies(t *testing.T) {
 		{Index: 0, Score: 100},
 	}
 
-	got := ScoreAndSort(entries, matches, ScoringOpts{})
+	got := ScoreAndSort(entries, matches, ScoringOptions{})
 
 	if got[0].Entry.Command != "newer" || got[1].Entry.Command != "older" {
 		t.Fatalf(
@@ -49,7 +49,7 @@ func TestScoreAndSortKeepsIndexOrderForEqualScores(t *testing.T) {
 		{Index: 2, Score: 100},
 	}
 
-	got := ScoreAndSort(entries, matches, ScoringOpts{})
+	got := ScoreAndSort(entries, matches, ScoringOptions{})
 
 	for i, want := range []string{"newer", "middle", "older"} {
 		if got[i].Entry.Command != want {
@@ -74,7 +74,11 @@ func TestScoreAndSortPartitionsCWDFirstWhenBoostDominatesRecency(t *testing.T) {
 		{Index: 3, Score: 100},
 	}
 
-	got := ScoreAndSort(entries, matches, ScoringOpts{CWD: "/cwd", CWDBonus: 50, RecencyBase: 10})
+	got := ScoreAndSort(
+		entries,
+		matches,
+		ScoringOptions{CWD: "/cwd", CWDBonus: 50, RecencyBase: 10},
+	)
 
 	for i, want := range []string{"cwd-new", "cwd-old", "other-new", "other-old"} {
 		if got[i].Entry.Command != want {
@@ -119,7 +123,7 @@ func TestScoreAndSortIntoOrdersByScoreThenIndexProperty(t *testing.T) {
 			matches[i] = match.Match{Index: index, Score: scoreGen.Draw(check, "match-score")}
 		}
 
-		opts := ScoringOpts{
+		opts := ScoringOptions{
 			CWD:         rapid.SampledFrom(append([]string{""}, dirs...)).Draw(check, "cwd"),
 			CWDBonus:    rapid.IntRange(-5, 60).Draw(check, "cwd-bonus"),
 			RecencyBase: rapid.IntRange(0, 15).Draw(check, "recency-base"),
@@ -137,7 +141,7 @@ func assertScoredPermutation(
 	got []ScoredEntry,
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts ScoringOpts,
+	opts ScoringOptions,
 ) {
 	if len(got) != len(matches) {
 		check.Fatalf("len(got) = %d, want %d", len(got), len(matches))
@@ -149,9 +153,9 @@ func assertScoredPermutation(
 	}
 
 	for i, scored := range got {
-		m, ok := byIndex[scored.MatchInfo.Index]
-		if !ok || m.Score != scored.MatchInfo.Score {
-			check.Fatalf("got[%d].MatchInfo = %+v, not an unused input match", i, scored.MatchInfo)
+		m, ok := byIndex[scored.Match.Index]
+		if !ok || m.Score != scored.Match.Score {
+			check.Fatalf("got[%d].Match = %+v, not an unused input match", i, scored.Match)
 		}
 
 		delete(byIndex, m.Index)
@@ -175,11 +179,11 @@ func assertScoredPermutation(
 
 		prev := got[i-1]
 		if prev.FinalScore < scored.FinalScore ||
-			prev.FinalScore == scored.FinalScore && prev.MatchInfo.Index > scored.MatchInfo.Index {
+			prev.FinalScore == scored.FinalScore && prev.Match.Index > scored.Match.Index {
 			check.Fatalf(
 				"got[%d] (score %d, index %d) sorts before got[%d] (score %d, index %d)",
-				i-1, prev.FinalScore, prev.MatchInfo.Index,
-				i, scored.FinalScore, scored.MatchInfo.Index,
+				i-1, prev.FinalScore, prev.Match.Index,
+				i, scored.FinalScore, scored.Match.Index,
 			)
 		}
 	}
@@ -187,7 +191,7 @@ func assertScoredPermutation(
 
 func BenchmarkScoreAndSortInto(b *testing.B) {
 	entries := benchmarkScoringEntries(20_000)
-	opts := ScoringOpts{CWD: "/repo/03", CWDBonus: 5, RecencyBase: 10}
+	opts := ScoringOptions{CWD: "/repo/03", CWDBonus: 5, RecencyBase: 10}
 
 	for _, size := range []int{500, 5_000, 20_000} {
 		matches := benchmarkScoringMatches(len(entries), size)

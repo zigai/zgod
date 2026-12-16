@@ -61,7 +61,7 @@ func runSearchOutput(cmd *cobra.Command, cfg config.Config) error {
 
 	mode, _ := match.ParseMode(cfg.Display.DefaultMode)
 	matches := outputMatches(mode, flagString(cmd, "query"), entries)
-	scoring := history.DefaultScoringOpts(cwd)
+	scoring := history.DefaultScoringOptions(cwd)
 	scoring.CWDBonus = cfg.Display.CWDBoost
 	ranked := history.ScoreAndSort(entries, matches, scoring)
 
@@ -113,7 +113,7 @@ func fetchSearchOutput(cfg config.Config, cwd string) ([]db.HistoryEntry, error)
 
 	failFilter, _ := db.ParseFailFilterMode(cfg.Display.DefaultFailFilter)
 
-	entries, err := history.FetchCandidates(db.NewHistoryRepo(database), history.CandidateOpts{
+	entries, err := history.FetchCandidates(db.NewHistoryStore(database), db.CandidateOptions{
 		Dedupe: true, FailFilter: failFilter, CWD: cwd,
 	})
 	if err != nil {

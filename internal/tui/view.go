@@ -38,14 +38,14 @@ const (
 )
 
 const (
-	indicatorNone indicatorAction = iota
-	indicatorModeFuzzy
-	indicatorModeGlob
-	indicatorModeRegex
-	indicatorToggleCWD
-	indicatorToggleFails
-	indicatorToggleDedupe
-	indicatorToggleHistorySort
+	indicatorActionNone indicatorAction = iota
+	indicatorActionModeFuzzy
+	indicatorActionModeGlob
+	indicatorActionModeRegex
+	indicatorActionToggleCWD
+	indicatorActionToggleFails
+	indicatorActionToggleDedupe
+	indicatorActionToggleHistorySort
 )
 
 type indicatorAction int
@@ -97,7 +97,12 @@ type panelLayout struct {
 }
 
 func failToggleIndicator(mode db.FailFilterMode) indicatorPill {
-	indicator := indicatorPill{label: "fails", fg: "", active: false, action: indicatorToggleFails}
+	indicator := indicatorPill{
+		label:  "fails",
+		fg:     "",
+		active: false,
+		action: indicatorActionToggleFails,
+	}
 
 	switch mode {
 	case db.FailFilterInclude:
@@ -163,7 +168,7 @@ func (m *Model) View() string {
 		return ""
 	}
 
-	if m.calcResultLayout().cmdWidth < minCommandColumnWidth {
+	if m.resultLayout().cmdWidth < minCommandColumnWidth {
 		return m.styles.Dimmed.Width(max(m.width, 1)).Render("Widen terminal to show results.")
 	}
 
@@ -243,9 +248,9 @@ func (m *Model) indicatorPills() []indicatorPill {
 		action  indicatorAction
 		enabled bool
 	}{
-		{match.ModeFuzzy, "fuzzy", indicatorModeFuzzy, m.cfg.Display.EnableFuzzy},
-		{match.ModeGlob, "glob", indicatorModeGlob, m.cfg.Display.EnableGlob},
-		{match.ModeRegex, "regex", indicatorModeRegex, m.cfg.Display.EnableRegex},
+		{match.ModeFuzzy, "fuzzy", indicatorActionModeFuzzy, m.cfg.Display.EnableFuzzy},
+		{match.ModeGlob, "glob", indicatorActionModeGlob, m.cfg.Display.EnableGlob},
+		{match.ModeRegex, "regex", indicatorActionModeRegex, m.cfg.Display.EnableRegex},
 	}
 
 	for _, mode := range modes {
@@ -267,14 +272,14 @@ func (m *Model) indicatorPills() []indicatorPill {
 			label:  "cwd",
 			fg:     toggleIndicatorFg,
 			active: m.cwdMode,
-			action: indicatorToggleCWD,
+			action: indicatorActionToggleCWD,
 		},
 		failToggleIndicator(m.failFilter),
 		indicatorPill{
 			label:  "dedup",
 			fg:     toggleIndicatorFg,
 			active: m.dedupe,
-			action: indicatorToggleDedupe,
+			action: indicatorActionToggleDedupe,
 		},
 		dateSortIndicator(m.historySort),
 	)
@@ -297,7 +302,7 @@ func dateSortIndicator(mode historySortMode) indicatorPill {
 		label:  label,
 		fg:     toggleIndicatorFg,
 		active: active,
-		action: indicatorToggleHistorySort,
+		action: indicatorActionToggleHistorySort,
 	}
 }
 
@@ -343,11 +348,11 @@ func (m *Model) renderIndicatorPill(pill indicatorPill) string {
 
 func (m *Model) renderHeader() string {
 	width := m.width
-	indicatorStr := m.renderIndicators()
+	indicators := m.renderIndicators()
 
-	fillWidth := max(width-lipgloss.Width(indicatorStr), 0)
+	fillWidth := max(width-lipgloss.Width(indicators), 0)
 
-	line := indicatorStr + strings.Repeat(" ", fillWidth)
+	line := indicators + strings.Repeat(" ", fillWidth)
 
 	return m.styles.HeaderBar.Width(width).Render(line)
 }
@@ -356,8 +361,8 @@ func (m *Model) isMerged() bool {
 	width := m.width
 	prompt := m.cfg.Theme.Prompt
 	promptWidth := lipgloss.Width(m.styles.Prompt.Render(prompt))
-	indicatorStr := m.renderIndicators()
-	indicatorWidth := lipgloss.Width(indicatorStr)
+	indicators := m.renderIndicators()
+	indicatorWidth := lipgloss.Width(indicators)
 	gap := 2
 	remaining := width - promptWidth - indicatorWidth - gap
 
@@ -384,10 +389,10 @@ func (m *Model) chromeHeight() int {
 func (m *Model) renderInputBar() string {
 	width := m.width
 	prompt := m.styles.Prompt.Render(m.cfg.Theme.Prompt)
-	indicatorStr := m.renderIndicators()
+	indicators := m.renderIndicators()
 
 	promptWidth := lipgloss.Width(prompt)
-	indicatorWidth := lipgloss.Width(indicatorStr)
+	indicatorWidth := lipgloss.Width(indicators)
 	gap := 2
 
 	remaining := width - promptWidth - indicatorWidth - gap
@@ -406,7 +411,7 @@ func (m *Model) renderInputBar() string {
 	leftWidth := lipgloss.Width(leftContent)
 	fillWidth := max(width-leftWidth-indicatorWidth, 0)
 
-	line := leftContent + strings.Repeat(" ", fillWidth) + indicatorStr
+	line := leftContent + strings.Repeat(" ", fillWidth) + indicators
 
 	return m.styles.Input.Width(width).Render(line)
 }
@@ -426,8 +431,8 @@ func (m *Model) renderInput() string {
 
 func (m *Model) emptyStateMessage() string {
 	switch {
-	case m.dbError != nil:
-		return m.styles.ExitFail.Render("  Error: " + m.dbError.Error())
+	case m.dbErr != nil:
+		return m.styles.ExitFail.Render("  Error: " + m.dbErr.Error())
 	case m.loadingHistory:
 		return m.styles.Dimmed.Render("  loading history...")
 	case m.input.Value() == "":
@@ -450,7 +455,7 @@ func (m *Model) renderEmptyState(headerRows int) string {
 
 func (m *Model) renderResults() string {
 	width := m.width
-	layout := m.calcResultLayout()
+	layout := m.resultLayout()
 	now := time.Now()
 
 	headerRows := resultsHeaderRows
@@ -478,7 +483,7 @@ func (m *Model) renderResults() string {
 			break
 		}
 
-		isSelected := idx == m.cursor
+		selected := idx == m.cursor
 
 		if m.expandsResult(idx) {
 			remaining := m.height - len(lines)
@@ -492,7 +497,7 @@ func (m *Model) renderResults() string {
 			continue
 		}
 
-		line := m.renderResultLineWithLayout(idx, isSelected, layout, now)
+		line := m.renderResultLine(idx, selected, layout, now)
 		if lineWidth := lipgloss.Width(line); lineWidth < width {
 			line += strings.Repeat(" ", width-lineWidth)
 		}
@@ -531,7 +536,7 @@ func (m *Model) resultsBlockCacheKey(layout resultLayout, now time.Time) results
 	}
 }
 
-func (m *Model) calcResultLayout() resultLayout {
+func (m *Model) resultLayout() resultLayout {
 	width := m.width
 
 	barChar := m.cfg.Theme.SelectionBarChar
@@ -587,9 +592,9 @@ func (m *Model) renderSelectionPrefix(layout resultLayout, fullLineBg bool) stri
 	return m.styles.SelectionBar.Render(layout.barChar)
 }
 
-func (m *Model) renderResultLineWithLayout(
+func (m *Model) renderResultLine(
 	entryIdx int,
-	isSelected bool,
+	selected bool,
 	layout resultLayout,
 	now time.Time,
 ) string {
@@ -600,12 +605,12 @@ func (m *Model) renderResultLineWithLayout(
 	entry := m.displayEntries[entryIdx]
 
 	cacheKey := m.resultLineCacheKey(entry, layout, now)
-	if cached, ok := m.cachedResultLine(entryIdx, cacheKey, isSelected); ok {
+	if cached, ok := m.cachedResultLine(entryIdx, cacheKey, selected); ok {
 		return cached
 	}
 
-	line := m.renderResultLineContent(entryIdx, entry, isSelected, layout, now)
-	if !isSelected {
+	line := m.renderResultLineContent(entryIdx, entry, selected, layout, now)
+	if !selected {
 		line = strings.Repeat(" ", layout.prefixWidth) + line
 		m.cacheResultLine(entryIdx, cacheKey, line)
 
@@ -618,9 +623,9 @@ func (m *Model) renderResultLineWithLayout(
 func (m *Model) cachedResultLine(
 	entryIdx int,
 	cacheKey resultLineCacheKey,
-	isSelected bool,
+	selected bool,
 ) (string, bool) {
-	if isSelected {
+	if selected {
 		return "", false
 	}
 
@@ -635,12 +640,12 @@ func (m *Model) cachedResultLine(
 func (m *Model) renderResultLineContent(
 	entryIdx int,
 	entry history.ScoredEntry,
-	isSelected bool,
+	selected bool,
 	layout resultLayout,
 	now time.Time,
 ) string {
-	cmd, renderedCmd := m.renderResultCommand(entryIdx, entry, isSelected, layout)
-	fullLineBg := isSelected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
+	cmd, renderedCmd := m.renderResultCommand(entryIdx, entry, selected, layout)
+	fullLineBg := selected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
 	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg)
 
 	exitStyled := exitStyle.Render(formatExit(entry.Entry.ExitCode, layout.exitWidth))
@@ -674,38 +679,38 @@ func (m *Model) renderResultLineContent(
 func (m *Model) renderResultCommand(
 	entryIdx int,
 	entry history.ScoredEntry,
-	isSelected bool,
+	selected bool,
 	layout resultLayout,
 ) (string, string) {
 	cmd := entry.Entry.Command
-	matchInfo := m.cachedRenderMatchInfo(entryIdx, cmd)
+	matched := m.cachedRenderMatch(entryIdx, cmd)
 
-	fullLineBg := isSelected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
+	fullLineBg := selected && config.BoolDefault(m.cfg.Theme.SelectionFullLine, true)
 
-	cmd, matchInfo = collapseMultiline(cmd, matchInfo, m.cfg.Display.MultilineCollapse)
-	matchInfo = m.ensureRenderMatchRanges(cmd, matchInfo)
-	cmd, matchInfo = truncateWithRanges(cmd, matchInfo, layout.cmdWidth)
+	cmd, matched = collapseMultiline(cmd, matched, m.cfg.Display.MultilineCollapse)
+	matched = m.ensureRenderMatchRanges(cmd, matched)
+	cmd, matched = truncateWithRanges(cmd, matched, layout.cmdWidth)
 
 	cmdStyle, matchStyle := m.styles.Cmd, m.styles.Match
 
 	switch {
 	case fullLineBg:
 		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
-	case isSelected:
+	case selected:
 		cmdStyle = m.styles.SelectedCmd
 	}
 
-	return cmd, m.renderHighlightedCommand(cmd, matchInfo, cmdStyle, matchStyle)
+	return cmd, m.renderHighlightedCommand(cmd, matched, cmdStyle, matchStyle)
 }
 
 func (m *Model) renderHighlightedCommand(
 	cmd string,
-	matchInfo *match.Match,
+	matched *match.Match,
 	cmdStyle lipgloss.Style,
 	matchStyle lipgloss.Style,
 ) string {
-	if matchInfo != nil && len(matchInfo.MatchedRanges) > 0 && m.input.Value() != "" {
-		return m.highlightMatches(cmd, matchInfo.MatchedRanges, cmdStyle, matchStyle)
+	if matched != nil && len(matched.MatchedRanges) > 0 && m.input.Value() != "" {
+		return m.highlightMatches(cmd, matched.MatchedRanges, cmdStyle, matchStyle)
 	}
 
 	return cmdStyle.Render(cmd)
@@ -716,11 +721,11 @@ func (m *Model) resultMetaStyles(exitCode int, fullLineBg bool) (lipgloss.Style,
 	case fullLineBg && exitCode != 0:
 		return m.styles.ExitFailFullLine, m.styles.MetaFullLine
 	case fullLineBg:
-		return m.styles.ExitOkFullLine, m.styles.MetaFullLine
+		return m.styles.ExitOKFullLine, m.styles.MetaFullLine
 	case exitCode != 0:
 		return m.styles.ExitFail, m.styles.Meta
 	default:
-		return m.styles.ExitOk, m.styles.Meta
+		return m.styles.ExitOK, m.styles.Meta
 	}
 }
 
@@ -796,7 +801,7 @@ func (m *Model) renderExpandedFirstLineAt(
 	layout resultLayout,
 	fullLineBg bool,
 	cmdLine string,
-	matchInfo *match.Match,
+	matched *match.Match,
 	now time.Time,
 ) string {
 	cmdStyle, matchStyle := m.styles.SelectedCmd, m.styles.Match
@@ -804,7 +809,7 @@ func (m *Model) renderExpandedFirstLineAt(
 		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
 	}
 
-	renderedCmd := m.renderHighlightedCommand(cmdLine, matchInfo, cmdStyle, matchStyle)
+	renderedCmd := m.renderHighlightedCommand(cmdLine, matched, cmdStyle, matchStyle)
 	exitStyle, metaStyle := m.resultMetaStyles(entry.Entry.ExitCode, fullLineBg)
 
 	exitStyled := exitStyle.Render(formatExit(entry.Entry.ExitCode, layout.exitWidth))
@@ -850,14 +855,14 @@ func (m *Model) renderExpandedContinuationLine(
 	layout resultLayout,
 	fullLineBg bool,
 	cmdLine string,
-	matchInfo *match.Match,
+	matched *match.Match,
 ) string {
 	cmdStyle, matchStyle := m.styles.SelectedCmd, m.styles.Match
 	if fullLineBg {
 		cmdStyle, matchStyle = m.styles.SelectedCmdFullLine, m.styles.MatchFullLine
 	}
 
-	renderedCmd := m.renderHighlightedCommand(cmdLine, matchInfo, cmdStyle, matchStyle)
+	renderedCmd := m.renderHighlightedCommand(cmdLine, matched, cmdStyle, matchStyle)
 
 	metaWidth := layout.exitWidth + layout.durWidth + layout.timeWidth + (len(layout.sep) * 3)
 	if layout.showDir {
@@ -928,7 +933,7 @@ func padLeft(s string, width int) string {
 }
 
 func (m *Model) renderExpandedResultLines(entryIdx int) []string {
-	layout := m.calcResultLayout()
+	layout := m.resultLayout()
 	return m.renderExpandedResultLinesWithLayout(entryIdx, layout, time.Now(), 0)
 }
 
@@ -955,8 +960,8 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 		cmdLines = strings.Split(entry.Entry.Command, "\n")
 	}
 
-	entryMatchInfo := &entry.MatchInfo
-	hasEntryRanges := len(entryMatchInfo.MatchedRanges) > 0
+	entryMatch := &entry.Match
+	hasEntryRanges := len(entryMatch.MatchedRanges) > 0
 	lineStart := 0
 
 	result := make([]string, 0, len(cmdLines))
@@ -967,11 +972,11 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 		var lineMatch *match.Match
 
 		if hasEntryRanges {
-			ranges := matchRangesInWindow(entryMatchInfo.MatchedRanges, lineStart, lineEnd, 0)
+			ranges := matchRangesInWindow(entryMatch.MatchedRanges, lineStart, lineEnd, 0)
 			if len(ranges) > 0 {
-				infoCopy := *entryMatchInfo
-				infoCopy.MatchedRanges = ranges
-				lineMatch = &infoCopy
+				matchCopy := *entryMatch
+				matchCopy.MatchedRanges = ranges
+				lineMatch = &matchCopy
 			}
 		}
 
@@ -980,8 +985,8 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 		cmdLine, lineMatch = expandTabsWithRanges(cmdLine, lineMatch)
 		if !hasEntryRanges && m.input.Value() != "" {
 			lineMatch = m.ensureRenderMatchRanges(cmdLine, &match.Match{
-				Index:         entryMatchInfo.Index,
-				Score:         entryMatchInfo.Score,
+				Index:         entryMatch.Index,
+				Score:         entryMatch.Score,
 				MatchedRanges: nil,
 			})
 		}
@@ -1030,7 +1035,7 @@ func (m *Model) renderFooterLeft(maxWidth int) string {
 	if m.footerCache.valid &&
 		m.footerCache.maxWidth == maxWidth &&
 		m.footerCache.showPreviewHint == showPreviewHint &&
-		m.footerCache.hoveredAction == m.hoverFooterAction {
+		m.footerCache.hoveredAction == m.hoveredFooterAction {
 		return m.footerCache.left
 	}
 
@@ -1045,7 +1050,7 @@ func (m *Model) renderFooterLeft(maxWidth int) string {
 	m.footerCache = footerCache{
 		maxWidth:        maxWidth,
 		showPreviewHint: showPreviewHint,
-		hoveredAction:   m.hoverFooterAction,
+		hoveredAction:   m.hoveredFooterAction,
 		left:            left,
 		valid:           true,
 	}
@@ -1054,7 +1059,7 @@ func (m *Model) renderFooterLeft(maxWidth int) string {
 }
 
 func (m *Model) renderFooterShortcut(shortcut footerShortcut) string {
-	if shortcut.action != footerShortcutNone && shortcut.action == m.hoverFooterAction {
+	if shortcut.action != footerActionNone && shortcut.action == m.hoveredFooterAction {
 		key := m.styles.HelpKeyHover.Render(shortcut.key)
 		desc := m.styles.HelpDescHover.Render(shortcut.desc)
 
@@ -1338,18 +1343,18 @@ func (m *Model) visibleResultRange() (int, int) {
 }
 
 func (m *Model) renderResultsHeader() string {
-	return m.renderResultsHeaderWithLayout(m.calcResultLayout())
+	return m.renderResultsHeaderWithLayout(m.resultLayout())
 }
 
 func (m *Model) renderResultsHeaderWithLayout(layout resultLayout) string {
 	key := resultsHeaderCacheKey{
-		width:      layout.width,
-		cmdWidth:   layout.cmdWidth,
-		dirWidth:   layout.dirWidth,
-		timeWidth:  layout.timeWidth,
-		showDir:    layout.showDir,
-		barChar:    layout.barChar,
-		prefixSize: layout.prefixWidth,
+		width:       layout.width,
+		cmdWidth:    layout.cmdWidth,
+		dirWidth:    layout.dirWidth,
+		timeWidth:   layout.timeWidth,
+		showDir:     layout.showDir,
+		barChar:     layout.barChar,
+		prefixWidth: layout.prefixWidth,
 	}
 	if m.headerCache.valid && m.headerCache.key == key {
 		return m.headerCache.value
@@ -1471,26 +1476,26 @@ func isASCII(s string) bool {
 	return true
 }
 
-func (m *Model) cachedRenderMatchInfo(entryIdx int, text string) *match.Match {
-	info := &m.displayEntries[entryIdx].MatchInfo
-	if len(info.MatchedRanges) > 0 || m.mode != match.ModeFuzzy ||
+func (m *Model) cachedRenderMatch(entryIdx int, text string) *match.Match {
+	matched := &m.displayEntries[entryIdx].Match
+	if len(matched.MatchedRanges) > 0 || m.mode != match.ModeFuzzy ||
 		strings.ContainsAny(text, "\n\r\t") {
-		return info
+		return matched
 	}
 
 	ranges := fuzzyRenderRanges(m.input.Value(), text)
 	if len(ranges) == 0 {
-		return info
+		return matched
 	}
 
-	m.displayEntries[entryIdx].MatchInfo.MatchedRanges = ranges
+	m.displayEntries[entryIdx].Match.MatchedRanges = ranges
 
-	return &m.displayEntries[entryIdx].MatchInfo
+	return &m.displayEntries[entryIdx].Match
 }
 
-func (m *Model) ensureRenderMatchRanges(text string, info *match.Match) *match.Match {
-	if info == nil || len(info.MatchedRanges) > 0 {
-		return info
+func (m *Model) ensureRenderMatchRanges(text string, matched *match.Match) *match.Match {
+	if matched == nil || len(matched.MatchedRanges) > 0 {
+		return matched
 	}
 
 	var ranges []match.Range
@@ -1501,19 +1506,19 @@ func (m *Model) ensureRenderMatchRanges(text string, info *match.Match) *match.M
 	case match.ModeRegex:
 		ranges = m.regexRenderRanges(text)
 	case match.ModeGlob:
-		return info
+		return matched
 	default:
-		return info
+		return matched
 	}
 
 	if len(ranges) == 0 {
-		return info
+		return matched
 	}
 
-	infoCopy := *info
-	infoCopy.MatchedRanges = ranges
+	matchCopy := *matched
+	matchCopy.MatchedRanges = ranges
 
-	return &infoCopy
+	return &matchCopy
 }
 
 func (m *Model) regexRenderRanges(text string) []match.Range {
@@ -1535,7 +1540,7 @@ func (m *Model) regexRenderRanges(text string) []match.Range {
 			return nil
 		}
 
-		m.regexCache = regexRenderCache{
+		m.regexCache = compiledRegexCache{
 			pattern: pattern,
 			re:      compiled,
 			valid:   true,
@@ -1818,7 +1823,7 @@ func formatWhenAt(timestampMS int64, mode string, width int, now time.Time) stri
 	case "absolute":
 		s = t.Format("2006-01-02 15:04")
 	default:
-		s = humanSince(safeSub(now, t))
+		s = humanSince(clampedSub(now, t))
 	}
 
 	if len(s) > width {
@@ -1884,7 +1889,7 @@ func padLeftASCII(s string, width int) string {
 	return strings.Repeat(" ", padding) + s
 }
 
-func safeSub(a time.Time, b time.Time) time.Duration {
+func clampedSub(a time.Time, b time.Time) time.Duration {
 	d := a.Sub(b)
 	if d == math.MinInt64 {
 		return math.MaxInt64
@@ -1954,68 +1959,68 @@ func wrapToWidth(s string, width int) []string {
 	return lines
 }
 
-func truncateWithRanges(text string, info *match.Match, maxLen int) (string, *match.Match) {
-	if maxLen <= 0 || lipgloss.Width(text) <= maxLen {
-		return text, info
+func truncateWithRanges(text string, matched *match.Match, maxWidth int) (string, *match.Match) {
+	if maxWidth <= 0 || lipgloss.Width(text) <= maxWidth {
+		return text, matched
 	}
 
 	runes := []rune(text)
 
-	if info == nil || len(info.MatchedRanges) == 0 {
-		return truncatePrefixRunes(runes, maxLen), info
+	if matched == nil || len(matched.MatchedRanges) == 0 {
+		return truncatePrefixRunes(runes, maxWidth), matched
 	}
 
-	return truncateAroundMatch(runes, info, maxLen)
+	return truncateAroundMatch(runes, matched, maxWidth)
 }
 
-func truncateAroundMatch(runes []rune, info *match.Match, maxLen int) (string, *match.Match) {
+func truncateAroundMatch(runes []rune, matched *match.Match, maxWidth int) (string, *match.Match) {
 	const ellipsis = "..."
 
 	ellipsisWidth := lipgloss.Width(ellipsis)
-	if maxLen <= ellipsisWidth*2 {
-		truncated := truncatePrefixRunes(runes, maxLen)
+	if maxWidth <= ellipsisWidth*2 {
+		truncated := truncatePrefixRunes(runes, maxWidth)
 
-		infoCopy := *info
-		infoCopy.MatchedRanges = nil
+		matchCopy := *matched
+		matchCopy.MatchedRanges = nil
 
-		return truncated, &infoCopy
+		return truncated, &matchCopy
 	}
 
 	firstMatchStart := len(runes)
-	for _, r := range info.MatchedRanges {
+	for _, r := range matched.MatchedRanges {
 		if r.Start < firstMatchStart {
 			firstMatchStart = r.Start
 		}
 	}
 
 	if firstMatchStart == len(runes) {
-		truncated := truncatePrefixRunes(runes, maxLen)
+		truncated := truncatePrefixRunes(runes, maxWidth)
 
-		infoCopy := *info
-		infoCopy.MatchedRanges = nil
+		matchCopy := *matched
+		matchCopy.MatchedRanges = nil
 
-		return truncated, &infoCopy
+		return truncated, &matchCopy
 	}
 
 	prefixWidth := 0
 	suffixWidth := ellipsisWidth
-	windowWidth := maxLen - suffixWidth
+	windowWidth := maxWidth - suffixWidth
 	start := 0
 
 	if lipgloss.Width(string(runes[:firstMatchStart])) >= windowWidth {
 		prefixWidth = ellipsisWidth
-		windowWidth = maxLen - prefixWidth - suffixWidth
+		windowWidth = maxWidth - prefixWidth - suffixWidth
 		start = suffixStartForWidth(runes[:firstMatchStart], windowWidth/3)
 	}
 
 	end := start + prefixRuneCountForWidth(runes[start:], windowWidth)
 	if end == len(runes) {
 		suffixWidth = 0
-		windowWidth = maxLen - prefixWidth
+		windowWidth = maxWidth - prefixWidth
 		start = suffixStartForWidth(runes[:end], windowWidth)
 	}
 
-	truncatedRunes := make([]rune, 0, maxLen)
+	truncatedRunes := make([]rune, 0, maxWidth)
 	if prefixWidth > 0 {
 		truncatedRunes = append(truncatedRunes, []rune(ellipsis)...)
 	}
@@ -2025,10 +2030,10 @@ func truncateAroundMatch(runes []rune, info *match.Match, maxLen int) (string, *
 		truncatedRunes = append(truncatedRunes, []rune(ellipsis)...)
 	}
 
-	infoCopy := *info
-	infoCopy.MatchedRanges = matchRangesInWindow(info.MatchedRanges, start, end, prefixWidth)
+	matchCopy := *matched
+	matchCopy.MatchedRanges = matchRangesInWindow(matched.MatchedRanges, start, end, prefixWidth)
 
-	return string(truncatedRunes), &infoCopy
+	return string(truncatedRunes), &matchCopy
 }
 
 func matchRangesInWindow(ranges []match.Range, start int, end int, prefixWidth int) []match.Range {
@@ -2099,45 +2104,45 @@ func truncatePrefixRunes(runes []rune, maxWidth int) string {
 
 func collapseRunes(textRunes []rune, symbolRunes []rune) ([]rune, []int) {
 	collapsed := make([]rune, 0, len(textRunes))
-	runeMap := make([]int, 0, len(textRunes))
+	sourceIndexByCollapsed := make([]int, 0, len(textRunes))
 
 	for i, r := range textRunes {
 		switch r {
 		case '\n', '\r':
 			for _, sr := range symbolRunes {
 				collapsed = append(collapsed, sr)
-				runeMap = append(runeMap, i)
+				sourceIndexByCollapsed = append(sourceIndexByCollapsed, i)
 			}
 		case '\t':
 			for range 4 {
 				collapsed = append(collapsed, ' ')
-				runeMap = append(runeMap, i)
+				sourceIndexByCollapsed = append(sourceIndexByCollapsed, i)
 			}
 		default:
 			collapsed = append(collapsed, r)
-			runeMap = append(runeMap, i)
+			sourceIndexByCollapsed = append(sourceIndexByCollapsed, i)
 		}
 	}
 
-	return collapsed, runeMap
+	return collapsed, sourceIndexByCollapsed
 }
 
-func buildReverseMap(runeMap []int) map[int]int {
-	reverseMap := make(map[int]int, len(runeMap))
-	for newIdx, oldIdx := range runeMap {
-		reverseMap[oldIdx] = newIdx
+func indexCollapsedBySource(sourceIndexByCollapsed []int) map[int]int {
+	collapsedIndexBySource := make(map[int]int, len(sourceIndexByCollapsed))
+	for newIdx, oldIdx := range sourceIndexByCollapsed {
+		collapsedIndexBySource[oldIdx] = newIdx
 	}
 
-	return reverseMap
+	return collapsedIndexBySource
 }
 
-func findMappedStart(reverseMap map[int]int, start int, textLen int) (int, bool) {
-	if newStart, ok := reverseMap[start]; ok {
+func findMappedStart(collapsedIndexBySource map[int]int, start int, textLen int) (int, bool) {
+	if newStart, ok := collapsedIndexBySource[start]; ok {
 		return newStart, true
 	}
 
 	for i := start; i < textLen; i++ {
-		if ns, ok := reverseMap[i]; ok {
+		if ns, ok := collapsedIndexBySource[i]; ok {
 			return ns, true
 		}
 	}
@@ -2145,11 +2150,17 @@ func findMappedStart(reverseMap map[int]int, start int, textLen int) (int, bool)
 	return 0, false
 }
 
-func findMappedEnd(reverseMap map[int]int, start int, end int, textLen int, newStart int) int {
+func mappedEnd(
+	collapsedIndexBySource map[int]int,
+	start int,
+	end int,
+	textLen int,
+	newStart int,
+) int {
 	newEnd := newStart
 
 	for i := start; i < end && i < textLen; i++ {
-		if ne, ok := reverseMap[i]; ok {
+		if ne, ok := collapsedIndexBySource[i]; ok {
 			newEnd = ne + 1
 		}
 	}
@@ -2157,18 +2168,22 @@ func findMappedEnd(reverseMap map[int]int, start int, end int, textLen int, newS
 	return newEnd
 }
 
-func remapMatchRanges(ranges []match.Range, runeMap []int, textLen int) []match.Range {
-	reverseMap := buildReverseMap(runeMap)
+func remapMatchRanges(
+	ranges []match.Range,
+	sourceIndexByCollapsed []int,
+	textLen int,
+) []match.Range {
+	collapsedIndexBySource := indexCollapsedBySource(sourceIndexByCollapsed)
 
 	var newRanges []match.Range
 
 	for _, r := range ranges {
-		newStart, ok := findMappedStart(reverseMap, r.Start, textLen)
+		newStart, ok := findMappedStart(collapsedIndexBySource, r.Start, textLen)
 		if !ok {
 			continue
 		}
 
-		newEnd := findMappedEnd(reverseMap, r.Start, r.End, textLen, newStart)
+		newEnd := mappedEnd(collapsedIndexBySource, r.Start, r.End, textLen, newStart)
 		if newEnd > newStart {
 			newRanges = append(newRanges, match.Range{Start: newStart, End: newEnd})
 		}
@@ -2177,46 +2192,50 @@ func remapMatchRanges(ranges []match.Range, runeMap []int, textLen int) []match.
 	return newRanges
 }
 
-func expandTabsWithRanges(text string, info *match.Match) (string, *match.Match) {
+func expandTabsWithRanges(text string, matched *match.Match) (string, *match.Match) {
 	if !strings.ContainsRune(text, '\t') {
-		return text, info
+		return text, matched
 	}
 
 	textRunes := []rune(text)
 	expanded := make([]rune, 0, len(textRunes))
-	runeMap := make([]int, 0, len(textRunes))
+	sourceIndexByCollapsed := make([]int, 0, len(textRunes))
 
 	for i, r := range textRunes {
 		if r == '\t' {
 			for range 4 {
 				expanded = append(expanded, ' ')
-				runeMap = append(runeMap, i)
+				sourceIndexByCollapsed = append(sourceIndexByCollapsed, i)
 			}
 
 			continue
 		}
 
 		expanded = append(expanded, r)
-		runeMap = append(runeMap, i)
+		sourceIndexByCollapsed = append(sourceIndexByCollapsed, i)
 	}
 
-	if info == nil || len(info.MatchedRanges) == 0 {
-		return string(expanded), info
+	if matched == nil || len(matched.MatchedRanges) == 0 {
+		return string(expanded), matched
 	}
 
-	infoCopy := *info
-	infoCopy.MatchedRanges = remapMatchRanges(info.MatchedRanges, runeMap, len(textRunes))
+	matchCopy := *matched
+	matchCopy.MatchedRanges = remapMatchRanges(
+		matched.MatchedRanges,
+		sourceIndexByCollapsed,
+		len(textRunes),
+	)
 
-	return string(expanded), &infoCopy
+	return string(expanded), &matchCopy
 }
 
 func collapseMultiline(
 	text string,
-	info *match.Match,
+	matched *match.Match,
 	collapseSymbol string,
 ) (string, *match.Match) {
 	if !strings.ContainsAny(text, "\n\r\t") {
-		return text, info
+		return text, matched
 	}
 
 	symbolRunes := []rune(collapseSymbol)
@@ -2225,14 +2244,18 @@ func collapseMultiline(
 	}
 
 	textRunes := []rune(text)
-	collapsed, runeMap := collapseRunes(textRunes, symbolRunes)
+	collapsed, sourceIndexByCollapsed := collapseRunes(textRunes, symbolRunes)
 
-	if info == nil || len(info.MatchedRanges) == 0 {
-		return string(collapsed), info
+	if matched == nil || len(matched.MatchedRanges) == 0 {
+		return string(collapsed), matched
 	}
 
-	infoCopy := *info
-	infoCopy.MatchedRanges = remapMatchRanges(info.MatchedRanges, runeMap, len(textRunes))
+	matchCopy := *matched
+	matchCopy.MatchedRanges = remapMatchRanges(
+		matched.MatchedRanges,
+		sourceIndexByCollapsed,
+		len(textRunes),
+	)
 
-	return string(collapsed), &infoCopy
+	return string(collapsed), &matchCopy
 }

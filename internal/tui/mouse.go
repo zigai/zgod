@@ -10,15 +10,15 @@ import (
 )
 
 const (
-	footerShortcutNone footerShortcutAction = iota
-	footerShortcutAccept
-	footerShortcutCancel
-	footerShortcutModeNext
-	footerShortcutToggleCWD
-	footerShortcutToggleDedupe
-	footerShortcutHistorySort
-	footerShortcutHelp
-	footerShortcutPreview
+	footerActionNone footerAction = iota
+	footerActionAccept
+	footerActionCancel
+	footerActionModeNext
+	footerActionToggleCWD
+	footerActionToggleDedupe
+	footerActionHistorySort
+	footerActionHelp
+	footerActionPreview
 )
 
 type mouseInputBounds struct {
@@ -27,12 +27,12 @@ type mouseInputBounds struct {
 	width int
 }
 
-type footerShortcutAction int
+type footerAction int
 
 type footerShortcut struct {
 	key    string
 	desc   string
-	action footerShortcutAction
+	action footerAction
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
@@ -82,7 +82,7 @@ func (m *Model) handleMouseWheel(ev tea.MouseEvent) {
 func (m *Model) handleMouseHover(ev tea.MouseEvent) {
 	bodyX, bodyY, ok := m.mouseBodyPosition(ev)
 	if !ok {
-		m.setHoveredFooterAction(footerShortcutNone)
+		m.setHoveredFooterAction(footerActionNone)
 
 		return
 	}
@@ -94,7 +94,7 @@ func (m *Model) handleMouseHover(ev tea.MouseEvent) {
 	if action, actionOK := m.footerShortcutAt(bodyX, bodyY); actionOK {
 		m.setHoveredFooterAction(action)
 	} else {
-		m.setHoveredFooterAction(footerShortcutNone)
+		m.setHoveredFooterAction(footerActionNone)
 	}
 }
 
@@ -301,30 +301,30 @@ func (m *Model) navKeyLabel() string {
 
 func (m *Model) footerShortcuts() []footerShortcut {
 	shortcuts := []footerShortcut{
-		{key: m.navKeyLabel(), desc: "nav", action: footerShortcutNone},
-		{key: m.cfg.Keys.Accept, desc: "select", action: footerShortcutAccept},
-		{key: m.cfg.Keys.Cancel, desc: "cancel", action: footerShortcutCancel},
-		{key: m.cfg.Keys.ModeNext, desc: "mode", action: footerShortcutModeNext},
-		{key: m.cfg.Keys.ToggleCWD, desc: "cwd", action: footerShortcutToggleCWD},
-		{key: m.cfg.Keys.ToggleDedupe, desc: "dedup", action: footerShortcutToggleDedupe},
-		{key: m.cfg.Keys.SortHistory, desc: "date", action: footerShortcutHistorySort},
-		{key: m.cfg.Keys.Help, desc: "help", action: footerShortcutHelp},
+		{key: m.navKeyLabel(), desc: "nav", action: footerActionNone},
+		{key: m.cfg.Keys.Accept, desc: "select", action: footerActionAccept},
+		{key: m.cfg.Keys.Cancel, desc: "cancel", action: footerActionCancel},
+		{key: m.cfg.Keys.ModeNext, desc: "mode", action: footerActionModeNext},
+		{key: m.cfg.Keys.ToggleCWD, desc: "cwd", action: footerActionToggleCWD},
+		{key: m.cfg.Keys.ToggleDedupe, desc: "dedup", action: footerActionToggleDedupe},
+		{key: m.cfg.Keys.SortHistory, desc: "date", action: footerActionHistorySort},
+		{key: m.cfg.Keys.Help, desc: "help", action: footerActionHelp},
 	}
 
 	if m.cfg.Display.MultilinePreview == "popup" && m.selectedIsMultiline() {
 		shortcuts = append(shortcuts, footerShortcut{
 			key:    m.cfg.Keys.PreviewCommand,
 			desc:   "preview",
-			action: footerShortcutPreview,
+			action: footerActionPreview,
 		})
 	}
 
 	return shortcuts
 }
 
-func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerShortcutAction, bool) {
+func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerAction, bool) {
 	if bodyY != m.footerBodyY() {
-		return footerShortcutNone, false
+		return footerActionNone, false
 	}
 
 	contentWidth := max(m.width-lipgloss.Width(m.styles.Footer.Render("")), 0)
@@ -333,12 +333,12 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerShortcutAction, bo
 
 	shortcuts := m.visibleFooterShortcuts(maxLeftWidth)
 	if len(shortcuts) == 0 {
-		return footerShortcutNone, false
+		return footerActionNone, false
 	}
 
 	contentX := bodyX - 1
 	if contentX < 0 || contentX >= contentWidth {
-		return footerShortcutNone, false
+		return footerActionNone, false
 	}
 
 	x := 0
@@ -346,30 +346,30 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerShortcutAction, bo
 	for _, shortcut := range shortcuts {
 		partWidth := m.footerShortcutWidth(shortcut)
 		if contentX >= x && contentX < x+partWidth {
-			return shortcut.action, shortcut.action != footerShortcutNone
+			return shortcut.action, shortcut.action != footerActionNone
 		}
 
 		x += partWidth + 2
 	}
 
-	return footerShortcutNone, false
+	return footerActionNone, false
 }
 
 func (m *Model) indicatorAt(bodyX int, bodyY int) (indicatorAction, bool) {
 	if bodyY != 0 {
-		return indicatorNone, false
+		return indicatorActionNone, false
 	}
 
 	pills := m.visibleIndicatorPills(m.width)
 	if len(pills) == 0 {
-		return indicatorNone, false
+		return indicatorActionNone, false
 	}
 
 	indicatorWidth := m.indicatorPillsWidth(pills)
 	indicatorX := m.indicatorStartX(indicatorWidth)
 
 	if bodyX < indicatorX || bodyX >= indicatorX+indicatorWidth {
-		return indicatorNone, false
+		return indicatorActionNone, false
 	}
 
 	x := indicatorX
@@ -377,13 +377,13 @@ func (m *Model) indicatorAt(bodyX int, bodyY int) (indicatorAction, bool) {
 	for _, pill := range pills {
 		pillWidth := indicatorPillWidth(pill)
 		if bodyX >= x && bodyX < x+pillWidth {
-			return pill.action, pill.action != indicatorNone
+			return pill.action, pill.action != indicatorActionNone
 		}
 
 		x += pillWidth + 1
 	}
 
-	return indicatorNone, false
+	return indicatorActionNone, false
 }
 
 func (m *Model) indicatorStartX(indicatorWidth int) int {
@@ -394,8 +394,8 @@ func (m *Model) indicatorStartX(indicatorWidth int) int {
 	return 1
 }
 
-func (m *Model) setHoveredFooterAction(action footerShortcutAction) {
-	m.hoverFooterAction = action
+func (m *Model) setHoveredFooterAction(action footerAction) {
+	m.hoveredFooterAction = action
 }
 
 func (m *Model) footerBodyY() int {
@@ -446,27 +446,27 @@ func (m *Model) footerShortcutWidth(shortcut footerShortcut) int {
 
 func (m *Model) triggerIndicatorAction(action indicatorAction) tea.Cmd {
 	switch action {
-	case indicatorNone:
+	case indicatorActionNone:
 		return nil
-	case indicatorModeFuzzy:
+	case indicatorActionModeFuzzy:
 		return m.setMouseMode(match.ModeFuzzy, m.cfg.Display.EnableFuzzy)
-	case indicatorModeGlob:
+	case indicatorActionModeGlob:
 		return m.setMouseMode(match.ModeGlob, m.cfg.Display.EnableGlob)
-	case indicatorModeRegex:
+	case indicatorActionModeRegex:
 		return m.setMouseMode(match.ModeRegex, m.cfg.Display.EnableRegex)
-	case indicatorToggleCWD:
+	case indicatorActionToggleCWD:
 		m.cwdMode = !m.cwdMode
 
 		return m.startLoadingEntries()
-	case indicatorToggleFails:
+	case indicatorActionToggleFails:
 		m.failFilter = m.failFilter.Next()
 
 		return m.startLoadingEntries()
-	case indicatorToggleDedupe:
+	case indicatorActionToggleDedupe:
 		m.dedupe = !m.dedupe
 
 		return m.startLoadingEntries()
-	case indicatorToggleHistorySort:
+	case indicatorActionToggleHistorySort:
 		m.cycleHistorySort()
 
 		return nil
@@ -486,11 +486,11 @@ func (m *Model) setMouseMode(mode match.Mode, enabled bool) tea.Cmd {
 	return nil
 }
 
-func (m *Model) triggerFooterShortcut(action footerShortcutAction) tea.Cmd {
+func (m *Model) triggerFooterShortcut(action footerAction) tea.Cmd {
 	switch action {
-	case footerShortcutNone:
+	case footerActionNone:
 		return nil
-	case footerShortcutAccept:
+	case footerActionAccept:
 		if !m.acceptCurrentSelection() {
 			return nil
 		}
@@ -498,33 +498,33 @@ func (m *Model) triggerFooterShortcut(action footerShortcutAction) tea.Cmd {
 		m.quitting = true
 
 		return tea.Quit
-	case footerShortcutCancel:
+	case footerActionCancel:
 		m.quitting = true
 		m.canceled = true
 
 		return tea.Quit
-	case footerShortcutModeNext:
+	case footerActionModeNext:
 		m.mode = m.mode.Next(m.enabledModes)
 		m.updateMatches()
 
 		return nil
-	case footerShortcutToggleCWD:
+	case footerActionToggleCWD:
 		m.cwdMode = !m.cwdMode
 
 		return m.startLoadingEntries()
-	case footerShortcutToggleDedupe:
+	case footerActionToggleDedupe:
 		m.dedupe = !m.dedupe
 
 		return m.startLoadingEntries()
-	case footerShortcutHistorySort:
+	case footerActionHistorySort:
 		m.cycleHistorySort()
 
 		return nil
-	case footerShortcutHelp:
+	case footerActionHelp:
 		m.showHelp = true
 
 		return nil
-	case footerShortcutPreview:
+	case footerActionPreview:
 		m.showCurrentPreview()
 
 		return nil

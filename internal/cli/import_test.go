@@ -59,19 +59,19 @@ func TestImportHistoryEntriesImportsValidSedCommandWithExistingInputFile(t *test
 		t.Fatalf("summary.imported = %d, want 1", summary.imported)
 	}
 
-	if summary.skippedMissingPath != 0 {
-		t.Fatalf("summary.skippedMissingPath = %d, want 0", summary.skippedMissingPath)
+	if summary.skippedMissingPaths != 0 {
+		t.Fatalf("summary.skippedMissingPaths = %d, want 0", summary.skippedMissingPaths)
 	}
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 
-	entries, err := repo.ListAll()
+	entries, err := store.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {
-		t.Fatalf("ListAll() returned %d entries, want 1", len(entries))
+		t.Fatalf("List() returned %d entries, want 1", len(entries))
 	}
 }
 
@@ -106,19 +106,19 @@ func TestImportHistoryEntriesAllowsBareCreatorTargets(t *testing.T) {
 		t.Fatalf("summary.imported = %d, want %d", summary.imported, len(entries))
 	}
 
-	if summary.skippedMissingPath != 0 {
-		t.Fatalf("summary.skippedMissingPath = %d, want 0", summary.skippedMissingPath)
+	if summary.skippedMissingPaths != 0 {
+		t.Fatalf("summary.skippedMissingPaths = %d, want 0", summary.skippedMissingPaths)
 	}
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 
-	importedEntries, err := repo.ListAll()
+	importedEntries, err := store.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(importedEntries) != len(entries) {
-		t.Fatalf("ListAll() returned %d entries, want %d", len(importedEntries), len(entries))
+		t.Fatalf("List() returned %d entries, want %d", len(importedEntries), len(entries))
 	}
 }
 
@@ -152,10 +152,10 @@ func TestImportHistoryEntriesSkipsMissingRequiredPaths(t *testing.T) {
 		t.Fatalf("summary.imported = %d, want 0", summary.imported)
 	}
 
-	if summary.skippedMissingPath != len(entries) {
+	if summary.skippedMissingPaths != len(entries) {
 		t.Fatalf(
-			"summary.skippedMissingPath = %d, want %d",
-			summary.skippedMissingPath,
+			"summary.skippedMissingPaths = %d, want %d",
+			summary.skippedMissingPaths,
 			len(entries),
 		)
 	}
@@ -194,19 +194,19 @@ func TestImportHistoryEntriesCountsDuplicateSourceRows(t *testing.T) {
 		t.Fatalf("summary.imported = %d, want 1", summary.imported)
 	}
 
-	if summary.skippedDuplicate != 1 {
-		t.Fatalf("summary.skippedDuplicate = %d, want 1", summary.skippedDuplicate)
+	if summary.skippedDuplicates != 1 {
+		t.Fatalf("summary.skippedDuplicates = %d, want 1", summary.skippedDuplicates)
 	}
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 
-	entries, err := repo.ListAll()
+	entries, err := store.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {
-		t.Fatalf("ListAll() returned %d entries, want 1", len(entries))
+		t.Fatalf("List() returned %d entries, want 1", len(entries))
 	}
 }
 
@@ -220,7 +220,7 @@ func TestImportHistoryEntriesCountsExistingTargetRowsAsDuplicates(t *testing.T) 
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	existing := db.HistoryEntry{
 		TimestampMS: 1000,
 		DurationMS:  10,
@@ -231,7 +231,7 @@ func TestImportHistoryEntriesCountsExistingTargetRowsAsDuplicates(t *testing.T) 
 		Hostname:    "host-1",
 	}
 
-	if _, err = repo.Insert(existing); err != nil {
+	if _, err = store.Insert(existing); err != nil {
 		t.Fatalf("Insert(existing) error: %v", err)
 	}
 
@@ -244,17 +244,17 @@ func TestImportHistoryEntriesCountsExistingTargetRowsAsDuplicates(t *testing.T) 
 		t.Fatalf("summary.imported = %d, want 0", summary.imported)
 	}
 
-	if summary.skippedDuplicate != 1 {
-		t.Fatalf("summary.skippedDuplicate = %d, want 1", summary.skippedDuplicate)
+	if summary.skippedDuplicates != 1 {
+		t.Fatalf("summary.skippedDuplicates = %d, want 1", summary.skippedDuplicates)
 	}
 
-	entries, err := repo.ListAll()
+	entries, err := store.List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {
-		t.Fatalf("ListAll() returned %d entries, want 1", len(entries))
+		t.Fatalf("List() returned %d entries, want 1", len(entries))
 	}
 }
 
@@ -335,15 +335,15 @@ func TestImportHistoryEntriesFiltersBeforeStaging(t *testing.T) {
 		t.Fatalf("summary.skippedFailed = %d, want 1", summary.skippedFailed)
 	}
 
-	if summary.skippedMissingPath != 1 {
-		t.Fatalf("summary.skippedMissingPath = %d, want 1", summary.skippedMissingPath)
+	if summary.skippedMissingPaths != 1 {
+		t.Fatalf("summary.skippedMissingPaths = %d, want 1", summary.skippedMissingPaths)
 	}
 }
 
 func generatedImportSource(
 	t *testing.T,
 	check *rapid.T,
-) ([]db.HistoryEntry, map[db.HistoryEntry]importPathCheckStatus) {
+) ([]db.HistoryEntry, map[db.HistoryEntry]importPathStatus) {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -353,7 +353,7 @@ func generatedImportSource(
 	}
 
 	pool := rapid.SliceOfN(historyRecordGenerator(), 1, 10).Draw(check, "pool")
-	categories := make(map[db.HistoryEntry]importPathCheckStatus)
+	categories := make(map[db.HistoryEntry]importPathStatus)
 
 	for index := range pool {
 		entry := &pool[index]
@@ -395,7 +395,7 @@ func generatedImportSource(
 func expectedImport(
 	original []db.HistoryEntry,
 	source []db.HistoryEntry,
-	categories map[db.HistoryEntry]importPathCheckStatus,
+	categories map[db.HistoryEntry]importPathStatus,
 	opts importOptions,
 ) (importSummary, []db.HistoryEntry) {
 	summary := importSummary{total: len(source)}
@@ -408,11 +408,11 @@ func expectedImport(
 		case entry.ExitCode != 0 && !opts.includeFailed:
 			summary.skippedFailed++
 		case !opts.includeMissingPaths && categories[entry] == importPathMissing:
-			summary.skippedMissingPath++
+			summary.skippedMissingPaths++
 		case !opts.includeMissingPaths && categories[entry] == importPathError:
-			summary.skippedPathError++
+			summary.skippedPathErrors++
 		case seen[entry] > 0:
-			summary.skippedDuplicate++
+			summary.skippedDuplicates++
 		default:
 			summary.imported++
 			seen[entry]++
@@ -427,12 +427,12 @@ func assertImportedRecords(
 	check *rapid.T,
 	stored []db.HistoryEntry,
 	original []db.HistoryEntry,
-	expected []db.HistoryEntry,
+	want []db.HistoryEntry,
 ) {
 	check.Helper()
 
-	if !reflect.DeepEqual(historyRecordCounts(stored), historyRecordCounts(expected)) {
-		check.Fatalf("destination = %#v, want %#v", stored, expected)
+	if !reflect.DeepEqual(historyRecordCounts(stored), historyRecordCounts(want)) {
+		check.Fatalf("destination = %#v, want %#v", stored, want)
 	}
 
 	byID := make(map[int64]db.HistoryEntry)
@@ -492,8 +492,8 @@ func TestImportConservationProperty(t *testing.T) {
 		}
 
 		if got != want ||
-			got.total != got.imported+got.skippedDuplicate+got.skippedFailed+
-				got.skippedMissingPath+got.skippedPathError {
+			got.total != got.imported+got.skippedDuplicates+got.skippedFailed+
+				got.skippedMissingPaths+got.skippedPathErrors {
 			check.Fatalf("summary = %#v, want %#v", got, want)
 		}
 
@@ -557,9 +557,11 @@ func TestImportRollbackProperty(t *testing.T) {
 		original := rapid.SliceOfN(historyRecordGenerator(), 0, 8).Draw(check, "original")
 		storePropertyHistory(check, database, original)
 		before := readPropertyHistory(check, database)
-		repo := db.NewHistoryRepo(database)
+		store := db.NewHistoryStore(database)
 
-		beforeCandidates, err := repo.FetchCandidates(0, true, db.FailFilterInclude)
+		beforeCandidates, err := store.FetchCandidates(
+			db.CandidateOptions{Limit: 0, Dedupe: true, FailFilter: db.FailFilterInclude},
+		)
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -587,7 +589,9 @@ func TestImportRollbackProperty(t *testing.T) {
 			check.Fatalf("failed import changed history: %#v, want %#v", after, before)
 		}
 
-		afterCandidates, err := repo.FetchCandidates(0, true, db.FailFilterInclude)
+		afterCandidates, err := store.FetchCandidates(
+			db.CandidateOptions{Limit: 0, Dedupe: true, FailFilter: db.FailFilterInclude},
+		)
 		if err != nil || !reflect.DeepEqual(afterCandidates, beforeCandidates) {
 			check.Fatalf(
 				"failed import changed candidates: %#v, want %#v, error: %v",
@@ -609,8 +613,8 @@ func TestRunImportReadableSourceImportsEntries(t *testing.T) {
 		t.Fatalf("Open(source) error: %v", err)
 	}
 
-	sourceRepo := db.NewHistoryRepo(sourceDB)
-	if _, err = sourceRepo.Insert(
+	sourceStore := db.NewHistoryStore(sourceDB)
+	if _, err = sourceStore.Insert(
 		db.HistoryEntry{TimestampMS: 1000, Command: "echo imported"},
 	); err != nil {
 		_ = sourceDB.Close()
@@ -638,15 +642,15 @@ func TestRunImportReadableSourceImportsEntries(t *testing.T) {
 		t.Fatalf("resolveTargetImportPath() error: %v", err)
 	}
 
-	targetDB, err := db.OpenReadOnly(targetPath)
+	targetDB, err := db.OpenReadOnly(t.Context(), targetPath)
 	if err != nil {
 		t.Fatalf("OpenReadOnly(target) error: %v", err)
 	}
 	defer func() { _ = targetDB.Close() }()
 
-	targetRepo := db.NewHistoryRepo(targetDB)
+	targetStore := db.NewHistoryStore(targetDB)
 
-	entries, err := targetRepo.Recent(10)
+	entries, err := targetStore.Recent(10)
 	if err != nil {
 		t.Fatalf("Recent() error: %v", err)
 	}
@@ -718,7 +722,7 @@ func TestRunImportDrainsPendingRecordsBeforeImporting(t *testing.T) {
 		t.Fatalf("Open(source) error: %v", err)
 	}
 
-	if _, err = db.NewHistoryRepo(sourceDB).Insert(entry); err != nil {
+	if _, err = db.NewHistoryStore(sourceDB).Insert(entry); err != nil {
 		_ = sourceDB.Close()
 
 		t.Fatalf("Insert(source) error: %v", err)
@@ -750,15 +754,15 @@ func TestRunImportDrainsPendingRecordsBeforeImporting(t *testing.T) {
 		t.Fatalf("drainPendingRecordsForSearch() error: %v", err)
 	}
 
-	targetDB, err := db.OpenReadOnly(targetPath)
+	targetDB, err := db.OpenReadOnly(t.Context(), targetPath)
 	if err != nil {
 		t.Fatalf("OpenReadOnly(target) error: %v", err)
 	}
 	defer func() { _ = targetDB.Close() }()
 
-	entries, err := db.NewHistoryRepo(targetDB).ListAll()
+	entries, err := db.NewHistoryStore(targetDB).List()
 	if err != nil {
-		t.Fatalf("ListAll() error: %v", err)
+		t.Fatalf("List() error: %v", err)
 	}
 
 	if len(entries) != 1 {

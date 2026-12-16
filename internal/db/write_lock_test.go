@@ -15,9 +15,9 @@ import (
 
 const databaseWriteLockHelperEnv = "ZGOD_DATABASE_WRITE_LOCK_HELPER"
 
-func TestWithDatabaseWriteLockSerializesProcesses(t *testing.T) {
-	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cmdCancel()
+func TestWithWriteLockSerializesProcesses(t *testing.T) {
+	cmdCtx, cancelCmd := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCmd()
 
 	dbPath := filepath.Join(t.TempDir(), "history.db")
 	cmd := exec.CommandContext(
@@ -59,17 +59,17 @@ func TestWithDatabaseWriteLockSerializesProcesses(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	err = WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err = WithWriteLock(ctx, dbPath, func() error {
 		return nil
 	})
 
 	cancel()
 
-	if !errors.Is(err, ErrDatabaseWriteLockTimeout) {
+	if !errors.Is(err, ErrWriteLockTimeout) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 
-		t.Fatalf("WithDatabaseWriteLock() error = %v, want ErrDatabaseWriteLockTimeout", err)
+		t.Fatalf("WithWriteLock() error = %v, want ErrWriteLockTimeout", err)
 	}
 
 	if err = cmd.Wait(); err != nil {
@@ -79,11 +79,11 @@ func TestWithDatabaseWriteLockSerializesProcesses(t *testing.T) {
 	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	err = WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err = WithWriteLock(ctx, dbPath, func() error {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("WithDatabaseWriteLock() after helper exit error: %v", err)
+		t.Fatalf("WithWriteLock() after helper exit error: %v", err)
 	}
 }
 
@@ -96,7 +96,7 @@ func TestDatabaseWriteLockHelperProcess(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
-	err := WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err := WithWriteLock(ctx, dbPath, func() error {
 		fmt.Println("locked")
 		time.Sleep(500 * time.Millisecond)
 
@@ -106,7 +106,7 @@ func TestDatabaseWriteLockHelperProcess(t *testing.T) {
 	cancel()
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "WithDatabaseWriteLock() error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "WithWriteLock() error: %v\n", err)
 		os.Exit(2)
 	}
 

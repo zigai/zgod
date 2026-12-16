@@ -30,7 +30,7 @@ const (
 
 var errUnexpectedModelType = errors.New("unexpected model type")
 
-type searchContext struct {
+type searchSession struct {
 	cfg     config.Config
 	model   *tui.Model
 	ttyIn   *os.File
@@ -125,21 +125,21 @@ func searchConfig(cmd *cobra.Command) (config.Config, error) {
 }
 
 func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
-	ctx, err := prepareSearchContext(cmd, cfg)
+	session, err := prepareSearchSession(cmd, cfg)
 	if err != nil {
 		return 0, err
 	}
-	defer ctx.cleanup()
+	defer session.cleanup()
 
 	sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
 	p := tea.NewProgram(
-		ctx.model,
+		session.model,
 		tea.WithContext(sigCtx),
 		tea.WithoutSignalHandler(),
-		tea.WithInput(ctx.ttyIn),
-		tea.WithOutput(ctx.ttyOut),
+		tea.WithInput(session.ttyIn),
+		tea.WithOutput(session.ttyOut),
 		tea.WithMouseCellMotion(),
 	)
 
@@ -148,22 +148,22 @@ func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
 		return 0, fmt.Errorf("running TUI: %w", err)
 	}
 
-	return resolveSearchResult(cmd, ctx.cfg, finalModel)
+	return resolveSearchResult(cmd, session.cfg, finalModel)
 }
 
-func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext, error) {
+func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession, error) {
 	dbPath, err := cfg.DatabasePath()
 	if err != nil {
-		return searchContext{}, fmt.Errorf("resolving database path: %w", err)
+		return searchSession{}, fmt.Errorf("resolving database path: %w", err)
 	}
 
 	if err = drainPendingRecordsForSearch(dbPath); err != nil {
-		return searchContext{}, fmt.Errorf("draining pending history records: %w", err)
+		return searchSession{}, fmt.Errorf("draining pending history records: %w", err)
 	}
 
 	database, err := openSearchDatabase(dbPath)
 	if err != nil {
-		return searchContext{}, fmt.Errorf("opening database: %w", err)
+		return searchSession{}, fmt.Errorf("opening database: %w", err)
 	}
 
 	cwdFlag, _ := cmd.Flags().GetBool("cwd")
@@ -178,7 +178,7 @@ func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext,
 	ttyIn, ttyOut, ttyCleanup, err := openTTY()
 	if err != nil {
 		_ = database.Close()
-		return searchContext{}, fmt.Errorf("opening TTY: %w", err)
+		return searchSession{}, fmt.Errorf("opening TTY: %w", err)
 	}
 
 	// A preset profile stops NewOutput from probing the terminal before detectColorProfile does.
@@ -202,18 +202,24 @@ func prepareSearchContext(cmd *cobra.Command, cfg config.Config) (searchContext,
 
 		_ = database.Close()
 
-		return searchContext{}, fmt.Errorf("getting home directory: %w", err)
+		return searchSession{}, fmt.Errorf("getting home directory: %w", err)
 	}
 
-	repo := db.NewHistoryRepo(database)
-	model := tui.NewModel(cfg, repo, cwd, homeDir, height, cwdFlag, query)
+	store := db.NewHistoryStore(database)
+	model := tui.NewModel(cfg, store, tui.ModelOptions{
+		CWD:          cwd,
+		HomeDir:      homeDir,
+		Height:       height,
+		CWDMode:      cwdFlag,
+		InitialQuery: query,
+	})
 	cleanup := func() {
 		ttyCleanup()
 
 		_ = database.Close()
 	}
 
-	return searchContext{
+	return searchSession{
 		cfg:     cfg,
 		model:   model,
 		ttyIn:   ttyIn,
@@ -268,7 +274,7 @@ func drainPendingRecordsForSearch(dbPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), searchPendingDrainTimeout)
 	defer cancel()
 
-	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err := db.WithWriteLock(ctx, dbPath, func() error {
 		pendingPaths, err := pendingRecordPaths(dbPath)
 		if err != nil || len(pendingPaths) == 0 {
 			return err
@@ -278,7 +284,7 @@ func drainPendingRecordsForSearch(dbPath string) error {
 			return drainPendingRecordsLocked(database, pendingPaths)
 		})
 	})
-	if errors.Is(err, db.ErrDatabaseWriteLockTimeout) || db.IsBusyError(err) {
+	if errors.Is(err, db.ErrWriteLockTimeout) || db.IsBusyError(err) {
 		return nil
 	}
 
@@ -298,7 +304,7 @@ func openSearchDatabase(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("stating database file %q: %w", dbPath, err)
 	}
 
-	database, err := db.OpenReadOnly(dbPath)
+	database, err := db.OpenReadOnly(context.Background(), dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("opening search database read-only %q: %w", dbPath, err)
 	}
@@ -321,7 +327,7 @@ func createSearchDatabase(dbPath string) error {
 	defer cancel()
 
 	// Recorders create the database under this lock; racing them can expose a partial file.
-	err := db.WithDatabaseWriteLock(ctx, dbPath, func() error {
+	err := db.WithWriteLock(ctx, dbPath, func() error {
 		database, err := db.Open(dbPath)
 		if err != nil {
 			return fmt.Errorf("opening database: %w", err)

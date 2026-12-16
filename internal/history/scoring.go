@@ -20,7 +20,7 @@ var scoreKeysPool = sync.Pool{New: func() any { return new([]scoreKey) }}
 
 type ScoredEntry struct {
 	Entry      db.HistoryEntry
-	MatchInfo  match.Match
+	Match      match.Match
 	FinalScore int
 }
 
@@ -30,14 +30,14 @@ type scoreKey struct {
 	pos   int
 }
 
-type ScoringOpts struct {
+type ScoringOptions struct {
 	CWD         string
 	CWDBonus    int
 	RecencyBase int
 }
 
-func DefaultScoringOpts(cwd string) ScoringOpts {
-	return ScoringOpts{
+func DefaultScoringOptions(cwd string) ScoringOptions {
+	return ScoringOptions{
 		CWD:         cwd,
 		CWDBonus:    defaultScoringCWDBonus,
 		RecencyBase: defaultScoringRecencyBase,
@@ -47,7 +47,7 @@ func DefaultScoringOpts(cwd string) ScoringOpts {
 func ScoreAndSort(
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts ScoringOpts,
+	opts ScoringOptions,
 ) []ScoredEntry {
 	return ScoreAndSortInto(nil, entries, matches, opts)
 }
@@ -56,7 +56,7 @@ func ScoreAndSortInto(
 	dst []ScoredEntry,
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts ScoringOpts,
+	opts ScoringOptions,
 ) []ScoredEntry {
 	scored := dst[:0]
 	if cap(scored) < len(matches) {
@@ -79,7 +79,7 @@ func sortByScoreKeys(
 	scored []ScoredEntry,
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts *ScoringOpts,
+	opts *ScoringOptions,
 ) {
 	keys, ok := scoreKeysPool.Get().(*[]scoreKey)
 	if !ok {
@@ -114,7 +114,7 @@ func scoreInMatchOrder(
 	scored []ScoredEntry,
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts ScoringOpts,
+	opts ScoringOptions,
 ) bool {
 	partitionCWD := opts.CWD != "" && opts.CWDBonus > opts.RecencyBase
 	if !partitionCWD && opts.CWD != "" && opts.CWDBonus != 0 {
@@ -148,7 +148,7 @@ func scoreInMatchOrder(
 func cwdPartitionStart(
 	entries []db.HistoryEntry,
 	matches []match.Match,
-	opts ScoringOpts,
+	opts ScoringOptions,
 	partitionCWD bool,
 ) int {
 	if !partitionCWD {
@@ -187,11 +187,11 @@ func canUseMatchIndexOrder(matches []match.Match) bool {
 
 func setScoredEntry(dst *ScoredEntry, entry *db.HistoryEntry, m *match.Match, score int) {
 	dst.Entry = *entry
-	dst.MatchInfo = *m
+	dst.Match = *m
 	dst.FinalScore = score
 }
 
-func finalScore(directory string, m *match.Match, opts *ScoringOpts) int {
+func finalScore(directory string, m *match.Match, opts *ScoringOptions) int {
 	score := m.Score
 
 	if opts.CWD != "" && directory == opts.CWD {

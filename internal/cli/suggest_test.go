@@ -19,11 +19,11 @@ import (
 )
 
 func TestSuggestCommandRanksDirectoryRepoAndGlobalWithNullOutput(t *testing.T) {
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "history.db")
-	repoRoot := filepath.Join(tmp, "project")
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "history.db")
+	repoRoot := filepath.Join(tempDir, "project")
 	subDir := filepath.Join(repoRoot, "sub")
-	otherDir := filepath.Join(tmp, "other")
+	otherDir := filepath.Join(tempDir, "other")
 
 	if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o750); err != nil {
 		t.Fatalf("MkdirAll(.git) error: %v", err)
@@ -38,14 +38,14 @@ func TestSuggestCommandRanksDirectoryRepoAndGlobalWithNullOutput(t *testing.T) {
 		t.Fatalf("db.Open() error: %v", err)
 	}
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for _, entry := range []db.HistoryEntry{
 		{TimestampMS: 100, ExitCode: 0, Command: "just test\n--verbose", Directory: subDir, SessionID: "s1"},
 		{TimestampMS: 200, ExitCode: 0, Command: "just check", Directory: repoRoot, SessionID: "s1"},
 		{TimestampMS: 300, ExitCode: 0, Command: "just build", Directory: otherDir, SessionID: "s2"},
 		{TimestampMS: 400, ExitCode: 1, Command: "just typo", Directory: subDir, SessionID: "s1"},
 	} {
-		if _, err := repo.Insert(entry); err != nil {
+		if _, err := store.Insert(entry); err != nil {
 			t.Fatalf("Insert(%q) error: %v", entry.Command, err)
 		}
 	}
@@ -228,7 +228,7 @@ func TestSuggestCommandIgnoresWorkingDirectoryConfigAndWritesNothing(t *testing.
 			t.Fatal(err)
 		}
 
-		if _, err = db.NewHistoryRepo(database).Insert(
+		if _, err = db.NewHistoryStore(database).Insert(
 			db.HistoryEntry{TimestampMS: 100, Command: command, Directory: workDir},
 		); err != nil {
 			t.Fatal(err)
@@ -441,9 +441,9 @@ func insertSuggestTestHistory(t *testing.T, dbPath string, entries ...db.History
 
 	defer func() { _ = database.Close() }()
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	for _, entry := range entries {
-		if _, err = repo.Insert(entry); err != nil {
+		if _, err = store.Insert(entry); err != nil {
 			t.Fatalf("Insert(%q) error: %v", entry.Command, err)
 		}
 	}
@@ -692,7 +692,7 @@ func TestSuggestServeSeesNewRecordsWithoutRestart(t *testing.T) {
 
 	defer func() { _ = writer.Close() }()
 
-	if _, err = db.NewHistoryRepo(writer).Insert(
+	if _, err = db.NewHistoryStore(writer).Insert(
 		db.HistoryEntry{TimestampMS: 2, Command: "make build", Directory: "/src"},
 	); err != nil {
 		t.Fatal(err)

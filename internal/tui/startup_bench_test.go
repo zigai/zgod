@@ -17,7 +17,7 @@ func BenchmarkNewModelConstructor(b *testing.B) {
 	b.ResetTimer()
 
 	for b.Loop() {
-		_ = NewModel(cfg, nil, "/repo/01", "", 10, false, "")
+		_ = NewModel(cfg, nil, ModelOptions{CWD: "/repo/01", Height: 10})
 	}
 }
 
@@ -55,19 +55,19 @@ func BenchmarkInitialHistoryLoadAndRender(b *testing.B) {
 	defer stmtLatest.Close()
 
 	for i := range 10_000 {
-		cmdStr := fmt.Sprintf("echo repeated command %05d", i%2_000)
+		command := fmt.Sprintf("echo repeated command %05d", i%2_000)
 		dir := fmt.Sprintf("/repo/%02d", i%25)
 		ts := int64(i + 1)
 		dur := int64(i % 10_000)
 		exitCode := i % 3
 
-		res, err := stmt.Exec(ts, dur, exitCode, cmdStr, dir)
+		res, err := stmt.Exec(ts, dur, exitCode, command, dir)
 		if err != nil {
 			b.Fatalf("stmt.Exec(%d) error: %v", i, err)
 		}
 
 		id, _ := res.LastInsertId()
-		if _, err = stmtLatest.Exec(cmdStr, id, ts, dur, exitCode, dir); err != nil {
+		if _, err = stmtLatest.Exec(command, id, ts, dur, exitCode, dir); err != nil {
 			b.Fatalf("stmtLatest.Exec(%d) error: %v", i, err)
 		}
 	}
@@ -76,13 +76,13 @@ func BenchmarkInitialHistoryLoadAndRender(b *testing.B) {
 		b.Fatalf("tx.Commit() error: %v", err)
 	}
 
-	repo := db.NewHistoryRepo(database)
+	store := db.NewHistoryStore(database)
 	cfg := config.Default()
 
 	b.ResetTimer()
 
 	for b.Loop() {
-		m := NewModel(cfg, repo, "/repo/01", "", 10, false, "")
+		m := NewModel(cfg, store, ModelOptions{CWD: "/repo/01", Height: 10})
 		m.terminalHeight = 24
 		m.height = 10
 		m.width = 80
@@ -187,7 +187,11 @@ func benchmarkViewModel(showDir bool, query string) *Model {
 	cfg := config.Default()
 	cfg.Display.ShowDirectory = showDir
 
-	m := NewModel(cfg, nil, "/repo/03", "/home/user", 30, false, query)
+	m := NewModel(
+		cfg,
+		nil,
+		ModelOptions{CWD: "/repo/03", HomeDir: "/home/user", Height: 30, InitialQuery: query},
+	)
 	m.width = 140
 	m.terminalHeight = 40
 
