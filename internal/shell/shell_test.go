@@ -2612,6 +2612,8 @@ func TestZshAutosuggestStaysHiddenDuringIncrementalSearch(t *testing.T) {
 	z := startZshPTY(t, zshPTYOptions{
 		history: []string{"git status --short", searched + " list"},
 		rcAfter: `__test_redraw() {
+    # A state dump's redraw is written after the dump, racing the redraw count taken there.
+    [[ $LASTWIDGET == __test_dump ]] && return
     print -rn -- "$BUFFER"$'\x1f'"$POSTDISPLAY"$'\x1e' >> "$ZDOTDIR/redraws"
 }
 zle -N __test_redraw
