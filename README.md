@@ -1,11 +1,15 @@
-# zgod
+<h1 align="center">zgod</h1>
 
-[![tests](https://img.shields.io/github/actions/workflow/status/zigai/zgod/ci.yml?branch=master&label=tests&labelColor=30363d)](https://github.com/zigai/zgod/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/zigai/zgod?label=release&color=blue&logo=github&labelColor=30363d)](https://github.com/zigai/zgod/releases/latest)
-[![go](https://img.shields.io/github/go-mod/go-version/zigai/zgod?label=&logo=go&logoColor=white&labelColor=30363d)](go.mod)
-[![license](https://img.shields.io/github/license/zigai/zgod?label=license&labelColor=30363d)](LICENSE)
+<p align="center">
+  <a href="https://github.com/zigai/zgod/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zigai/zgod/ci.yml?branch=master&label=tests&labelColor=30363d" alt="tests"></a>
+  <a href="https://github.com/zigai/zgod/releases/latest"><img src="https://img.shields.io/github/v/release/zigai/zgod?label=release&color=blue&logo=github&labelColor=30363d" alt="release"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/zigai/zgod?label=&logo=go&logoColor=white&labelColor=30363d" alt="go"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/zigai/zgod?label=license&labelColor=30363d" alt="license"></a>
+</p>
 
-Interactive shell history search, inline autosuggestions, and up-arrow history with fuzzy, regex, and glob matching.
+<p align="center">
+  Local shell history search and command suggestions, backed by SQLite.
+</p>
 
 <p align="center">
   <img src="assets/ui.png" alt="zgod interactive shell history search UI">
