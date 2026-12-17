@@ -17,20 +17,7 @@ var (
 // UserConfigRoot returns the user's configuration root directory, ignoring relative XDG overrides.
 func UserConfigRoot() (string, error) {
 	if runtime.GOOS != "windows" {
-		if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" && filepath.IsAbs(dir) {
-			return dir, nil
-		}
-
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("getting home directory: %w", err)
-		}
-
-		if home == "" {
-			return "", errHomeDirectoryEmpty
-		}
-
-		return filepath.Join(home, ".config"), nil
+		return XDGConfigHome()
 	}
 
 	dir, err := os.UserConfigDir()
@@ -39,6 +26,24 @@ func UserConfigRoot() (string, error) {
 	}
 
 	return dir, nil
+}
+
+// XDGConfigHome returns $XDG_CONFIG_HOME, or ~/.config when it is unset or relative, on every OS.
+func XDGConfigHome() (string, error) {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" && filepath.IsAbs(dir) {
+		return dir, nil
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("getting home directory: %w", err)
+	}
+
+	if home == "" {
+		return "", errHomeDirectoryEmpty
+	}
+
+	return filepath.Join(home, ".config"), nil
 }
 
 func ConfigDir() (string, error) {

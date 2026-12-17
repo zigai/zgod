@@ -139,7 +139,7 @@ func ProfilePath(s Shell) (string, error) {
 
 		return filepath.Join(home, ".zshrc"), nil
 	case ShellFish:
-		configRoot, err := paths.UserConfigRoot()
+		configRoot, err := paths.XDGConfigHome()
 		if err != nil {
 			return "", fmt.Errorf("getting config directory: %w", err)
 		}
@@ -440,7 +440,7 @@ func ensureNoLegacyFishInstall(
 		return nil
 	}
 
-	configRoot, err := paths.UserConfigRoot()
+	configRoot, err := paths.XDGConfigHome()
 	if err != nil {
 		return fmt.Errorf("getting config directory: %w", err)
 	}
