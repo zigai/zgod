@@ -27,12 +27,14 @@ function __zgod_has_command {
     if (Test-Path -LiteralPath $script:__zgod_bin -PathType Leaf) { return $true }
     # Disable module auto-loading so a missing binary never triggers a PSModulePath scan.
     $prevPref = Get-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore
+    $hadPref = $null -ne $prevPref
+    $prevValue = if ($hadPref) { $prevPref.Value } else { $null }
     $global:PSModuleAutoLoadingPreference = 'None'
     try {
         return $null -ne (Get-Command -Name $script:__zgod_bin -CommandType Application -ErrorAction Ignore)
     } finally {
-        if ($null -ne $prevPref) {
-            $global:PSModuleAutoLoadingPreference = $prevPref.Value
+        if ($hadPref) {
+            $global:PSModuleAutoLoadingPreference = $prevValue
         } else {
             Remove-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore
         }
