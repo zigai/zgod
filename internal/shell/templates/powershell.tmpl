@@ -23,7 +23,20 @@ $script:__zgod_in_hook = $false
 $script:__zgod_unix_epoch = [datetime]::new(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
 
 function __zgod_has_command {
-    (Test-Path -LiteralPath $script:__zgod_bin -PathType Leaf) -or ($null -ne (Get-Command $script:__zgod_bin -ErrorAction SilentlyContinue))
+    if (-not $script:__zgod_bin) { return $false }
+    if (Test-Path -LiteralPath $script:__zgod_bin -PathType Leaf) { return $true }
+    # Disable module auto-loading so a missing binary never triggers a PSModulePath scan.
+    $prevPref = Get-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore
+    $global:PSModuleAutoLoadingPreference = 'None'
+    try {
+        return $null -ne (Get-Command -Name $script:__zgod_bin -CommandType Application -ErrorAction Ignore)
+    } finally {
+        if ($null -ne $prevPref) {
+            $global:PSModuleAutoLoadingPreference = $prevPref.Value
+        } else {
+            Remove-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore
+        }
+    }
 }
 
 function __zgod_init {

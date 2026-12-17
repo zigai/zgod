@@ -912,6 +912,26 @@ func testInitScriptGuardsPowerShell(t *testing.T) {
 	}
 
 	tempDir := t.TempDir()
+	modulesDir := filepath.Join(tempDir, "modules")
+
+	moduleDir := filepath.Join(modulesDir, "zgod")
+	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll error: %v", err)
+	}
+
+	markerPath := filepath.Join(tempDir, "module-loaded.txt")
+
+	moduleBody := fmt.Sprintf(
+		"Set-Content -LiteralPath %s -Value 'loaded'\nfunction zgod {}\n",
+		powerShellQuote(markerPath),
+	)
+	if err := os.WriteFile(
+		filepath.Join(moduleDir, "zgod.psm1"),
+		[]byte(moduleBody),
+		0o644,
+	); err != nil {
+		t.Fatalf("WriteFile(zgod.psm1) error: %v", err)
+	}
 
 	initScript, err := InitScript(ShellPowerShell, InitOptions{BinPath: "zgod"})
 	if err != nil {
@@ -919,11 +939,22 @@ func testInitScriptGuardsPowerShell(t *testing.T) {
 	}
 
 	scriptContent := fmt.Sprintf(`
-$env:PATH = %q
+$env:PATH = %s
+$env:PSModulePath = %s + [System.IO.Path]::PathSeparator + $env:PSModulePath
 %s
+Remove-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore
 __zgod_preexec "echo hi"
 __zgod_postexec
-`, tempDir, initScript)
+if (Get-Variable -Name PSModuleAutoLoadingPreference -Scope Global -ErrorAction Ignore) {
+    throw "PSModuleAutoLoadingPreference leaked into global scope"
+}
+$global:PSModuleAutoLoadingPreference = 'ModuleQualified'
+__zgod_preexec "echo bye"
+__zgod_postexec
+if ($global:PSModuleAutoLoadingPreference -ne 'ModuleQualified') {
+    throw "PSModuleAutoLoadingPreference changed to '$global:PSModuleAutoLoadingPreference'"
+}
+`, powerShellQuote(tempDir), powerShellQuote(modulesDir), initScript)
 
 	psScriptPath := filepath.Join(tempDir, "test.ps1")
 	if err := os.WriteFile(psScriptPath, []byte(scriptContent), 0o644); err != nil {
@@ -938,6 +969,10 @@ __zgod_postexec
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("powershell failed without zgod executable: %v\n%s", err, output)
+	}
+
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatal("zgod module on PSModulePath should not be auto-loaded when binary is missing")
 	}
 }
 
