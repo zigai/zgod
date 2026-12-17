@@ -1,16 +1,16 @@
 package config
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/BurntSushi/toml"
+	"github.com/zigai/strata/codec"
 	"pgregory.net/rapid"
 )
 
@@ -41,7 +41,6 @@ func TestConfigurationLayersAndExplicitPresence(t *testing.T) {
 	opts := LoadOptions{
 		Path:      "",
 		NoConfig:  false,
-		NoCreate:  true,
 		Overrides: []string{"display.cwd_boost=0", "display.show_hints=false"},
 	}
 
@@ -69,26 +68,6 @@ func TestConfigurationLayersAndExplicitPresence(t *testing.T) {
 
 	if cfg.Display.CWDBoost != 40 || !reflect.DeepEqual(cfg.Filters.ExitCode, []int{1, 2}) {
 		t.Fatalf("explicit file should replace discovery while yielding to env: %+v", cfg)
-	}
-}
-
-func TestGeneratedDefaultsPreserveLowerPriorityValues(t *testing.T) {
-	path := setTestHomes(t, t.TempDir())
-	loadTestConfiguration(
-		t,
-		LoadOptions{Path: "", NoConfig: false, NoCreate: false, Overrides: nil},
-	)
-
-	lower := Default()
-	lower.Display.CWDBoost = 123
-
-	lower.Display.ShowHints = false
-	if err := mergeConfigFile(&lower, path); err != nil {
-		t.Fatal(err)
-	}
-
-	if lower.Display.CWDBoost != 123 || lower.Display.ShowHints {
-		t.Fatalf("first-run file overwrote lower-priority settings: %+v", lower.Display)
 	}
 }
 
@@ -121,7 +100,6 @@ func TestNoConfigSkipsInvalidFilesAndDoesNotCreateDefaults(t *testing.T) {
 		LoadOptions{
 			Path:      "",
 			NoConfig:  true,
-			NoCreate:  false,
 			Overrides: []string{"display.show_hints=false", "filters.exit_code=[]"},
 		},
 	)
@@ -160,7 +138,6 @@ func TestNoLocalConfigIgnoresWorkingDirectoryConfig(t *testing.T) {
 		Path:          "",
 		NoConfig:      false,
 		NoLocalConfig: true,
-		NoCreate:      true,
 		Overrides:     nil,
 	}
 
@@ -258,35 +235,64 @@ func configurationLayer(
 			key := field.Tag.Get("toml")
 
 			name := sectionName + "." + key
+			fieldValue := generated.Field(section.Index[0]).Field(field.Index[0])
+			wantField := wantValue.Field(section.Index[0]).Field(field.Index[0])
+
+			if fieldValue.Kind() == reflect.Map {
+				selected, mapAssignments := configurationMapField(
+					t,
+					check,
+					layer,
+					name,
+					fieldValue,
+					wantField,
+				)
+				if len(selected) > 0 {
+					if values[sectionName] == nil {
+						values[sectionName] = make(map[string]any)
+					}
+
+					values[sectionName][key] = selected
+
+					assignments = append(assignments, mapAssignments...)
+				}
+
+				continue
+			}
+
 			if !rapid.Bool().Draw(check, layer+"."+name+".present") {
 				continue
 			}
 
-			fieldValue := generated.Field(section.Index[0]).Field(field.Index[0])
-			wantValue.Field(section.Index[0]).Field(field.Index[0]).Set(fieldValue)
 			value := fieldValue.Interface()
+
+			if layer == "environment" {
+				envValue, ok := environmentValue(value)
+				if !ok {
+					continue
+				}
+
+				wantField.Set(fieldValue)
+
+				if values[sectionName] == nil {
+					values[sectionName] = make(map[string]any)
+				}
+
+				values[sectionName][key] = value
+				t.Setenv("ZGOD_"+strings.ToUpper(sectionName+"_"+key), envValue)
+
+				continue
+			}
+
+			encoded := encodeTOMLValue(check, value)
+
+			wantField.Set(fieldValue)
 
 			if values[sectionName] == nil {
 				values[sectionName] = make(map[string]any)
 			}
 
 			values[sectionName][key] = value
-
-			var literal bytes.Buffer
-			if err := toml.NewEncoder(&literal).Encode(map[string]any{"value": value}); err != nil {
-				check.Fatal(err)
-			}
-
-			_, encoded, _ := strings.Cut(strings.TrimSpace(literal.String()), "=")
-			encoded = strings.TrimSpace(encoded)
-
-			if layer == "environment" {
-				if text, ok := value.(string); ok {
-					encoded = text
-				}
-
-				t.Setenv("ZGOD_"+strings.ToUpper(sectionName+"_"+key), encoded)
-			}
 
 			if layer == "override" {
 				assignments = append(assignments, name+"="+encoded)
@@ -295,6 +301,117 @@ func configurationLayer(
 	}
 
 	return values, assignments
+}
+
+func configurationMapField(
+	t *testing.T,
+	check *rapid.T,
+	layer string,
+	name string,
+	fieldValue reflect.Value,
+	wantValue reflect.Value,
+) (map[string][]string, []string) {
+	t.Helper()
+
+	if layer == "environment" {
+		return nil, nil
+	}
+
+	if fieldValue.Type().Key().Kind() != reflect.String ||
+		fieldValue.Type().Elem() != reflect.TypeFor[[]string]() {
+		t.Fatalf("unsupported map field %s type %s", name, fieldValue.Type())
+	}
+
+	names := make([]string, 0, fieldValue.Len())
+
+	iter := fieldValue.MapRange()
+	for iter.Next() {
+		names = append(names, iter.Key().String())
+	}
+
+	slices.Sort(names)
+
+	selected := make(map[string][]string)
+
+	var assignments []string
+
+	if wantValue.IsNil() {
+		wantValue.Set(reflect.MakeMap(wantValue.Type()))
+	}
+
+	for _, action := range names {
+		entry := fieldValue.MapIndex(reflect.ValueOf(action))
+
+		keys, ok := reflect.TypeAssert[[]string](entry)
+		if !ok {
+			t.Fatalf("map field %s.%s has type %T, want []string", name, action, entry.Interface())
+		}
+
+		if !rapid.Bool().Draw(check, layer+"."+name+"."+action+".present") {
+			continue
+		}
+
+		picked := slices.Clone(keys)
+		selected[action] = picked
+		wantValue.SetMapIndex(reflect.ValueOf(action), reflect.ValueOf(picked))
+
+		if layer == "override" {
+			encoded := encodeTOMLValue(check, picked)
+			assignments = append(assignments, name+"."+action+"="+encoded)
+		}
+	}
+
+	return selected, assignments
+}
+
+func encodeTOMLValue(check *rapid.T, value any) string {
+	check.Helper()
+
+	data, err := codec.NewTOML().Encode(map[string]any{"value": value})
+	if err != nil {
+		check.Fatal(err)
+	}
+
+	_, encoded, ok := strings.Cut(strings.TrimSpace(string(data)), "=")
+	if !ok {
+		check.Fatalf("encoded value has no assignment: %q", data)
+	}
+
+	return strings.TrimSpace(encoded)
+}
+
+func environmentValue(value any) (string, bool) {
+	switch typed := value.(type) {
+	case string:
+		return typed, true
+	case bool:
+		return strconv.FormatBool(typed), true
+	case int:
+		return strconv.Itoa(typed), true
+	case *bool:
+		if typed == nil {
+			return "", false
+		}
+
+		return strconv.FormatBool(*typed), true
+	case []int:
+		parts := make([]string, len(typed))
+		for index, item := range typed {
+			parts[index] = strconv.Itoa(item)
+		}
+
+		return strings.Join(parts, ","), true
+	case []string:
+		for _, item := range typed {
+			if item == "" || strings.TrimSpace(item) != item || strings.Contains(item, ",") {
+				return "", false
+			}
+		}
+
+		return strings.Join(typed, ","), true
+	default:
+		return "", false
+	}
 }
 
 func resetConfigurationEnvironment(t *testing.T, check *rapid.T) {
@@ -333,8 +450,8 @@ func TestSparseConfigurationPrecedenceProperty(t *testing.T) {
 			overrides = append(overrides, assignments...)
 
 			if layer == "user" || layer == "local" {
-				var data bytes.Buffer
-				if err := toml.NewEncoder(&data).Encode(values); err != nil {
+				data, err := codec.NewTOML().Encode(values)
+				if err != nil {
 					check.Fatal(err)
 				}
 
@@ -343,87 +460,19 @@ func TestSparseConfigurationPrecedenceProperty(t *testing.T) {
 					path = filepath.Join(dir, ".zgod.toml")
 				}
 
-				if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
+				if err := os.WriteFile(path, data, 0o600); err != nil {
 					check.Fatal(err)
 				}
 			}
 		}
 
-		got, err := LoadWithOptions(LoadOptions{NoCreate: true, Overrides: overrides})
+		got, err := LoadWithOptions(LoadOptions{Overrides: overrides})
 		if err != nil {
 			check.Fatal(err)
 		}
 
 		if !reflect.DeepEqual(canonicalConfiguration(got), canonicalConfiguration(want)) {
 			check.Fatalf("precedence result=%+v, want=%+v", got, want)
-		}
-	})
-}
-
-func TestDefaultPublicationProtectsExistingConfigProperty(t *testing.T) {
-	rapid.Check(t, func(check *rapid.T) {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "config.toml")
-
-		existing := rapid.SliceOfN(rapid.Byte(), 0, 256).Draw(check, "existing-bytes")
-		if err := os.WriteFile(path, existing, 0o600); err != nil {
-			check.Fatal(err)
-		}
-
-		var workers sync.WaitGroup
-
-		failures := make(chan error, 8)
-
-		count := rapid.IntRange(1, 8).Draw(check, "writers")
-		for range count {
-			workers.Go(func() { failures <- saveConfigFile(path, Default(), false) })
-		}
-
-		workers.Wait()
-		close(failures)
-
-		for err := range failures {
-			if err != nil {
-				check.Fatal(err)
-			}
-		}
-
-		got, err := os.ReadFile(path)
-		if err != nil {
-			check.Fatal(err)
-		}
-
-		if !bytes.Equal(got, existing) {
-			check.Fatalf("overwrote protected config: got=%q, want=%q", got, existing)
-		}
-
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			check.Fatal(err)
-		}
-
-		if len(files) != 1 || files[0].Name() != "config.toml" {
-			check.Fatalf("temporary files leaked: %v", files)
-		}
-	})
-}
-
-func TestCommentedDefaultsPreserveEverySettingProperty(t *testing.T) {
-	rapid.Check(t, func(check *rapid.T) {
-		cfg := configurationGenerator().Draw(check, "lower-priority")
-
-		path := filepath.Join(t.TempDir(), "defaults.toml")
-		if err := saveConfigFile(path, Default(), false); err != nil {
-			check.Fatal(err)
-		}
-
-		got := cfg
-		if err := mergeConfigFile(&got, path); err != nil {
-			check.Fatal(err)
-		}
-
-		if !reflect.DeepEqual(got, cfg) {
-			check.Fatalf("commented defaults changed settings: got=%+v, want=%+v", got, cfg)
 		}
 	})
 }
@@ -450,19 +499,13 @@ func TestLoadWithOptionsIgnoresUnwritableDefaultConfigDir(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.Chmod(cfgHome, 0o750) })
 
-	opts := LoadOptions{NoCreate: false}
-
-	cfg, err := LoadWithOptions(opts)
+	cfg, err := LoadWithOptions(LoadOptions{})
 	if err != nil {
 		t.Fatalf("LoadWithOptions() in read-only config dir error: %v", err)
 	}
 
 	if !reflect.DeepEqual(cfg, Default()) {
 		t.Fatalf("LoadWithOptions() = %+v, want Default()", cfg)
-	}
-
-	if err = EnsureDefault(opts); err != nil {
-		t.Fatalf("EnsureDefault() in read-only config dir error: %v", err)
 	}
 
 	if err = cfg.Save(); err == nil {

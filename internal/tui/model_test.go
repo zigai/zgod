@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -11,6 +13,7 @@ import (
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/history"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
 )
 
@@ -69,10 +72,7 @@ func TestHandleNavigationPageDownMovesByVisiblePage(t *testing.T) {
 
 	m := testNavModel(30, 8)
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyPgDown})
-	if !handled {
-		t.Fatal("handleNavigation(pgdown) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
 
 	if got, want := m.cursor, 7; got != want {
 		t.Fatalf("cursor after pgdown = %d, want %d", got, want)
@@ -85,10 +85,7 @@ func TestHandleNavigationPageUpMovesByVisiblePage(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 14
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyPgUp})
-	if !handled {
-		t.Fatal("handleNavigation(pgup) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgUp})
 
 	if got, want := m.cursor, 7; got != want {
 		t.Fatalf("cursor after pgup = %d, want %d", got, want)
@@ -101,10 +98,7 @@ func TestHandleNavigationPageDownClampsAtBottom(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 27
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyPgDown})
-	if !handled {
-		t.Fatal("handleNavigation(pgdown) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
 
 	if got, want := m.cursor, 29; got != want {
 		t.Fatalf("cursor after pgdown clamp = %d, want %d", got, want)
@@ -117,10 +111,7 @@ func TestHandleNavigationPageUpClampsAtTop(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 3
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyPgUp})
-	if !handled {
-		t.Fatal("handleNavigation(pgup) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgUp})
 
 	if got, want := m.cursor, 0; got != want {
 		t.Fatalf("cursor after pgup clamp = %d, want %d", got, want)
@@ -133,10 +124,7 @@ func TestHandleNavigationPageDownUsesSingleStepAtMinimumHeight(t *testing.T) {
 	m := testNavModel(10, 1)
 	m.cursor = 2
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyPgDown})
-	if !handled {
-		t.Fatal("handleNavigation(pgdown) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
 
 	if got, want := m.cursor, 3; got != want {
 		t.Fatalf("cursor after pgdown at height=1 = %d, want %d", got, want)
@@ -148,10 +136,7 @@ func TestHandleNavigationCtrlRMovesToNextEntry(t *testing.T) {
 
 	m := testNavModel(10, 8)
 
-	handled := m.handleNavigation(tea.KeyMsg{Type: tea.KeyCtrlR})
-	if !handled {
-		t.Fatal("handleNavigation(ctrl+r) = false, want true")
-	}
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlR})
 
 	if got, want := m.cursor, 1; got != want {
 		t.Fatalf("cursor after ctrl+r = %d, want %d", got, want)
@@ -162,7 +147,7 @@ func TestHandleVisibleResultShortcutAcceptsVisibleSlot(t *testing.T) {
 	t.Parallel()
 
 	m := testNavModel(20, 6)
-	m.cfg.Keys.Select2 = "x"
+	m.cfg.Keys.Search["select_2"] = []string{"x"}
 	m.cursor = 7
 
 	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
@@ -193,7 +178,7 @@ func TestHandleVisibleResultShortcutZeroAcceptsTenthVisibleSlot(t *testing.T) {
 	t.Parallel()
 
 	m := testNavModel(20, 12)
-	m.cfg.Keys.Select0 = "x"
+	m.cfg.Keys.Search["select_0"] = []string{"x"}
 
 	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 
@@ -210,12 +195,9 @@ func TestHandleVisibleResultShortcutNoopsWhenSlotMissing(t *testing.T) {
 	t.Parallel()
 
 	m := testNavModel(3, 4)
-	m.cfg.Keys.Select9 = "x"
+	m.cfg.Keys.Search["select_9"] = []string{"x"}
 
-	cmd, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	if !handled {
-		t.Fatal("handleControlKeys(select_9) = false, want true")
-	}
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 
 	if cmd != nil {
 		t.Fatalf("missing visible slot command = %T, want nil", cmd)
@@ -278,10 +260,7 @@ func TestHandleToggleFailsCyclesFailFilterModesAndReloadsEntries(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		cmd, handled := m.handleToggle(tea.KeyMsg{Type: tea.KeyCtrlF})
-		if !handled {
-			t.Fatalf("handleToggle(%s) = false, want true", tc.name)
-		}
+		_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlF})
 
 		runHistoryLoadCmd(t, m, cmd)
 
@@ -302,7 +281,7 @@ func TestHandleToggleSortHistoryCyclesCurrentMatchesByDate(t *testing.T) {
 	ti.SetValue("cmd")
 
 	cfg := config.Default()
-	cfg.Keys.SortHistory = "x"
+	cfg.Keys.Search["sort_next"] = []string{"x"}
 
 	m := &Model{
 		input: ti,
@@ -333,10 +312,7 @@ func TestHandleToggleSortHistoryCyclesCurrentMatchesByDate(t *testing.T) {
 		{name: "oldest", wantMode: historySortOldest, want: []string{"cmd a", "cmd b", "cmd c"}},
 		{name: "off", wantMode: historySortOff, want: []string{"cmd b", "cmd c", "cmd a"}},
 	} {
-		_, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-		if !handled {
-			t.Fatalf("handleControlKeys(sort_history %s) = false, want true", tc.name)
-		}
+		_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 
 		if got := m.historySort; got != tc.wantMode {
 			t.Fatalf("historySort after %s = %v, want %v", tc.name, got, tc.wantMode)
@@ -635,10 +611,7 @@ func TestInitialQueryDefersFallbackUntilFullHistoryLoads(t *testing.T) {
 		)
 	}
 
-	acceptCmd, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyEnter})
-	if !handled {
-		t.Fatal("handleControlKeys(enter) = false, want true")
-	}
+	_, acceptCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
 
 	if acceptCmd != nil || m.quitting || m.Selected() != "" {
 		t.Fatalf(
@@ -741,13 +714,10 @@ func TestAcceptDefersWhenQueryHasNoMatchesAndFullHistoryStillLoading(t *testing.
 		historyComplete: false,
 	}
 
-	cmd, handled := m.handleControlKeys(tea.KeyMsg{Type: tea.KeyEnter})
-	if !handled {
-		t.Fatal("handleControlKeys(enter) = false, want true")
-	}
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
 
 	if cmd != nil {
-		t.Fatalf("handleControlKeys(enter) returned command while load pending: %v", cmd)
+		t.Fatalf("handleKey(enter) returned command while load pending: %v", cmd)
 	}
 
 	if m.quitting {
@@ -940,5 +910,687 @@ func TestApplyLoadedEntriesPreservesSelectionWhenEarlierMatchArrives(t *testing.
 
 	if got := m.displayEntries[m.cursor].Entry.ID; got != wantID {
 		t.Fatalf("cursor moved to ID %d (idx %d), want ID %d", got, m.cursor, wantID)
+	}
+}
+
+func TestUnboundActionIsIgnoredAndOmittedFromFooter(t *testing.T) {
+	t.Parallel()
+
+	m := testNavModel(3, 6)
+	m.cfg.Keys.Search["accept"] = []string{}
+	m.cfg.Keys.Search["help_open"] = []string{}
+	m.width = 200
+	m.styles = NewStyles(m.cfg.Theme)
+
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil || m.quitting {
+		t.Fatal("unbound accept action must not quit")
+	}
+
+	if got := m.Selected(); got != "" {
+		t.Fatalf("Selected() = %q, want empty", got)
+	}
+
+	rendered := m.renderFooter()
+	for _, needle := range []string{"enter select", "f1 help"} {
+		if strings.Contains(rendered, needle) {
+			t.Fatalf("footer = %q, should omit unbound hint %q", rendered, needle)
+		}
+	}
+}
+
+func TestMultiKeyChordResolvesAndFlushesOnMismatch(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Keys.Search["help_open"] = []string{"f1", "g h"}
+
+	m := NewModel(cfg, nil, ModelOptions{Height: 10})
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	if m.showHelp || m.input.Value() != "" {
+		t.Fatalf("pending chord changed state: showHelp=%v value=%q", m.showHelp, m.input.Value())
+	}
+
+	if got := m.pendingKeyLabel(); got != "g" {
+		t.Fatalf("pendingKeyLabel() = %q, want g", got)
+	}
+
+	if rendered := m.renderFooter(); !strings.Contains(rendered, "keys: g") {
+		t.Fatalf("footer = %q, want pending keys display", rendered)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if !m.showHelp {
+		t.Fatal("completed chord g h did not open help")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showHelp {
+		t.Fatal("esc did not close help")
+	}
+
+	m.input.SetValue("")
+	m.input.SetCursor(0)
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+
+	if got, want := m.input.Value(), "gz"; got != want {
+		t.Fatalf("flushed chord query = %q, want %q", got, want)
+	}
+}
+
+func TestCtrlDRebindToHalfPageDownDoesNotCancel(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Keys.Search["delete_char_or_cancel"] = []string{}
+	cfg.Keys.Search["half_page_down"] = []string{"ctrl+d"}
+
+	m := NewModel(cfg, nil, ModelOptions{Height: 10})
+	m.loadingHistory = false
+	m.historyComplete = true
+
+	m.displayEntries = make([]history.ScoredEntry, 20)
+	for i := range m.displayEntries {
+		m.displayEntries[i] = history.ScoredEntry{
+			Entry: db.HistoryEntry{Command: fmt.Sprintf("command %d", i)},
+		}
+	}
+
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if cmd != nil || m.quitting || m.Canceled() {
+		t.Fatalf(
+			"ctrl+d canceled after rebinding: quitting=%v canceled=%v",
+			m.quitting,
+			m.Canceled(),
+		)
+	}
+
+	if got, want := m.cursor, 4; got != want {
+		t.Fatalf("cursor after ctrl+d = %d, want %d", got, want)
+	}
+}
+
+func TestAcceptInsertAndExecuteOverride(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		instant      bool
+		action       keymap.Action
+		wantExecute  bool
+		wantOverride bool
+	}{
+		{
+			name:         "insert overrides instant",
+			instant:      true,
+			action:       keymap.ActionSearchAcceptInsert,
+			wantExecute:  false,
+			wantOverride: true,
+		},
+		{
+			name:         "execute overrides instant",
+			instant:      false,
+			action:       keymap.ActionSearchAcceptExecute,
+			wantExecute:  true,
+			wantOverride: true,
+		},
+		{
+			name:         "accept follows config",
+			instant:      true,
+			action:       keymap.ActionSearchAccept,
+			wantExecute:  true,
+			wantOverride: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.Display.InstantExecute = tc.instant
+
+			m := NewModel(cfg, nil, ModelOptions{Height: 10})
+			m.loadingHistory = false
+			m.historyComplete = true
+			m.displayEntries = []history.ScoredEntry{
+				{Entry: db.HistoryEntry{Command: "echo selected"}},
+			}
+
+			cmd := m.dispatch(tc.action)
+			if cmd == nil {
+				t.Fatal("accept action returned nil command")
+			}
+
+			if msg, ok := cmd().(tea.QuitMsg); !ok {
+				t.Fatalf("accept command = %T, want tea.QuitMsg", msg)
+			}
+
+			if got, want := m.Selected(), "echo selected"; got != want {
+				t.Fatalf("Selected() = %q, want %q", got, want)
+			}
+
+			if got := m.Execute(); got != tc.wantExecute {
+				t.Fatalf("Execute() = %v, want %v", got, tc.wantExecute)
+			}
+
+			if got := m.executeOverride != nil; got != tc.wantOverride {
+				t.Fatalf("executeOverride set = %v, want %v", got, tc.wantOverride)
+			}
+		})
+	}
+}
+
+func TestLoadSelectedIntoQuery(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10, InitialQuery: "old"})
+	m.loadingHistory = false
+	m.historyComplete = true
+	m.displayEntries = []history.ScoredEntry{
+		{Entry: db.HistoryEntry{Command: "git status"}},
+	}
+
+	m.dispatch(keymap.ActionSearchLoadSelectedIntoQuery)
+
+	if got, want := m.input.Value(), "git status"; got != want {
+		t.Fatalf("input.Value() = %q, want %q", got, want)
+	}
+
+	if got, want := m.input.Position(), len([]rune("git status")); got != want {
+		t.Fatalf("input.Position() = %d, want %d", got, want)
+	}
+}
+
+func TestClipboardCopyActionsAndStatus(t *testing.T) {
+	original := writeClipboard
+
+	t.Cleanup(func() { writeClipboard = original })
+
+	var (
+		copied   string
+		writeErr error
+	)
+
+	writeClipboard = func(text string) error {
+		copied = text
+		return writeErr
+	}
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+	m.loadingHistory = false
+	m.historyComplete = true
+	m.displayEntries = []history.ScoredEntry{
+		{Entry: db.HistoryEntry{Command: "echo hello", Directory: "/repo/project"}},
+	}
+
+	m.dispatch(keymap.ActionSearchCopySelected)
+
+	if copied != "echo hello" || m.statusMsg != "Copied command" {
+		t.Fatalf("copy selected copied=%q status=%q", copied, m.statusMsg)
+	}
+
+	m.input.SetValue("query text")
+	m.dispatch(keymap.ActionSearchCopyQuery)
+
+	if copied != "query text" || m.statusMsg != "Copied query" {
+		t.Fatalf("copy query copied=%q status=%q", copied, m.statusMsg)
+	}
+
+	m.dispatch(keymap.ActionSearchCopySelectedDirectory)
+
+	if copied != "/repo/project" || m.statusMsg != "Copied directory" {
+		t.Fatalf("copy directory copied=%q status=%q", copied, m.statusMsg)
+	}
+
+	m.showPreview = true
+	m.previewCommand = "echo a\necho b"
+	m.dispatch(keymap.ActionPreviewCopy)
+
+	if copied != m.previewCommand || m.statusMsg != "Copied command" {
+		t.Fatalf("preview copy copied=%q status=%q", copied, m.statusMsg)
+	}
+
+	m.dispatch(keymap.ActionPreviewCopyAndClose)
+
+	if m.showPreview || m.previewCommand != "" || m.statusMsg != "Copied command" {
+		t.Fatalf(
+			"preview copy close showPreview=%v command=%q status=%q",
+			m.showPreview,
+			m.previewCommand,
+			m.statusMsg,
+		)
+	}
+
+	writeErr = errors.New("no clipboard")
+
+	m.dispatch(keymap.ActionSearchCopySelected)
+
+	if !strings.Contains(m.statusMsg, "Clipboard unavailable") ||
+		!strings.Contains(m.statusMsg, "no clipboard") {
+		t.Fatalf("clipboard error status = %q", m.statusMsg)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if m.statusMsg != "" {
+		t.Fatalf("statusMsg after key = %q, want empty", m.statusMsg)
+	}
+}
+
+func TestExplicitFilterEnableDisableAndCycle(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+
+	if cmd := m.dispatch(keymap.ActionSearchCWDDisable); cmd != nil || m.cwdMode {
+		t.Fatalf("cwd_disable when already off returned cmd=%v cwd=%v", cmd != nil, m.cwdMode)
+	}
+
+	if cmd := m.dispatch(keymap.ActionSearchCWDEnable); cmd == nil || !m.cwdMode {
+		t.Fatalf("cwd_enable returned cmd=%v cwd=%v", cmd != nil, m.cwdMode)
+	}
+
+	if cmd := m.dispatch(keymap.ActionSearchCWDEnable); cmd != nil {
+		t.Fatal("cwd_enable when already on returned a reload command")
+	}
+
+	m.dispatch(keymap.ActionSearchDedupeDisable)
+
+	if m.dedupe {
+		t.Fatal("dedupe_disable left dedupe enabled")
+	}
+
+	if cmd := m.dispatch(keymap.ActionSearchDedupeDisable); cmd != nil {
+		t.Fatal("dedupe_disable when already off returned a reload command")
+	}
+
+	m.dispatch(keymap.ActionSearchFailsInclude)
+
+	if m.failFilter != db.FailFilterInclude {
+		t.Fatalf("failFilter = %v, want include", m.failFilter)
+	}
+
+	if cmd := m.dispatch(keymap.ActionSearchFailsInclude); cmd != nil {
+		t.Fatal("fails_include when already include returned a reload command")
+	}
+
+	m.dispatch(keymap.ActionSearchFailsPrev)
+
+	if m.failFilter != db.FailFilterOnly {
+		t.Fatalf("failFilter after fails_prev = %v, want only", m.failFilter)
+	}
+
+	m.dispatch(keymap.ActionSearchFailsPrev)
+
+	if m.failFilter != db.FailFilterExclude {
+		t.Fatalf("failFilter after second fails_prev = %v, want exclude", m.failFilter)
+	}
+}
+
+func TestFiltersResetAndResetAllUseConfiguredDefaults(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Display.DefaultScope = "cwd"
+	cfg.Display.DefaultMode = "glob"
+	cfg.Display.DefaultFailFilter = "only"
+
+	m := NewModel(cfg, nil, ModelOptions{Height: 10})
+
+	m.dispatch(keymap.ActionSearchCWDDisable)
+	m.dispatch(keymap.ActionSearchDedupeDisable)
+	m.dispatch(keymap.ActionSearchModeFuzzy)
+	m.dispatch(keymap.ActionSearchFailsInclude)
+	m.dispatch(keymap.ActionSearchSortNewest)
+
+	if m.mode == match.ModeGlob || m.cwdMode || m.dedupe ||
+		m.failFilter != db.FailFilterInclude || m.historySort != historySortNewest {
+		t.Fatalf("failed to mutate filters: %+v", m)
+	}
+
+	m.dispatch(keymap.ActionSearchFiltersReset)
+
+	if m.mode != match.ModeGlob || !m.cwdMode || !m.dedupe ||
+		m.failFilter != db.FailFilterOnly || m.historySort != historySortOff {
+		t.Fatalf(
+			"filters_reset state mode=%v cwd=%v dedupe=%v fails=%v sort=%v",
+			m.mode,
+			m.cwdMode,
+			m.dedupe,
+			m.failFilter,
+			m.historySort,
+		)
+	}
+
+	if m.statusMsg != "Filters reset" {
+		t.Fatalf("status after filters_reset = %q", m.statusMsg)
+	}
+
+	m.input.SetValue("stale query")
+	m.cursor = 4
+	m.dispatch(keymap.ActionSearchCWDDisable)
+	m.dispatch(keymap.ActionSearchModeFuzzy)
+	m.dispatch(keymap.ActionSearchResetAll)
+
+	if m.input.Value() != "" {
+		t.Fatalf("query after reset_all = %q, want empty", m.input.Value())
+	}
+
+	if m.cursor != 0 {
+		t.Fatalf("cursor after reset_all = %d, want 0", m.cursor)
+	}
+
+	if m.mode != match.ModeGlob || !m.cwdMode ||
+		m.failFilter != db.FailFilterOnly || m.historySort != historySortOff {
+		t.Fatalf("reset_all did not restore defaults: mode=%v cwd=%v fails=%v sort=%v",
+			m.mode, m.cwdMode, m.failFilter, m.historySort)
+	}
+}
+
+func TestSearchInputEditingActions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		query     string
+		pos       int
+		action    keymap.Action
+		wantQuery string
+		wantPos   int
+	}{
+		{
+			name:      "cursor left",
+			query:     "abc",
+			pos:       2,
+			action:    keymap.ActionSearchInputCursorLeft,
+			wantQuery: "abc",
+			wantPos:   1,
+		},
+		{
+			name:      "cursor right",
+			query:     "abc",
+			pos:       1,
+			action:    keymap.ActionSearchInputCursorRight,
+			wantQuery: "abc",
+			wantPos:   2,
+		},
+		{
+			name:      "word left",
+			query:     "alpha beta",
+			pos:       10,
+			action:    keymap.ActionSearchInputWordLeft,
+			wantQuery: "alpha beta",
+			wantPos:   6,
+		},
+		{
+			name:      "word right",
+			query:     "alpha beta",
+			pos:       0,
+			action:    keymap.ActionSearchInputWordRight,
+			wantQuery: "alpha beta",
+			wantPos:   5,
+		},
+		{
+			name:      "line start",
+			query:     "abc",
+			pos:       2,
+			action:    keymap.ActionSearchInputLineStart,
+			wantQuery: "abc",
+			wantPos:   0,
+		},
+		{
+			name:      "line end",
+			query:     "abc",
+			pos:       1,
+			action:    keymap.ActionSearchInputLineEnd,
+			wantQuery: "abc",
+			wantPos:   3,
+		},
+		{
+			name:      "delete backward",
+			query:     "abc",
+			pos:       2,
+			action:    keymap.ActionSearchInputDeleteCharBackward,
+			wantQuery: "ac",
+			wantPos:   1,
+		},
+		{
+			name:      "delete forward",
+			query:     "abc",
+			pos:       1,
+			action:    keymap.ActionSearchInputDeleteCharForward,
+			wantQuery: "ac",
+			wantPos:   1,
+		},
+		{
+			name:      "delete word backward",
+			query:     "alpha beta",
+			pos:       10,
+			action:    keymap.ActionSearchInputDeleteWordBackward,
+			wantQuery: "alpha ",
+			wantPos:   6,
+		},
+		{
+			name:      "delete word forward",
+			query:     "alpha beta",
+			pos:       0,
+			action:    keymap.ActionSearchInputDeleteWordForward,
+			wantQuery: " beta",
+			wantPos:   0,
+		},
+		{
+			name:      "delete to start",
+			query:     "abcdef",
+			pos:       3,
+			action:    keymap.ActionSearchInputDeleteToStart,
+			wantQuery: "def",
+			wantPos:   0,
+		},
+		{
+			name:      "delete to end",
+			query:     "abcdef",
+			pos:       2,
+			action:    keymap.ActionSearchInputDeleteToEnd,
+			wantQuery: "ab",
+			wantPos:   2,
+		},
+		{
+			name:      "clear",
+			query:     "abcdef",
+			pos:       3,
+			action:    keymap.ActionSearchInputClear,
+			wantQuery: "",
+			wantPos:   0,
+		},
+		{
+			name:      "utf8 delete backward",
+			query:     "héllo",
+			pos:       5,
+			action:    keymap.ActionSearchInputDeleteCharBackward,
+			wantQuery: "héll",
+			wantPos:   4,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+			m.input.SetValue(tc.query)
+			m.input.SetCursor(tc.pos)
+
+			m.dispatch(tc.action)
+
+			if got := m.input.Value(); got != tc.wantQuery {
+				t.Fatalf("query = %q, want %q", got, tc.wantQuery)
+			}
+
+			if got := m.input.Position(); got != tc.wantPos {
+				t.Fatalf("cursor = %d, want %d", got, tc.wantPos)
+			}
+		})
+	}
+}
+
+func TestBracketedPasteBypassesKeymapAndOverlays(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Keys.Search["help_open"] = []string{"x"}
+
+	m := NewModel(cfg, nil, ModelOptions{Height: 10})
+
+	_, cmd := m.handleKey(tea.KeyMsg{
+		Type:  tea.KeyRunes,
+		Runes: []rune{'x'},
+		Paste: true,
+	})
+	if cmd != nil || m.showHelp || m.input.Value() != "x" {
+		t.Fatalf("bracketed paste bypass failed: showHelp=%v value=%q", m.showHelp, m.input.Value())
+	}
+
+	m.input.SetValue("")
+	m.input.SetCursor(0)
+
+	_, _ = m.handleKey(tea.KeyMsg{
+		Type:  tea.KeyRunes,
+		Runes: []rune("a\nb\tc"),
+		Paste: true,
+	})
+	if got, want := m.input.Value(), "a b c"; got != want {
+		t.Fatalf("sanitized paste = %q, want %q", got, want)
+	}
+
+	m.showHelp = true
+
+	_, _ = m.handleKey(tea.KeyMsg{
+		Type:  tea.KeyRunes,
+		Runes: []rune{'q'},
+		Paste: true,
+	})
+	if !m.showHelp || m.input.Value() != "a b c" {
+		t.Fatal("paste while help is open must be ignored")
+	}
+}
+
+func TestGlobalRedrawClearsCaches(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+	m.headerCache.valid = true
+	m.indicatorCache.valid = true
+	m.resultsCache.valid = true
+	m.footerCache.valid = true
+
+	cmd := m.dispatch(keymap.ActionGlobalRedraw)
+	if cmd == nil {
+		t.Fatal("redraw returned nil command")
+	}
+
+	if m.headerCache.valid || m.indicatorCache.valid || m.resultsCache.valid ||
+		m.footerCache.valid {
+		t.Fatal("redraw did not invalidate caches")
+	}
+}
+
+func TestPreviewAcceptInsertAndExecuteOverride(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		instant      bool
+		action       keymap.Action
+		wantExecute  bool
+		wantOverride bool
+	}{
+		{
+			name:         "insert overrides instant",
+			instant:      true,
+			action:       keymap.ActionPreviewAcceptInsert,
+			wantExecute:  false,
+			wantOverride: true,
+		},
+		{
+			name:         "execute overrides instant",
+			instant:      false,
+			action:       keymap.ActionPreviewAcceptExecute,
+			wantExecute:  true,
+			wantOverride: true,
+		},
+		{
+			name:         "accept follows config",
+			instant:      true,
+			action:       keymap.ActionPreviewAccept,
+			wantExecute:  true,
+			wantOverride: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := config.Default()
+			cfg.Display.InstantExecute = tc.instant
+
+			m := NewModel(cfg, nil, ModelOptions{Height: 10})
+			m.showPreview = true
+			m.previewCommand = "echo a\necho b"
+
+			cmd := m.dispatch(tc.action)
+			if cmd == nil {
+				t.Fatal("preview accept returned nil command")
+			}
+
+			if _, ok := cmd().(tea.QuitMsg); !ok {
+				t.Fatal("preview accept did not return tea.QuitMsg")
+			}
+
+			if got, want := m.Selected(), "echo a\necho b"; got != want {
+				t.Fatalf("Selected() = %q, want %q", got, want)
+			}
+
+			if got := m.Execute(); got != tc.wantExecute {
+				t.Fatalf("Execute() = %v, want %v", got, tc.wantExecute)
+			}
+
+			if got := m.executeOverride != nil; got != tc.wantOverride {
+				t.Fatalf("executeOverride set = %v, want %v", got, tc.wantOverride)
+			}
+		})
+	}
+}
+
+func TestPreviewCopyAndQuit(t *testing.T) {
+	original := writeClipboard
+
+	t.Cleanup(func() { writeClipboard = original })
+
+	var copied string
+
+	writeClipboard = func(text string) error {
+		copied = text
+		return nil
+	}
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+	m.showPreview = true
+	m.previewCommand = "echo a\necho b"
+
+	cmd := m.dispatch(keymap.ActionPreviewCopyAndQuit)
+	if cmd == nil || !m.quitting || !m.Canceled() {
+		t.Fatal("preview copy_and_quit did not cancel and quit")
+	}
+
+	if copied != "echo a\necho b" || m.statusMsg != "Copied command" {
+		t.Fatalf("copied=%q status=%q", copied, m.statusMsg)
+	}
+}
+
+func TestInputPasteReturnsCommand(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+	if cmd := m.dispatch(keymap.ActionSearchInputPaste); cmd == nil {
+		t.Fatal("input_paste returned nil command")
 	}
 }

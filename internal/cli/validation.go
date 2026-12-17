@@ -6,14 +6,15 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"github.com/zigai/zgod/internal/config"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
-	"github.com/zigai/zgod/internal/paths"
 )
 
 const (
@@ -36,6 +37,10 @@ func validateCommand(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
 
+	if cmd.Parent() != nil && cmd.Parent().Name() == "config" {
+		return validateConfigCommand(cmd, overrides)
+	}
+
 	switch cmd.Name() {
 	case "search":
 		return validateSearch(cmd)
@@ -43,8 +48,6 @@ func validateCommand(cmd *cobra.Command) error {
 		return validateSuggest(cmd)
 	case "record":
 		return validateRecord(cmd)
-	case "show", "edit":
-		return validateConfigCommand(cmd, overrides)
 	}
 
 	return nil
@@ -54,9 +57,17 @@ func validateConfigCommand(cmd *cobra.Command, overrides []string) error {
 	switch cmd.Name() {
 	case "show":
 		if flagBool(cmd, "raw") &&
-			(flagBool(cmd, "json") || flagBool(cmd, "no-config") || len(overrides) != 0) {
+			(flagBool(cmd, "json") || flagBool(cmd, "history") ||
+				flagBool(cmd, "no-config") || len(overrides) != 0) {
 			return fmt.Errorf(
-				"%w: --raw requires a config file and cannot be combined with --json or --set",
+				"%w: --raw requires a config file and cannot be combined with --json, --history, or --set",
+				errUsage,
+			)
+		}
+
+		if flagBool(cmd, "history") && flagBool(cmd, "json") {
+			return fmt.Errorf(
+				"%w: --history and --json cannot be combined",
 				errUsage,
 			)
 		}
@@ -74,6 +85,46 @@ func validateConfigCommand(cmd *cobra.Command, overrides []string) error {
 				errUsage,
 			)
 		}
+	case "init", "set", "unset":
+		if flagBool(cmd, "no-config") || len(overrides) != 0 {
+			return fmt.Errorf(
+				"%w: config %s requires a disk file; omit --no-config and --set",
+				errUsage,
+				cmd.Name(),
+			)
+		}
+	case "keys":
+		return validateConfigKeys(cmd)
+	}
+
+	return nil
+}
+
+func validateConfigKeys(cmd *cobra.Command) error {
+	scope := flagString(cmd, "scope")
+	if scope != "" || cmd.Flags().Changed("scope") {
+		if _, ok := keymap.ParseScope(scope); !ok {
+			scopes := keymap.Scopes()
+
+			names := make([]string, len(scopes))
+			for index, candidate := range scopes {
+				names[index] = string(candidate)
+			}
+
+			return fmt.Errorf(
+				"%w: --scope must be one of %s",
+				errUsage,
+				strings.Join(names, ", "),
+			)
+		}
+	}
+
+	if flagBool(cmd, "bound") && flagBool(cmd, "unbound") {
+		return fmt.Errorf("%w: --bound and --unbound cannot be combined", errUsage)
+	}
+
+	if flagBool(cmd, "json") && flagBool(cmd, "toml") {
+		return fmt.Errorf("%w: --json and --toml cannot be combined", errUsage)
 	}
 
 	return nil
@@ -200,7 +251,6 @@ func configOptions(cmd *cobra.Command) config.LoadOptions {
 	return config.LoadOptions{
 		Path:      flagString(cmd, "config"),
 		NoConfig:  flagBool(cmd, "no-config"),
-		NoCreate:  false,
 		Overrides: overrides,
 	}
 }
@@ -212,22 +262,4 @@ func loadConfig(cmd *cobra.Command) (config.Config, error) {
 	}
 
 	return cfg, nil
-}
-
-func commandConfigPath(cmd *cobra.Command) (string, error) {
-	if path := flagString(cmd, "config"); path != "" {
-		expanded, err := paths.ExpandTilde(path)
-		if err != nil {
-			return "", fmt.Errorf("expanding config path: %w", err)
-		}
-
-		return expanded, nil
-	}
-
-	path, err := paths.ConfigFile()
-	if err != nil {
-		return "", fmt.Errorf("resolving config path: %w", err)
-	}
-
-	return path, nil
 }

@@ -14,9 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BurntSushi/toml"
+	"github.com/zigai/strata"
 	"pgregory.net/rapid"
 
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/paths"
 )
 
@@ -53,24 +54,45 @@ func TestDefault(t *testing.T) {
 		t.Errorf("default prompt = %q, want '> '", cfg.Theme.Prompt)
 	}
 
-	if cfg.Keys.ModeNext != "ctrl+s" {
-		t.Errorf("default ModeNext = %q, want 'ctrl+s'", cfg.Keys.ModeNext)
+	if got := cfg.Keys.Search["mode_next"]; !slices.Equal(got, []string{"ctrl+s"}) {
+		t.Errorf("default search.mode_next = %v, want [ctrl+s]", got)
 	}
 
-	if cfg.Keys.Select1 != "alt+1" {
-		t.Errorf("default Select1 = %q, want 'alt+1'", cfg.Keys.Select1)
+	if got := cfg.Keys.Search["select_1"]; !slices.Equal(got, []string{"alt+1"}) {
+		t.Errorf("default search.select_1 = %v, want [alt+1]", got)
 	}
 
-	if cfg.Keys.Select0 != "alt+0" {
-		t.Errorf("default Select0 = %q, want 'alt+0'", cfg.Keys.Select0)
+	if got := cfg.Keys.Search["select_0"]; !slices.Equal(got, []string{"alt+0"}) {
+		t.Errorf("default search.select_0 = %v, want [alt+0]", got)
 	}
 
-	if cfg.Keys.Help != "f1" {
-		t.Errorf("default Help = %q, want 'f1'", cfg.Keys.Help)
+	if got := cfg.Keys.Search["help_open"]; !slices.Equal(got, []string{"f1"}) {
+		t.Errorf("default search.help_open = %v, want [f1]", got)
 	}
 
-	if cfg.Keys.SortHistory != "alt+t" {
-		t.Errorf("default SortHistory = %q, want 'alt+t'", cfg.Keys.SortHistory)
+	if got := cfg.Keys.Search["sort_next"]; !slices.Equal(got, []string{"alt+t"}) {
+		t.Errorf("default search.sort_next = %v, want [alt+t]", got)
+	}
+
+	wantBindings := keymap.DefaultBindings()
+
+	for scope, bindings := range cfg.Keys.Bindings() {
+		if len(bindings) == 0 {
+			t.Errorf("default %s keys are empty", scope)
+		}
+
+		if !reflect.DeepEqual(bindings, wantBindings[scope]) {
+			t.Errorf("default %s keys = %v, want %v", scope, bindings, wantBindings[scope])
+		}
+	}
+
+	km, err := cfg.Keys.Compile()
+	if err != nil {
+		t.Fatalf("default keys Compile() error: %v", err)
+	}
+
+	if !km.HasKey(keymap.ActionGlobalInterrupt, "ctrl+c") {
+		t.Error("default global.interrupt should include ctrl+c")
 	}
 
 	if cfg.Display.DefaultFailFilter != "include" {
@@ -125,8 +147,8 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Error("missing file should return defaults")
 	}
 
-	if _, err = os.Stat(configPath); err != nil {
-		t.Fatalf("expected missing config file to be created at %q: %v", configPath, err)
+	if _, err = os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load() created missing config file at %q: %v", configPath, err)
 	}
 }
 
@@ -229,8 +251,8 @@ func TestLoadPlatformDefaultPath(t *testing.T) {
 		t.Fatalf("paths.ConfigFile() error: %v", err)
 	}
 
-	if _, err = os.Stat(configPath); err != nil {
-		t.Fatalf("expected platform default config file to be created at %q: %v", configPath, err)
+	if _, err = os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load() created platform default config file at %q: %v", configPath, err)
 	}
 }
 
@@ -316,6 +338,58 @@ func configurationTextRunes(check *rapid.T) []rune {
 	return []rune(string(data))
 }
 
+func generatedKeys(check *rapid.T) KeysConfig {
+	check.Helper()
+
+	keys := DefaultKeys()
+	bindings := keys.Bindings()
+	overrides := []struct {
+		scope  keymap.Scope
+		action string
+		key    string
+	}{
+		{keymap.ScopeGlobal, "interrupt", "f13"},
+		{keymap.ScopeGlobal, "quit", "f14"},
+		{keymap.ScopeSearch, "move_up", "f15"},
+		{keymap.ScopeSearch, "accept", "f16"},
+		{keymap.ScopeSearch, "half_page_down", "f17"},
+		{keymap.ScopeSearch, "copy_selected", "ctrl+x"},
+		{keymap.ScopeHelp, "scroll_top", "f18"},
+		{keymap.ScopeHelp, "close", "f19"},
+		{keymap.ScopePreview, "accept", "f20"},
+		{keymap.ScopePreview, "copy", "ctrl+y"},
+	}
+
+	for _, override := range overrides {
+		label := string(override.scope) + "." + override.action
+		scopeBindings := bindings[override.scope]
+
+		if _, hasDefault := scopeBindings[override.action]; hasDefault {
+			mode := rapid.SampledFrom([]string{"keep", "unbind", "rebind"}).Draw(check, label)
+			if mode == "unbind" {
+				scopeBindings[override.action] = []string{}
+			}
+
+			if mode == "rebind" {
+				scopeBindings[override.action] = []string{override.key}
+			}
+
+			continue
+		}
+
+		mode := rapid.SampledFrom([]string{"omit", "empty", "bind"}).Draw(check, label)
+		if mode == "empty" {
+			scopeBindings[override.action] = []string{}
+		}
+
+		if mode == "bind" {
+			scopeBindings[override.action] = []string{override.key}
+		}
+	}
+
+	return keys
+}
+
 func configurationGenerator() *rapid.Generator[Config] {
 	return rapid.Custom(func(check *rapid.T) Config {
 		cfg := Default()
@@ -347,21 +421,7 @@ func configurationGenerator() *rapid.Generator[Config] {
 			}
 		}
 
-		disjointKeyPool := []string{
-			"f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
-			"ctrl+a", "ctrl+b", "ctrl+e", "ctrl+h", "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+o",
-			"ctrl+q", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z",
-			"alt+a",
-		}
-
-		keysVal := reflect.ValueOf(&cfg.Keys).Elem()
-		for index := range keysVal.NumField() {
-			field := keysVal.Field(index)
-			label := keysVal.Type().Field(index).Name
-			choice := rapid.SampledFrom([]string{field.String(), disjointKeyPool[index]}).
-				Draw(check, "key-"+label)
-			field.SetString(choice)
-		}
+		cfg.Keys = generatedKeys(check)
 
 		cfg.Display.TimeFormat = rapid.SampledFrom([]string{"", "relative", "absolute"}).
 			Draw(check, "time-format")
@@ -392,6 +452,23 @@ func configurationGenerator() *rapid.Generator[Config] {
 }
 
 func canonicalConfiguration(cfg Config) Config {
+	for _, scope := range []*map[string][]string{
+		&cfg.Keys.Global,
+		&cfg.Keys.Search,
+		&cfg.Keys.Help,
+		&cfg.Keys.Preview,
+	} {
+		if *scope == nil {
+			*scope = map[string][]string{}
+		}
+
+		for action, keys := range *scope {
+			if len(keys) == 0 {
+				(*scope)[action] = []string{}
+			}
+		}
+	}
+
 	for _, field := range []**bool{
 		&cfg.Theme.MatchBold,
 		&cfg.Theme.MatchUnderline,
@@ -435,7 +512,7 @@ func TestConfigurationSaveLoadProperty(t *testing.T) {
 			check.Fatal(err)
 		}
 
-		got, err := LoadWithOptions(LoadOptions{Path: path, NoCreate: true})
+		got, err := LoadWithOptions(LoadOptions{Path: path})
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -456,7 +533,7 @@ func TestEnvironmentStringPreservationProperty(t *testing.T) {
 			Draw(check, "value")
 		t.Setenv("ZGOD_THEME_PROMPT", value)
 
-		got, err := LoadWithOptions(LoadOptions{NoConfig: true, NoCreate: true})
+		got, err := LoadWithOptions(LoadOptions{NoConfig: true})
 		if err != nil {
 			check.Fatal(err)
 		}
@@ -483,8 +560,8 @@ func TestConfigurationUnknownKeysHaveNoEffectsProperty(t *testing.T) {
 		}
 
 		_, err := LoadWithOptions(LoadOptions{Path: path})
-		if !errors.Is(err, errInvalidSetting) {
-			check.Fatalf("category=%v, want invalid setting", err)
+		if !errors.Is(err, strata.ErrUnknownKey) {
+			check.Fatalf("category=%v, want unknown key", err)
 		}
 
 		after, err := os.ReadFile(path)
@@ -513,9 +590,9 @@ func TestConfigurationInputSizeProperty(t *testing.T) {
 			check.Fatal(err)
 		}
 
-		_, err := LoadWithOptions(LoadOptions{Path: path, NoCreate: true})
+		_, err := LoadWithOptions(LoadOptions{Path: path})
 		if size > 1<<20 {
-			if !errors.Is(err, errInvalidSetting) {
+			if !errors.Is(err, strata.ErrFileTooLarge) {
 				check.Fatalf("oversized config category=%v", err)
 			}
 		} else if err != nil {
@@ -573,6 +650,331 @@ func TestConfigurationValidationProperty(t *testing.T) {
 	})
 }
 
+func setupTestConfig(t *testing.T, content string) string {
+	t.Helper()
+
+	configPath := setTestHomes(t, t.TempDir())
+	if content == "" {
+		return configPath
+	}
+
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+	}
+
+	return configPath
+}
+
+func TestLoadKeysConfigurations(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		check   func(*testing.T, *keymap.Keymap)
+	}{
+		{
+			name:    "rebind single key",
+			content: "[keys.search]\naccept = [\"ctrl+y\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				if !km.HasKey(keymap.ActionSearchAccept, "ctrl+y") {
+					t.Error("search.accept should be bound to ctrl+y")
+				}
+
+				if km.HasKey(keymap.ActionSearchAccept, "enter") {
+					t.Error("search.accept should no longer be bound to enter")
+				}
+			},
+		},
+		{
+			name: "rebind multiple keys",
+			content: "[keys.search]\nmove_up = [\"up\", \"ctrl+k\"]\n" +
+				"input_delete_to_end = []\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				for _, key := range []string{"up", "ctrl+k"} {
+					if !km.HasKey(keymap.ActionSearchMoveUp, key) {
+						t.Errorf("search.move_up should be bound to %q", key)
+					}
+				}
+
+				if km.HasKey(keymap.ActionSearchMoveUp, "ctrl+p") {
+					t.Error("search.move_up should no longer be bound to ctrl+p")
+				}
+			},
+		},
+		{
+			name: "rebind to multi-key sequences",
+			content: "[keys.search]\ncopy_selected = [\"ctrl+x ctrl+c\"]\n" +
+				"[keys.help]\nscroll_top = [\"g g\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				if !km.HasKey(keymap.ActionSearchCopySelected, "ctrl+x ctrl+c") {
+					t.Error("search.copy_selected should be bound to ctrl+x ctrl+c")
+				}
+
+				if !km.HasKey(keymap.ActionHelpScrollTop, "g g") {
+					t.Error("help.scroll_top should be bound to g g")
+				}
+
+				if km.HasKey(keymap.ActionHelpScrollTop, "home") {
+					t.Error("help.scroll_top should no longer be bound to home")
+				}
+			},
+		},
+		{
+			name: "unbind defaults and trim alternatives",
+			content: "[keys.global]\ninterrupt = []\n\n" +
+				"[keys.search]\ndelete_char_or_cancel = []\nmove_down = [\"down\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				if km.HasBindings(keymap.ActionGlobalInterrupt) {
+					t.Error("global.interrupt should be unbound")
+				}
+
+				if km.HasBindings(keymap.ActionSearchDeleteCharOrCancel) {
+					t.Error("search.delete_char_or_cancel should be unbound")
+				}
+
+				if !km.HasKey(keymap.ActionSearchMoveDown, "down") {
+					t.Error("search.move_down should remain bound to down")
+				}
+
+				for _, key := range []string{"ctrl+n", "ctrl+r"} {
+					if km.HasKey(keymap.ActionSearchMoveDown, key) {
+						t.Errorf("search.move_down should no longer be bound to %q", key)
+					}
+				}
+			},
+		},
+		{
+			name: "rebind previously forbidden ctrl+d",
+			content: "[keys.search]\ndelete_char_or_cancel = []\n" +
+				"half_page_down = [\"ctrl+d\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				if km.HasBindings(keymap.ActionSearchDeleteCharOrCancel) {
+					t.Error("search.delete_char_or_cancel should be unbound")
+				}
+
+				if !km.HasKey(keymap.ActionSearchHalfPageDown, "ctrl+d") {
+					t.Error("search.half_page_down should be bound to ctrl+d")
+				}
+			},
+		},
+		{
+			name: "bind unmodified printable keys",
+			content: "[keys.search]\nhelp_open = [\"?\"]\n" +
+				"[keys.help]\nclose = [\"q\", \"esc\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				if !km.HasKey(keymap.ActionSearchHelpOpen, "?") {
+					t.Error("search.help_open should be bound to ?")
+				}
+
+				for _, key := range []string{"q", "esc"} {
+					if !km.HasKey(keymap.ActionHelpClose, key) {
+						t.Errorf("help.close should be bound to %q", key)
+					}
+				}
+
+				if km.HasKey(keymap.ActionHelpClose, "f1") {
+					t.Error("help.close should no longer be bound to f1")
+				}
+			},
+		},
+		{
+			name: "allow identical keys across scopes",
+			content: "[keys.search]\ncancel = [\"esc\"]\n\n" +
+				"[keys.help]\nclose = [\"esc\"]\n\n" +
+				"[keys.preview]\nclose = [\"esc\"]\n",
+			check: func(t *testing.T, km *keymap.Keymap) {
+				t.Helper()
+
+				for _, action := range []keymap.Action{
+					keymap.ActionSearchCancel,
+					keymap.ActionHelpClose,
+					keymap.ActionPreviewClose,
+				} {
+					if !km.HasKey(action, "esc") {
+						t.Errorf("action %v should be bound to esc", action)
+					}
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := setupTestConfig(t, tt.content)
+
+			cfg, err := LoadWithOptions(LoadOptions{Path: configPath})
+			if err != nil {
+				t.Fatalf("LoadWithOptions() error: %v", err)
+			}
+
+			km, err := cfg.Keys.Compile()
+			if err != nil {
+				t.Fatalf("Keys.Compile() error: %v", err)
+			}
+
+			tt.check(t, km)
+		})
+	}
+}
+
+func TestLoadKeysSparseOverridePreservesDefaults(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		overrides []string
+	}{
+		{
+			name:    "user config file",
+			content: "[keys.search]\nmove_up = [\"up\", \"ctrl+y\"]\n",
+		},
+		{
+			name:      "set override",
+			overrides: []string{`keys.search.move_up = ["up", "ctrl+y"]`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupTestConfig(t, tt.content)
+
+			cfg, err := LoadWithOptions(LoadOptions{Overrides: tt.overrides})
+			if err != nil {
+				t.Fatalf("LoadWithOptions() error: %v", err)
+			}
+
+			want := Default()
+			want.Keys.Search["move_up"] = []string{"up", "ctrl+y"}
+
+			if !reflect.DeepEqual(cfg.Keys, want.Keys) {
+				t.Fatalf("Keys = %+v, want %+v", cfg.Keys, want.Keys)
+			}
+		})
+	}
+}
+
+func TestLoadKeysConflictAttributesUserOrigin(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantKey string
+	}{
+		{
+			name:    "later action conflicts with default",
+			content: "[keys.search]\nhalf_page_down = [\"ctrl+p\"]\n",
+			wantKey: "keys.search.half_page_down",
+		},
+		{
+			name:    "earlier action flips attribution",
+			content: "[keys.search]\nmove_up = [\"ctrl+n\"]\n",
+			wantKey: "keys.search.move_up",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := setupTestConfig(t, tt.content)
+
+			_, err := LoadWithOptions(LoadOptions{})
+			if err == nil {
+				t.Fatal("LoadWithOptions() error = nil, want keymap conflict")
+			}
+
+			if strings.Contains(err.Error(), "set by struct defaults") {
+				t.Fatalf("conflict blamed defaults: %v", err)
+			}
+
+			var configErr *strata.ConfigError
+			if !errors.As(err, &configErr) {
+				t.Fatalf("error = %T (%v), want *strata.ConfigError", err, err)
+			}
+
+			if configErr.Key != tt.wantKey {
+				t.Errorf("ConfigError.Key = %q, want %q", configErr.Key, tt.wantKey)
+			}
+
+			if configErr.Origin.Source != strata.SourceUser {
+				t.Errorf("Origin.Source = %q, want %q", configErr.Origin.Source, strata.SourceUser)
+			}
+
+			if configErr.Origin.Path != configPath {
+				t.Errorf("Origin.Path = %q, want %q", configErr.Origin.Path, configPath)
+			}
+
+			if configErr.Origin.Line != 2 {
+				t.Errorf("Origin.Line = %d, want 2", configErr.Origin.Line)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantKey) {
+				t.Errorf("error = %q, want key %q", err.Error(), tt.wantKey)
+			}
+
+			if !strings.Contains(err.Error(), configPath+":2") {
+				t.Errorf("error = %q, want file and line %q", err.Error(), configPath+":2")
+			}
+		})
+	}
+}
+
+func TestLoadKeysRejectsUnknownScopeAndAction(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		overrides []string
+		wantErr   error
+	}{
+		{
+			name:    "toml unknown scope",
+			content: "[keys.bogus]\nquit = [\"f2\"]\n",
+			wantErr: strata.ErrUnknownKey,
+		},
+		{
+			name:    "toml unknown action",
+			content: "[keys.search]\nbogus = [\"f2\"]\n",
+			wantErr: keymap.ErrUnknownAction,
+		},
+		{
+			name:      "override unknown scope",
+			overrides: []string{`keys.bogus.quit = ["f2"]`},
+			wantErr:   errInvalidSetting,
+		},
+		{
+			name:      "override unknown action",
+			overrides: []string{`keys.search.bogus = ["f2"]`},
+			wantErr:   errInvalidSetting,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupTestConfig(t, tt.content)
+
+			_, err := LoadWithOptions(LoadOptions{Overrides: tt.overrides})
+			if err == nil {
+				t.Fatal("LoadWithOptions() error = nil, want unknown scope or action")
+			}
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+
+			if !strings.Contains(err.Error(), "bogus") {
+				t.Fatalf("error = %q, want it to name bogus", err.Error())
+			}
+		})
+	}
+}
+
 func TestREADMESampleMatchesDefault(t *testing.T) {
 	readmePath := filepath.Join("..", "..", "README.md")
 
@@ -593,15 +995,15 @@ func TestREADMESampleMatchesDefault(t *testing.T) {
 		t.Fatal("README.md toml sample block is unterminated")
 	}
 
-	got := Config{Suggest: DefaultSuggest()}
-
-	metadata, err := toml.Decode(snippet, &got)
+	got, _, err := strata.LoadWithMetadata[Config](
+		strata.WithoutFileDiscovery(),
+		strata.WithPath("-"),
+		strata.WithFormats("toml"),
+		strata.WithStdin(strings.NewReader(snippet)),
+		strata.WithStrict(),
+	)
 	if err != nil {
-		t.Fatalf("toml.Decode(README) error: %v", err)
-	}
-
-	if unknown := metadata.Undecoded(); len(unknown) != 0 {
-		t.Fatalf("README toml block has unknown keys: %v", unknown)
+		t.Fatalf("loading README TOML sample error: %v", err)
 	}
 
 	want := Default()

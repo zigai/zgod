@@ -170,10 +170,6 @@ func runImport(cmd *cobra.Command, args []string) error {
 
 	defer func() { _ = sourceDB.Close() }()
 
-	if err = config.EnsureDefault(configOptions(cmd)); err != nil {
-		return fmt.Errorf("creating default configuration: %w", err)
-	}
-
 	var summary importSummary
 
 	err = db.WithWriteLock(context.Background(), targetPath, func() error {
@@ -230,10 +226,7 @@ func resolveImportPaths(cmd *cobra.Command, args []string) (string, string, erro
 }
 
 func resolveTargetImportPath(cmd *cobra.Command) (string, error) {
-	opts := configOptions(cmd)
-	opts.NoCreate = true
-
-	cfg, err := config.LoadWithOptions(opts)
+	cfg, err := config.LoadWithOptions(configOptions(cmd))
 	if err != nil {
 		return "", fmt.Errorf("loading config: %w", err)
 	}

@@ -65,16 +65,7 @@ func ConfigFile() (string, error) {
 		return "", err
 	}
 
-	path := filepath.Join(dir, "config.toml")
-
-	legacy := LegacyConfigFile()
-	if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) && legacy != "" {
-		if _, legacyErr := os.Stat(legacy); legacyErr == nil {
-			return legacy, nil
-		}
-	}
-
-	return path, nil
+	return filepath.Join(dir, "config.toml"), nil
 }
 
 func DatabaseFile() (string, error) {

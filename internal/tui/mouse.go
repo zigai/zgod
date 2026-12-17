@@ -6,19 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/zigai/zgod/internal/match"
-)
-
-const (
-	footerActionNone footerAction = iota
-	footerActionAccept
-	footerActionCancel
-	footerActionModeNext
-	footerActionToggleCWD
-	footerActionToggleDedupe
-	footerActionHistorySort
-	footerActionHelp
-	footerActionPreview
+	"github.com/zigai/zgod/internal/keymap"
 )
 
 type mouseInputBounds struct {
@@ -27,23 +15,22 @@ type mouseInputBounds struct {
 	width int
 }
 
-type footerAction int
-
 type footerShortcut struct {
 	key    string
 	desc   string
-	action footerAction
+	action keymap.Action
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	m.statusMsg = ""
+	m.ensureKeymap()
+
 	ev := tea.MouseEvent(msg)
 
 	if m.showPreview || m.showHelp {
-		if ev.IsWheel() || ev.Action == tea.MouseActionPress {
-			m.dismissTransientViews()
-		}
+		cmd := m.handleOverlayMouse(ev)
 
-		return m, nil
+		return m, cmd
 	}
 
 	if ev.IsWheel() {
@@ -65,24 +52,52 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m.handleMouseLeftPress(ev)
 }
 
+func (m *Model) handleOverlayMouse(ev tea.MouseEvent) tea.Cmd {
+	if ev.Button == tea.MouseButtonWheelUp {
+		if m.showPreview {
+			return m.dispatch(keymap.ActionPreviewScrollUp)
+		}
+
+		return m.dispatch(keymap.ActionHelpScrollUp)
+	}
+
+	if ev.Button == tea.MouseButtonWheelDown {
+		if m.showPreview {
+			return m.dispatch(keymap.ActionPreviewScrollDown)
+		}
+
+		return m.dispatch(keymap.ActionHelpScrollDown)
+	}
+
+	if ev.Action == tea.MouseActionPress && ev.Button == tea.MouseButtonLeft {
+		if m.showPreview {
+			return m.dispatch(keymap.ActionPreviewClose)
+		}
+
+		return m.dispatch(keymap.ActionHelpClose)
+	}
+
+	return nil
+}
+
 func (m *Model) handleMouseWheel(ev tea.MouseEvent) {
 	if _, _, ok := m.mouseBodyPosition(ev); !ok {
 		return
 	}
 
 	if ev.Button == tea.MouseButtonWheelUp {
-		m.moveCursor(-1)
+		m.dispatch(keymap.ActionSearchMoveUp)
 	}
 
 	if ev.Button == tea.MouseButtonWheelDown {
-		m.moveCursor(1)
+		m.dispatch(keymap.ActionSearchMoveDown)
 	}
 }
 
 func (m *Model) handleMouseHover(ev tea.MouseEvent) {
 	bodyX, bodyY, ok := m.mouseBodyPosition(ev)
 	if !ok {
-		m.setHoveredFooterAction(footerActionNone)
+		m.setHoveredFooterAction(keymap.ActionNone)
 
 		return
 	}
@@ -94,7 +109,7 @@ func (m *Model) handleMouseHover(ev tea.MouseEvent) {
 	if action, actionOK := m.footerShortcutAt(bodyX, bodyY); actionOK {
 		m.setHoveredFooterAction(action)
 	} else {
-		m.setHoveredFooterAction(footerActionNone)
+		m.setHoveredFooterAction(keymap.ActionNone)
 	}
 }
 
@@ -109,7 +124,7 @@ func (m *Model) handleMouseLeftPress(ev tea.MouseEvent) (tea.Model, tea.Cmd) {
 	}
 
 	if action, actionOK := m.indicatorAt(bodyX, bodyY); actionOK {
-		cmd := m.triggerIndicatorAction(action)
+		cmd := m.dispatch(action)
 
 		return m, cmd
 	}
@@ -126,7 +141,7 @@ func (m *Model) handleMouseLeftPress(ev tea.MouseEvent) (tea.Model, tea.Cmd) {
 	}
 
 	if action, actionOK := m.footerShortcutAt(bodyX, bodyY); actionOK {
-		cmd := m.triggerFooterShortcut(action)
+		cmd := m.dispatch(action)
 
 		return m, cmd
 	}
@@ -292,39 +307,84 @@ func (m *Model) inputVisibleStart(width int) int {
 }
 
 func (m *Model) navKeyLabel() string {
-	if m.cfg.Display.NerdFont && m.cfg.Keys.Up == "up" && m.cfg.Keys.Down == "down" {
-		return "↑↓"
-	}
+	m.ensureKeymap()
 
-	return m.cfg.Keys.Up + "/" + m.cfg.Keys.Down
+	upKey := m.keymap.PrimaryKey(keymap.ActionSearchMoveUp)
+	downKey := m.keymap.PrimaryKey(keymap.ActionSearchMoveDown)
+
+	switch {
+	case upKey == "" && downKey == "":
+		return ""
+	case upKey == "":
+		return downKey
+	case downKey == "":
+		return upKey
+	case m.cfg.Display.NerdFont &&
+		m.keymap.HasKey(keymap.ActionSearchMoveUp, "up") &&
+		m.keymap.HasKey(keymap.ActionSearchMoveDown, "down"):
+		return "↑↓"
+	default:
+		return upKey + "/" + downKey
+	}
 }
 
 func (m *Model) footerShortcuts() []footerShortcut {
-	shortcuts := []footerShortcut{
-		{key: m.navKeyLabel(), desc: "nav", action: footerActionNone},
-		{key: m.cfg.Keys.Accept, desc: "select", action: footerActionAccept},
-		{key: m.cfg.Keys.Cancel, desc: "cancel", action: footerActionCancel},
-		{key: m.cfg.Keys.ModeNext, desc: "mode", action: footerActionModeNext},
-		{key: m.cfg.Keys.ToggleCWD, desc: "cwd", action: footerActionToggleCWD},
-		{key: m.cfg.Keys.ToggleDedupe, desc: "dedup", action: footerActionToggleDedupe},
-		{key: m.cfg.Keys.SortHistory, desc: "date", action: footerActionHistorySort},
-		{key: m.cfg.Keys.Help, desc: "help", action: footerActionHelp},
+	var shortcuts []footerShortcut
+
+	if label := m.navKeyLabel(); label != "" {
+		shortcuts = append(shortcuts, footerShortcut{
+			key:    label,
+			desc:   "nav",
+			action: keymap.ActionNone,
+		})
+	}
+
+	for _, action := range []keymap.Action{
+		keymap.ActionSearchAccept,
+		keymap.ActionSearchCancel,
+		keymap.ActionSearchModeNext,
+		keymap.ActionSearchCWDToggle,
+		keymap.ActionSearchDedupeToggle,
+		keymap.ActionSearchSortNext,
+		keymap.ActionSearchHelpOpen,
+	} {
+		shortcut, ok := m.footerShortcutForAction(action)
+		if ok {
+			shortcuts = append(shortcuts, shortcut)
+		}
 	}
 
 	if m.cfg.Display.MultilinePreview == "popup" && m.selectedIsMultiline() {
-		shortcuts = append(shortcuts, footerShortcut{
-			key:    m.cfg.Keys.PreviewCommand,
-			desc:   "preview",
-			action: footerActionPreview,
-		})
+		if shortcut, ok := m.footerShortcutForAction(keymap.ActionSearchPreviewOpen); ok {
+			shortcuts = append(shortcuts, shortcut)
+		}
 	}
 
 	return shortcuts
 }
 
-func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerAction, bool) {
+func (m *Model) footerShortcutForAction(action keymap.Action) (footerShortcut, bool) {
+	key := m.keymap.PrimaryKey(action)
+	if key == "" {
+		return footerShortcut{key: "", desc: "", action: keymap.ActionNone}, false
+	}
+
+	spec, ok := keymap.Spec(action)
+	if !ok {
+		return footerShortcut{key: "", desc: "", action: keymap.ActionNone}, false
+	}
+
+	desc := spec.FooterLabel
+	if desc == "" {
+		desc = spec.Name
+	}
+
+	return footerShortcut{key: key, desc: desc, action: action}, true
+}
+
+func (m *Model) footerShortcutAt(bodyX int, bodyY int) (keymap.Action, bool) {
 	if bodyY != m.footerBodyY() {
-		return footerActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	contentWidth := max(m.width-lipgloss.Width(m.styles.Footer.Render("")), 0)
@@ -333,12 +393,12 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerAction, bool) {
 
 	shortcuts := m.visibleFooterShortcuts(maxLeftWidth)
 	if len(shortcuts) == 0 {
-		return footerActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	contentX := bodyX - 1
 	if contentX < 0 || contentX >= contentWidth {
-		return footerActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	x := 0
@@ -346,30 +406,30 @@ func (m *Model) footerShortcutAt(bodyX int, bodyY int) (footerAction, bool) {
 	for _, shortcut := range shortcuts {
 		partWidth := m.footerShortcutWidth(shortcut)
 		if contentX >= x && contentX < x+partWidth {
-			return shortcut.action, shortcut.action != footerActionNone
+			return shortcut.action, shortcut.action != keymap.ActionNone
 		}
 
 		x += partWidth + 2
 	}
 
-	return footerActionNone, false
+	return keymap.ActionNone, false
 }
 
-func (m *Model) indicatorAt(bodyX int, bodyY int) (indicatorAction, bool) {
+func (m *Model) indicatorAt(bodyX int, bodyY int) (keymap.Action, bool) {
 	if bodyY != 0 {
-		return indicatorActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	pills := m.visibleIndicatorPills(m.width)
 	if len(pills) == 0 {
-		return indicatorActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	indicatorWidth := m.indicatorPillsWidth(pills)
 	indicatorX := m.indicatorStartX(indicatorWidth)
 
 	if bodyX < indicatorX || bodyX >= indicatorX+indicatorWidth {
-		return indicatorActionNone, false
+		return keymap.ActionNone, false
 	}
 
 	x := indicatorX
@@ -377,13 +437,13 @@ func (m *Model) indicatorAt(bodyX int, bodyY int) (indicatorAction, bool) {
 	for _, pill := range pills {
 		pillWidth := indicatorPillWidth(pill)
 		if bodyX >= x && bodyX < x+pillWidth {
-			return pill.action, pill.action != indicatorActionNone
+			return pill.action, pill.action != keymap.ActionNone
 		}
 
 		x += pillWidth + 1
 	}
 
-	return indicatorActionNone, false
+	return keymap.ActionNone, false
 }
 
 func (m *Model) indicatorStartX(indicatorWidth int) int {
@@ -394,7 +454,7 @@ func (m *Model) indicatorStartX(indicatorWidth int) int {
 	return 1
 }
 
-func (m *Model) setHoveredFooterAction(action footerAction) {
+func (m *Model) setHoveredFooterAction(action keymap.Action) {
 	m.hoveredFooterAction = action
 }
 
@@ -442,107 +502,4 @@ func (m *Model) footerShortcutWidth(shortcut footerShortcut) int {
 	return lipgloss.Width(m.styles.HelpKey.Render(shortcut.key)) +
 		1 +
 		lipgloss.Width(m.styles.HelpDesc.Render(shortcut.desc))
-}
-
-func (m *Model) triggerIndicatorAction(action indicatorAction) tea.Cmd {
-	switch action {
-	case indicatorActionNone:
-		return nil
-	case indicatorActionModeFuzzy:
-		return m.setMouseMode(match.ModeFuzzy, m.cfg.Display.EnableFuzzy)
-	case indicatorActionModeGlob:
-		return m.setMouseMode(match.ModeGlob, m.cfg.Display.EnableGlob)
-	case indicatorActionModeRegex:
-		return m.setMouseMode(match.ModeRegex, m.cfg.Display.EnableRegex)
-	case indicatorActionToggleCWD:
-		m.cwdMode = !m.cwdMode
-
-		return m.startLoadingEntries()
-	case indicatorActionToggleFails:
-		m.failFilter = m.failFilter.Next()
-
-		return m.startLoadingEntries()
-	case indicatorActionToggleDedupe:
-		m.dedupe = !m.dedupe
-
-		return m.startLoadingEntries()
-	case indicatorActionToggleHistorySort:
-		m.cycleHistorySort()
-
-		return nil
-	default:
-		return nil
-	}
-}
-
-func (m *Model) setMouseMode(mode match.Mode, enabled bool) tea.Cmd {
-	if !enabled || m.mode == mode {
-		return nil
-	}
-
-	m.mode = mode
-	m.updateMatches()
-
-	return nil
-}
-
-func (m *Model) triggerFooterShortcut(action footerAction) tea.Cmd {
-	switch action {
-	case footerActionNone:
-		return nil
-	case footerActionAccept:
-		if !m.acceptCurrentSelection() {
-			return nil
-		}
-
-		m.quitting = true
-
-		return tea.Quit
-	case footerActionCancel:
-		m.quitting = true
-		m.canceled = true
-
-		return tea.Quit
-	case footerActionModeNext:
-		m.mode = m.mode.Next(m.enabledModes)
-		m.updateMatches()
-
-		return nil
-	case footerActionToggleCWD:
-		m.cwdMode = !m.cwdMode
-
-		return m.startLoadingEntries()
-	case footerActionToggleDedupe:
-		m.dedupe = !m.dedupe
-
-		return m.startLoadingEntries()
-	case footerActionHistorySort:
-		m.cycleHistorySort()
-
-		return nil
-	case footerActionHelp:
-		m.showHelp = true
-
-		return nil
-	case footerActionPreview:
-		m.showCurrentPreview()
-
-		return nil
-	default:
-		return nil
-	}
-}
-
-func (m *Model) showCurrentPreview() {
-	if m.cfg.Display.MultilinePreview != "popup" {
-		return
-	}
-
-	cmd, ok := m.currentResultCommand()
-	if !ok || !strings.Contains(cmd, "\n") {
-		return
-	}
-
-	m.showPreview = true
-	m.previewCommand = cmd
 }

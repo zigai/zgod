@@ -98,24 +98,46 @@ if (Get-Command zgod -ErrorAction SilentlyContinue) { Invoke-Expression (& zgod 
 
 ## Keybindings
 
-| Key                           | Action                                      |
-| ----------------------------- | ------------------------------------------- |
-| `enter`                       | Accept selection                            |
-| `esc` / `ctrl+c`              | Cancel                                      |
-| `up` / `ctrl+p`               | Move up                                     |
-| `down` / `ctrl+n` / `ctrl+r`  | Move down                                   |
-| `ctrl+s`                      | Cycle match mode (fuzzy / glob / regex)     |
-| `ctrl+d`                      | Cancel when the query is empty              |
-| `alt+d`                       | Toggle CWD filter                           |
-| `ctrl+g`                      | Toggle deduplication                        |
-| `ctrl+f`                      | Cycle fail filter (include/exclude/only)    |
-| `alt+t`                       | Cycle date sort (newest/oldest/off)         |
-| `alt+f`                       | Fuzzy mode                                  |
-| `alt+r`                       | Regex mode                                  |
-| `alt+g`                       | Glob mode                                   |
-| `alt+p`                       | Preview multiline command (popup mode only) |
-| `alt+1` … `alt+9`, `alt+0`    | Accept visible result 1-10                  |
-| `f1`                          | Help overlay                                |
+Search and global keys:
+
+| Key                          | Action                                                         |
+| ---------------------------- | -------------------------------------------------------------- |
+| `enter`                      | Accept selection                                               |
+| `esc`                        | Cancel search                                                  |
+| `ctrl+c`                     | Exit immediately (`global.interrupt`)                          |
+| `up` / `ctrl+p`              | Move selection up                                              |
+| `down` / `ctrl+n` / `ctrl+r` | Move selection down                                            |
+| `pgup` / `pgdown`            | Move up or down one page                                       |
+| `home` / `end`               | Jump to first or last result                                   |
+| `ctrl+s`                     | Cycle match mode (fuzzy / regex / glob)                        |
+| `alt+f` / `alt+r` / `alt+g`  | Fuzzy / regex / glob mode                                      |
+| `ctrl+d`                     | Cancel when query is empty, else delete forward                |
+| `alt+d`                      | Toggle current directory filter                                |
+| `ctrl+g`                     | Toggle deduplication                                           |
+| `ctrl+f`                     | Cycle fail filter (include / exclude / only)                   |
+| `alt+t`                      | Cycle date sort (off / newest / oldest)                        |
+| `alt+p`                      | Open scrollable multiline preview                              |
+| `f1`                         | Open scrollable help                                           |
+| `alt+1` … `alt+9`, `alt+0`   | Accept visible result 1-10                                     |
+
+Help and preview overlays:
+
+| Key                                    | Action                                   |
+| -------------------------------------- | ---------------------------------------- |
+| `esc` / `q` / `f1`                     | Close help                               |
+| `esc` / `q` / `alt+p`                  | Close preview                            |
+| `up` / `k` / `ctrl+p`                  | Scroll up                                |
+| `down` / `j` / `ctrl+n`                | Scroll down                              |
+| `pgup` / `ctrl+b`, `pgdown` / `ctrl+f` | Scroll by page (`space` also pages down) |
+| `ctrl+u` / `ctrl+d`                    | Scroll up or down half a page            |
+| `home` / `g g`                         | Jump to top                              |
+| `end` / `G`                            | Jump to bottom                           |
+| `u`                                    | Toggle showing unbound actions in help   |
+| `tab`                                  | Cycle scope filter in help               |
+| `enter`                                | Accept previewed command                 |
+| `y`                                    | Copy previewed command to clipboard      |
+
+Query editing uses readline-style bindings (`left`/`right`, `ctrl+a`/`ctrl+e`, `ctrl+w`, `alt+left`/`alt+right`, `ctrl+u`/`ctrl+k`, `backspace`/`delete`, `ctrl+v`). Run `zgod config keys` to list every bound and unbound action.
 
 ## Configuration
 
@@ -167,35 +189,47 @@ multiline_preview = "popup"     # popup | preview_pane | expand | collapsed
 multiline_collapse = " "        # symbol to replace newlines in collapsed view
 nerd_font = true                # use nerd font icon for navigation by default
 
-[keys]
-mode_next = "ctrl+s"
-mode_fuzzy = "alt+f"
-mode_regex = "alt+r"
-mode_glob = "alt+g"
-toggle_cwd = "alt+d"
-toggle_dedupe = "ctrl+g"
-toggle_fails = "ctrl+f"
-sort_history = "alt+t"
-accept = "enter"
-cancel = "esc"
-up = "up"
-down = "down"
-page_up = "pgup"
-page_down = "pgdown"
-top = "home"
-bottom = "end"
-select_1 = "alt+1" # accept 1st visible result
-select_2 = "alt+2"
-select_3 = "alt+3"
-select_4 = "alt+4"
-select_5 = "alt+5"
-select_6 = "alt+6"
-select_7 = "alt+7"
-select_8 = "alt+8"
-select_9 = "alt+9"
-select_0 = "alt+0" # accept 10th visible result
-help = "f1"
-preview_command = "alt+p"
+# Arrays list alternative bindings; [] unbinds an action.
+# Space-separated strokes define a sequence, e.g. ["g g"].
+# Run `zgod config keys --toml` for every available action (including unbound ones),
+# and `zgod config init` to write the default config file.
+
+[keys.global]
+interrupt = ["ctrl+c"]
+
+[keys.search]
+move_up = ["up", "ctrl+p"]
+move_down = ["down", "ctrl+n", "ctrl+r"]
+accept = ["enter"]
+cancel = ["esc"]
+delete_char_or_cancel = ["ctrl+d"] # cancel when query is empty, else delete forward
+mode_next = ["ctrl+s"]
+mode_fuzzy = ["alt+f"]
+mode_regex = ["alt+r"]
+mode_glob = ["alt+g"]
+cwd_toggle = ["alt+d"]
+dedupe_toggle = ["ctrl+g"]
+fails_next = ["ctrl+f"]
+sort_next = ["alt+t"]
+help_open = ["f1"]
+preview_open = ["alt+p"]
+select_1 = ["alt+1"] # alt+1..alt+9 and alt+0 accept visible results
+select_0 = ["alt+0"]
+
+[keys.help]
+close = ["esc", "q", "f1"]
+scroll_up = ["up", "k", "ctrl+p"]
+scroll_down = ["down", "j", "ctrl+n"]
+scroll_top = ["home", "g g"]
+toggle_unbound = ["u"]
+cycle_scope_filter = ["tab"]
+
+[keys.preview]
+close = ["esc", "q", "alt+p"]
+scroll_up = ["up", "k", "ctrl+p"]
+scroll_top = ["home", "g g"]
+accept = ["enter"]
+copy = ["y"]
 
 [suggest]
 enable_up_arrow = true

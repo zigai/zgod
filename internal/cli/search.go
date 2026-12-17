@@ -103,10 +103,7 @@ func searchIsInteractive(cmd *cobra.Command) bool {
 }
 
 func searchConfig(cmd *cobra.Command) (config.Config, error) {
-	opts := configOptions(cmd)
-	opts.NoCreate = true
-
-	cfg, err := config.LoadWithOptions(opts)
+	cfg, err := config.LoadWithOptions(configOptions(cmd))
 	if err != nil {
 		return cfg, fmt.Errorf("loading configuration: %w", err)
 	}
@@ -115,10 +112,6 @@ func searchConfig(cmd *cobra.Command) (config.Config, error) {
 		if err := validateQuery(cfg.Display.DefaultMode, flagString(cmd, "query")); err != nil {
 			return cfg, err
 		}
-	}
-
-	if err = config.EnsureDefault(opts); err != nil {
-		return cfg, fmt.Errorf("creating default configuration: %w", err)
 	}
 
 	return cfg, nil
@@ -148,7 +141,7 @@ func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
 		return 0, fmt.Errorf("running TUI: %w", err)
 	}
 
-	return resolveSearchResult(cmd, session.cfg, finalModel)
+	return resolveSearchResult(cmd, finalModel)
 }
 
 func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession, error) {
@@ -346,7 +339,7 @@ func createSearchDatabase(dbPath string) error {
 	return nil
 }
 
-func resolveSearchResult(cmd *cobra.Command, cfg config.Config, finalModel tea.Model) (int, error) {
+func resolveSearchResult(cmd *cobra.Command, finalModel tea.Model) (int, error) {
 	m, ok := finalModel.(*tui.Model)
 	if !ok {
 		return 0, fmt.Errorf("%w: %T", errUnexpectedModelType, finalModel)
@@ -364,7 +357,7 @@ func resolveSearchResult(cmd *cobra.Command, cfg config.Config, finalModel tea.M
 
 	if flagBool(cmd, "shell") {
 		action := "select"
-		if cfg.Display.InstantExecute {
+		if m.Execute() {
 			action = "execute"
 		}
 
@@ -379,7 +372,7 @@ func resolveSearchResult(cmd *cobra.Command, cfg config.Config, finalModel tea.M
 		return 0, fmt.Errorf("writing selection: %w", err)
 	}
 
-	if selected != "" && cfg.Display.InstantExecute {
+	if selected != "" && m.Execute() {
 		if _, err := fmt.Fprintln(
 			cmd.ErrOrStderr(),
 			"Warning: search exit code 2 is deprecated; "+

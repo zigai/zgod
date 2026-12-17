@@ -11,6 +11,7 @@ import (
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/history"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
 )
 
@@ -110,7 +111,7 @@ func TestHandleMouseFooterShortcutCyclesMode(t *testing.T) {
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
-		testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
+		testMouseFooterShortcutBodyX(t, m, keymap.ActionSearchModeNext),
 		m.footerBodyY(),
 	)
 
@@ -168,7 +169,7 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
-		testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
+		testMouseFooterShortcutBodyX(t, m, keymap.ActionSearchModeNext),
 		m.footerBodyY(),
 	)
 
@@ -179,12 +180,12 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 		Action: tea.MouseActionMotion,
 	})
 
-	if got, want := m.hoveredFooterAction, footerActionModeNext; got != want {
+	if got, want := m.hoveredFooterAction, keymap.ActionSearchModeNext; got != want {
 		t.Fatalf("hoveredFooterAction = %v, want %v", got, want)
 	}
 
 	_ = m.renderFooterLeft(m.width)
-	if got, want := m.footerCache.hoveredAction, footerActionModeNext; got != want {
+	if got, want := m.footerCache.hoveredAction, keymap.ActionSearchModeNext; got != want {
 		t.Fatalf("footerCache.hoveredAction = %v, want %v", got, want)
 	}
 }
@@ -196,7 +197,7 @@ func TestHandleMouseClickIndicatorSetsMode(t *testing.T) {
 	m.width = 200
 	m.input.Width = max(m.width-4, 1)
 	m.terminalHeight = 24
-	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, indicatorActionModeGlob), 0)
+	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, keymap.ActionSearchModeGlob), 0)
 
 	_, cmd := m.handleMouse(tea.MouseMsg{
 		X:      x,
@@ -250,7 +251,7 @@ func testMouseFirstResultBodyY(m *Model) int {
 	return layout.resultsStartY + headerRows
 }
 
-func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action footerAction) int {
+func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action keymap.Action) int {
 	t.Helper()
 
 	x := 1
@@ -268,7 +269,7 @@ func testMouseFooterShortcutBodyX(t *testing.T, m *Model, action footerAction) i
 	return 0
 }
 
-func testMouseIndicatorBodyX(t *testing.T, m *Model, action indicatorAction) int {
+func testMouseIndicatorBodyX(t *testing.T, m *Model, action keymap.Action) int {
 	t.Helper()
 
 	pills := m.visibleIndicatorPills(m.width)
@@ -355,7 +356,11 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 
 	layout := m.panelLayout()
 	_, _ = m.handleMouse(tea.MouseMsg{
-		X:      layout.bodyOriginX + testMouseFooterShortcutBodyX(t, m, footerActionModeNext),
+		X: layout.bodyOriginX + testMouseFooterShortcutBodyX(
+			t,
+			m,
+			keymap.ActionSearchModeNext,
+		),
 		Y:      footerScreenY,
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
@@ -379,5 +384,72 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 
 	if got := m.input.Position(); got != 3 {
 		t.Fatalf("input cursor after empty-state click = %d, want 3", got)
+	}
+}
+
+func TestHandleMouseWheelScrollsOverlaysAndLeftPressCloses(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 20})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	m.showHelp = true
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseButtonWheelDown,
+		Action: tea.MouseActionPress,
+	})
+	if got, want := m.helpScroll, 1; got != want {
+		t.Fatalf("helpScroll after wheel down = %d, want %d", got, want)
+	}
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseButtonWheelUp,
+		Action: tea.MouseActionPress,
+	})
+	if m.helpScroll != 0 {
+		t.Fatalf("helpScroll after wheel up = %d, want 0", m.helpScroll)
+	}
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	if m.showHelp {
+		t.Fatal("left press did not close help overlay")
+	}
+
+	m.showPreview = true
+	m.previewCommand = strings.Repeat("echo line\n", 40)
+	m.previewScroll = 0
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseButtonWheelDown,
+		Action: tea.MouseActionPress,
+	})
+	if got, want := m.previewScroll, 1; got != want {
+		t.Fatalf("previewScroll after wheel down = %d, want %d", got, want)
+	}
+
+	if !m.showPreview {
+		t.Fatal("wheel scrolling must not close preview overlay")
+	}
+
+	_, _ = m.handleMouse(tea.MouseMsg{
+		X:      0,
+		Y:      0,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	if m.showPreview {
+		t.Fatal("left press did not close preview overlay")
 	}
 }

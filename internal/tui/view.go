@@ -17,6 +17,7 @@ import (
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/history"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
 )
 
@@ -37,24 +38,11 @@ const (
 	failOnlyIndicatorFg    = "203"
 )
 
-const (
-	indicatorActionNone indicatorAction = iota
-	indicatorActionModeFuzzy
-	indicatorActionModeGlob
-	indicatorActionModeRegex
-	indicatorActionToggleCWD
-	indicatorActionToggleFails
-	indicatorActionToggleDedupe
-	indicatorActionToggleHistorySort
-)
-
-type indicatorAction int
-
 type indicatorPill struct {
 	label  string
 	fg     string
 	active bool
-	action indicatorAction
+	action keymap.Action
 }
 
 type resultLayout struct {
@@ -70,15 +58,22 @@ type resultLayout struct {
 	showDir     bool
 }
 
+type overlayHint struct {
+	keys  string
+	label string
+}
+
 type overlayBoxConfig struct {
 	title        string
 	lines        []string
+	footer       []overlayHint
 	boxWidth     int
 	contentWidth int
 	padY         int
 	padX         int
 	sep          string
 	budget       int
+	scroll       int
 }
 
 type panelLayout struct {
@@ -101,7 +96,7 @@ func failToggleIndicator(mode db.FailFilterMode) indicatorPill {
 		label:  "fails",
 		fg:     "",
 		active: false,
-		action: indicatorActionToggleFails,
+		action: keymap.ActionSearchFailsNext,
 	}
 
 	switch mode {
@@ -167,6 +162,8 @@ func (m *Model) View() string {
 	if m.quitting {
 		return ""
 	}
+
+	m.ensureKeymap()
 
 	if m.resultLayout().cmdWidth < minCommandColumnWidth {
 		return m.styles.Dimmed.Width(max(m.width, 1)).Render("Widen terminal to show results.")
@@ -245,12 +242,12 @@ func (m *Model) indicatorPills() []indicatorPill {
 	modes := []struct {
 		mode    match.Mode
 		label   string
-		action  indicatorAction
+		action  keymap.Action
 		enabled bool
 	}{
-		{match.ModeFuzzy, "fuzzy", indicatorActionModeFuzzy, m.cfg.Display.EnableFuzzy},
-		{match.ModeGlob, "glob", indicatorActionModeGlob, m.cfg.Display.EnableGlob},
-		{match.ModeRegex, "regex", indicatorActionModeRegex, m.cfg.Display.EnableRegex},
+		{match.ModeFuzzy, "fuzzy", keymap.ActionSearchModeFuzzy, m.cfg.Display.EnableFuzzy},
+		{match.ModeGlob, "glob", keymap.ActionSearchModeGlob, m.cfg.Display.EnableGlob},
+		{match.ModeRegex, "regex", keymap.ActionSearchModeRegex, m.cfg.Display.EnableRegex},
 	}
 
 	for _, mode := range modes {
@@ -272,14 +269,14 @@ func (m *Model) indicatorPills() []indicatorPill {
 			label:  "cwd",
 			fg:     toggleIndicatorFg,
 			active: m.cwdMode,
-			action: indicatorActionToggleCWD,
+			action: keymap.ActionSearchCWDToggle,
 		},
 		failToggleIndicator(m.failFilter),
 		indicatorPill{
 			label:  "dedup",
 			fg:     toggleIndicatorFg,
 			active: m.dedupe,
-			action: indicatorActionToggleDedupe,
+			action: keymap.ActionSearchDedupeToggle,
 		},
 		dateSortIndicator(m.historySort),
 	)
@@ -302,7 +299,7 @@ func dateSortIndicator(mode historySortMode) indicatorPill {
 		label:  label,
 		fg:     toggleIndicatorFg,
 		active: active,
-		action: indicatorActionToggleHistorySort,
+		action: keymap.ActionSearchSortNext,
 	}
 }
 
@@ -1007,6 +1004,8 @@ func (m *Model) renderExpandedResultLinesWithLayout(
 }
 
 func (m *Model) renderFooter() string {
+	m.ensureKeymap()
+
 	width := m.width
 	right := m.styles.HelpDesc.Render(m.matchCountLabel())
 	contentWidth := max(width-lipgloss.Width(m.styles.Footer.Render("")), 0)
@@ -1031,12 +1030,45 @@ func (m *Model) matchCountLabel() string {
 }
 
 func (m *Model) renderFooterLeft(maxWidth int) string {
+	m.ensureKeymap()
+
+	pending := m.pendingKeyLabel()
+	status := m.statusMsg
+
 	showPreviewHint := m.cfg.Display.MultilinePreview == "popup" && m.selectedIsMultiline()
 	if m.footerCache.valid &&
 		m.footerCache.maxWidth == maxWidth &&
 		m.footerCache.showPreviewHint == showPreviewHint &&
-		m.footerCache.hoveredAction == m.hoveredFooterAction {
+		m.footerCache.hoveredAction == m.hoveredFooterAction &&
+		m.footerCache.pending == pending &&
+		m.footerCache.status == status &&
+		m.footerCache.keymap == m.keymap {
 		return m.footerCache.left
+	}
+
+	left := m.renderFooterLeftContent(maxWidth, pending, status)
+	m.footerCache = footerCache{
+		maxWidth:        maxWidth,
+		showPreviewHint: showPreviewHint,
+		hoveredAction:   m.hoveredFooterAction,
+		pending:         pending,
+		status:          status,
+		keymap:          m.keymap,
+		left:            left,
+		valid:           true,
+	}
+
+	return left
+}
+
+func (m *Model) renderFooterLeftContent(maxWidth int, pending string, status string) string {
+	if pending != "" {
+		return m.styles.HelpKey.Render("keys:") + " " +
+			m.styles.HelpDesc.Render(trimToWidth(pending+" …", max(maxWidth-7, 1)))
+	}
+
+	if status != "" {
+		return m.styles.Dimmed.Render(trimToWidth(status, maxWidth))
 	}
 
 	shortcuts := m.visibleFooterShortcuts(maxWidth)
@@ -1046,20 +1078,19 @@ func (m *Model) renderFooterLeft(maxWidth int) string {
 		parts = append(parts, m.renderFooterShortcut(shortcut))
 	}
 
-	left := strings.Join(parts, "  ")
-	m.footerCache = footerCache{
-		maxWidth:        maxWidth,
-		showPreviewHint: showPreviewHint,
-		hoveredAction:   m.hoveredFooterAction,
-		left:            left,
-		valid:           true,
+	return strings.Join(parts, "  ")
+}
+
+func (m *Model) pendingKeyLabel() string {
+	if m.resolver == nil {
+		return ""
 	}
 
-	return left
+	return m.resolver.Pending()
 }
 
 func (m *Model) renderFooterShortcut(shortcut footerShortcut) string {
-	if shortcut.action != footerActionNone && shortcut.action == m.hoveredFooterAction {
+	if shortcut.action != keymap.ActionNone && shortcut.action == m.hoveredFooterAction {
 		key := m.styles.HelpKeyHover.Render(shortcut.key)
 		desc := m.styles.HelpDescHover.Render(shortcut.desc)
 
@@ -1175,40 +1206,59 @@ func (m *Model) overlayBoxGeometry(title string) overlayBoxConfig {
 	return overlayBoxConfig{
 		title:        title,
 		lines:        nil,
+		footer:       nil,
 		boxWidth:     boxWidth,
 		contentWidth: contentWidth,
 		padY:         padY,
 		padX:         padX,
 		sep:          sep,
 		budget:       budget,
+		scroll:       0,
 	}
 }
 
 func (m *Model) renderOverlayBox(cfg overlayBoxConfig) string {
-	lines := cfg.lines
-	if cfg.budget >= 0 && len(lines) > cfg.budget {
-		switch cfg.budget {
-		case 0:
-			lines = nil
-		case 1:
-			lines = lines[:1]
-		default:
-			omitted := len(lines) - (cfg.budget - 1)
-			more := m.styles.Dimmed.Render(
-				trimToWidth(fmt.Sprintf("  ... %d more lines", omitted), cfg.contentWidth),
-			)
-			lines = append(slices.Clone(lines[:cfg.budget-1]), more)
+	total := len(cfg.lines)
+	budget := cfg.budget
+	visible := cfg.lines
+	start := 0
+	end := total
+
+	if budget >= 0 && total > budget {
+		maxScroll := total - max(budget, 0)
+		start = min(max(cfg.scroll, 0), maxScroll)
+		end = min(start+max(budget, 0), total)
+		visible = cfg.lines[start:end]
+	}
+
+	scrollLabel := ""
+	if budget > 0 && total > budget {
+		scrollLabel = fmt.Sprintf("%d-%d / %d", start+1, end, total)
+	}
+
+	title := cfg.title
+	if scrollLabel != "" {
+		title = strings.TrimRight(title, " ") + " " + scrollLabel + " "
+	}
+
+	titleWidth := max(cfg.contentWidth-4, 1)
+	header := m.styles.Title.Render(trimToWidth(title, titleWidth))
+
+	rightStatus := ""
+
+	if m.resolver != nil {
+		if pending := m.resolver.Pending(); pending != "" {
+			rightStatus = "keys: " + pending + " …"
 		}
 	}
 
-	header := m.styles.Title.Render(trimToWidth(cfg.title, cfg.contentWidth))
-	footer := m.styles.Dimmed.Render(trimToWidth("  Press any key to dismiss", cfg.contentWidth))
+	footer := m.renderOverlayFooter(cfg.footer, rightStatus, cfg.contentWidth)
 
 	var boxContent string
-	if len(lines) == 0 {
+	if len(visible) == 0 {
 		boxContent = header + cfg.sep + footer
 	} else {
-		boxContent = header + cfg.sep + strings.Join(lines, "\n") + cfg.sep + footer
+		boxContent = header + cfg.sep + strings.Join(visible, "\n") + cfg.sep + footer
 	}
 
 	return lipgloss.NewStyle().
@@ -1219,104 +1269,488 @@ func (m *Model) renderOverlayBox(cfg overlayBoxConfig) string {
 		Render(boxContent)
 }
 
-func (m *Model) renderHelp() string {
-	boxCfg := m.overlayBoxGeometry(" Keybindings ")
+func (m *Model) actionHint(label string, actions ...keymap.Action) (overlayHint, bool) {
+	keys := make([]string, 0, len(actions))
 
-	bindings := []struct {
-		key  string
-		desc string
-	}{
-		{m.navKeyLabel(), "Move up/down (also ctrl+p, ctrl+n, ctrl+r)"},
-		{m.cfg.Keys.PageUp + "/" + m.cfg.Keys.PageDown, "Page up/down"},
-		{m.cfg.Keys.Top + "/" + m.cfg.Keys.Bottom, "Jump to top/bottom"},
-		{m.cfg.Keys.Accept, "Accept selection"},
-		{m.visibleResultShortcutLabel(), "Accept visible result by slot"},
-		{m.cfg.Keys.Cancel, "Cancel / quit"},
-		{m.cfg.Keys.ModeNext, "Cycle match mode (fuzzy/glob/regex)"},
-		{m.cfg.Keys.ModeFuzzy, "Fuzzy match mode"},
-		{m.cfg.Keys.ModeGlob, "Glob match mode"},
-		{m.cfg.Keys.ModeRegex, "Regex match mode"},
-		{m.cfg.Keys.ToggleCWD, "Filter to current directory"},
-		{m.cfg.Keys.ToggleDedupe, "Toggle command deduplication"},
-		{m.cfg.Keys.ToggleFails, "Cycle fail filter (include/exclude/only)"},
-		{m.cfg.Keys.SortHistory, "Cycle date sort (newest/oldest/off)"},
-		{m.cfg.Keys.PreviewCommand, "Preview multiline command"},
-		{m.cfg.Keys.Help, "Show/hide this help"},
-	}
-
-	lines := make([]string, 0, len(bindings))
-	for _, bind := range bindings {
-		if bind.key == "" {
-			continue
-		}
-
-		const helpKeyWidth = 16
-
-		keyText := bind.key
-		if w := lipgloss.Width(keyText); w < helpKeyWidth {
-			keyText += strings.Repeat(" ", helpKeyWidth-w)
-		}
-
-		if lipgloss.Width(keyText) > max(boxCfg.contentWidth-6, 0) {
-			for _, k := range wrapToWidth(bind.key, max(boxCfg.contentWidth-2, 1)) {
-				lines = append(lines, "  "+m.styles.HelpKey.Render(k))
-			}
-
-			descWidth := max(boxCfg.contentWidth-4, 1)
-			for _, d := range wrapToWidth(bind.desc, descWidth) {
-				lines = append(lines, "    "+m.styles.HelpDesc.Render(d))
-			}
-
-			continue
-		}
-
-		keyWidth := lipgloss.Width(keyText)
-		descWidth := max(boxCfg.contentWidth-2-keyWidth-2, 1)
-		wrappedDesc := wrapToWidth(bind.desc, descWidth)
-
-		styledKey := m.styles.HelpKey.Render(keyText)
-		lines = append(lines, "  "+styledKey+"  "+m.styles.HelpDesc.Render(wrappedDesc[0]))
-
-		indent := strings.Repeat(" ", 2+keyWidth+2)
-		for _, cont := range wrappedDesc[1:] {
-			lines = append(lines, indent+m.styles.HelpDesc.Render(cont))
-		}
-	}
-
-	boxCfg.lines = lines
-
-	return m.renderOverlayBox(boxCfg)
-}
-
-func (m *Model) renderPreviewPopup() string {
-	boxCfg := m.overlayBoxGeometry(" Command Preview ")
-
-	lines := strings.Split(m.previewCommand, "\n")
-	wrappedLines := make([]string, 0, len(lines))
-
-	for _, line := range lines {
-		line = strings.ReplaceAll(line, "\t", "    ")
-		wrappedLines = append(wrappedLines, wrapToWidth(line, boxCfg.contentWidth)...)
-	}
-
-	boxCfg.lines = wrappedLines
-
-	return m.renderOverlayBox(boxCfg)
-}
-
-func (m *Model) visibleResultShortcutLabel() string {
-	keys := make([]string, 0, len(m.visibleResultShortcutKeys()))
-	for _, key := range m.visibleResultShortcutKeys() {
-		if key != "" {
+	for _, action := range actions {
+		if key := m.keymap.PrimaryKey(action); key != "" {
 			keys = append(keys, key)
 		}
 	}
 
-	if len(keys) > 2 {
-		return keys[0] + ".." + keys[len(keys)-1]
+	if len(keys) == 0 {
+		return overlayHint{keys: "", label: ""}, false
 	}
 
-	return strings.Join(keys, "/")
+	return overlayHint{keys: strings.Join(keys, "/"), label: label}, true
+}
+
+func (m *Model) overlayHintForAction(label string, action keymap.Action) (overlayHint, bool) {
+	if hint, ok := m.actionHint(label, action); ok {
+		return hint, true
+	}
+
+	return overlayHint{keys: "", label: ""}, false
+}
+
+func (m *Model) renderOverlayFooter(
+	hints []overlayHint,
+	scrollLabel string,
+	width int,
+) string {
+	if width <= 0 {
+		return ""
+	}
+
+	right := ""
+	rightWidth := 0
+
+	if scrollLabel != "" {
+		right = m.styles.HelpKey.Render(scrollLabel)
+		rightWidth = lipgloss.Width(right)
+	}
+
+	available := width
+	if rightWidth > 0 {
+		available = max(width-rightWidth-footerMinGap, 0)
+	}
+
+	parts := make([]string, 0, len(hints))
+	used := 0
+
+	for _, hint := range hints {
+		part := m.renderOverlayHint(hint)
+		partWidth := lipgloss.Width(part)
+
+		if len(parts) == 0 {
+			if partWidth > available {
+				break
+			}
+		} else if used+2+partWidth > available {
+			break
+		}
+
+		if len(parts) > 0 {
+			used += 2
+		}
+
+		parts = append(parts, part)
+		used += partWidth
+	}
+
+	left := strings.Join(parts, "  ")
+	if len(parts) == 0 && len(hints) > 0 && available > 0 {
+		left = m.styles.Dimmed.Render(
+			trimToWidth(hints[0].keys+" "+hints[0].label, available),
+		)
+		used = lipgloss.Width(left)
+	}
+
+	if rightWidth == 0 {
+		return left
+	}
+
+	if used == 0 {
+		return strings.Repeat(" ", max(width-rightWidth, 0)) + right
+	}
+
+	gap := max(width-used-rightWidth, footerMinGap)
+
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m *Model) renderOverlayHint(hint overlayHint) string {
+	if hint.keys == "" {
+		return m.styles.Dimmed.Render(hint.label)
+	}
+
+	return m.styles.HelpKey.Render(hint.keys) + " " + m.styles.HelpDesc.Render(hint.label)
+}
+
+func (m *Model) helpTitle() string {
+	scopeName := "all"
+	if m.helpScopeFilter != "" {
+		scopeName = string(m.helpScopeFilter)
+	}
+
+	label := scopeName
+	if m.helpShowUnbound {
+		label += ", +unbound"
+	}
+
+	return " Keybindings (" + label + ") "
+}
+
+func (m *Model) helpHeightWidths(contentWidth int) (int, int, int) {
+	if m.helpShowActionNames && contentWidth >= 60 {
+		keyWidth := min(22, max(12, contentWidth/4))
+		nameWidth := min(28, max(12, contentWidth/3))
+
+		descWidth := contentWidth - 2 - keyWidth - 2 - nameWidth - 2
+		if descWidth >= 10 {
+			return keyWidth, nameWidth, descWidth
+		}
+	}
+
+	keyWidth := min(22, max(10, contentWidth/3))
+	descWidth := max(contentWidth-2-keyWidth-2, 4)
+
+	return keyWidth, 0, descWidth
+}
+
+func wrapCell(text string, width int) []string {
+	if width <= 0 {
+		return []string{""}
+	}
+
+	lines := wrapToWidth(text, width)
+	if len(lines) == 0 {
+		return []string{""}
+	}
+
+	return lines
+}
+
+func wrapWordsCell(text string, width int) []string {
+	if width <= 0 {
+		return []string{""}
+	}
+
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return []string{""}
+	}
+
+	var lines []string
+
+	current := ""
+
+	for _, word := range words {
+		if lipgloss.Width(word) > width {
+			if current != "" {
+				lines = append(lines, current)
+			}
+
+			parts := wrapToWidth(word, width)
+			lines = append(lines, parts[:len(parts)-1]...)
+			current = parts[len(parts)-1]
+
+			continue
+		}
+
+		if current == "" {
+			current = word
+			continue
+		}
+
+		candidate := current + " " + word
+		if lipgloss.Width(candidate) <= width {
+			current = candidate
+			continue
+		}
+
+		lines = append(lines, current)
+		current = word
+	}
+
+	if current != "" {
+		lines = append(lines, current)
+	}
+
+	return lines
+}
+
+func cellAt(lines []string, idx int) string {
+	if idx < len(lines) {
+		return lines[idx]
+	}
+
+	return ""
+}
+
+func padCell(text string, width int) string {
+	padding := width - lipgloss.Width(text)
+	if padding <= 0 {
+		return text
+	}
+
+	return text + strings.Repeat(" ", padding)
+}
+
+func (m *Model) renderHelpSpecLines(
+	spec keymap.ActionSpec,
+	keysText string,
+	unbound bool,
+	keyWidth int,
+	nameWidth int,
+	descWidth int,
+) []string {
+	keyStyle := m.styles.HelpKey
+	if unbound {
+		keyStyle = m.styles.Dimmed
+	}
+
+	keyLines := wrapCell(keysText, keyWidth)
+	descLines := wrapWordsCell(spec.Summary, descWidth)
+
+	var nameLines []string
+	if nameWidth > 0 {
+		nameLines = wrapCell(spec.FullName(), nameWidth)
+	}
+
+	rows := max(len(keyLines), len(descLines), len(nameLines))
+	out := make([]string, 0, rows)
+
+	for i := range rows {
+		keyCell := padCell(cellAt(keyLines, i), keyWidth)
+		line := "  " + keyStyle.Render(keyCell)
+
+		if nameWidth > 0 {
+			nameCell := padCell(cellAt(nameLines, i), nameWidth)
+			line += "  " + m.styles.Dimmed.Render(nameCell)
+		}
+
+		desc := cellAt(descLines, i)
+		if desc != "" || i == 0 {
+			line += "  " + m.styles.HelpDesc.Render(desc)
+		}
+
+		out = append(out, line)
+	}
+
+	return out
+}
+
+func (m *Model) helpLines(contentWidth int) []string {
+	keyWidth, nameWidth, descWidth := m.helpHeightWidths(contentWidth)
+
+	lines := make([]string, 0, len(keymap.AllSpecs()))
+	lastScope := keymap.Scope("")
+	lastCategory := ""
+
+	for _, spec := range keymap.AllSpecs() {
+		if m.helpScopeFilter != "" && spec.Scope != m.helpScopeFilter {
+			continue
+		}
+
+		keys := m.keymap.Keys(spec.ID)
+		unbound := len(keys) == 0
+
+		if unbound && !m.helpShowUnbound {
+			continue
+		}
+
+		if m.helpScopeFilter == "" && spec.Scope != lastScope {
+			if len(lines) > 0 {
+				lines = append(lines, "")
+			}
+
+			lines = append(lines, m.styles.HelpKey.Render("["+string(spec.Scope)+"]"))
+			lastScope = spec.Scope
+			lastCategory = ""
+		}
+
+		if spec.Category != lastCategory {
+			lines = append(lines, m.styles.Meta.Render("  "+spec.Category))
+			lastCategory = spec.Category
+		}
+
+		keysText := strings.Join(keys, ", ")
+		if unbound {
+			keysText = "(unbound)"
+		}
+
+		lines = append(
+			lines,
+			m.renderHelpSpecLines(spec, keysText, unbound, keyWidth, nameWidth, descWidth)...,
+		)
+	}
+
+	if len(lines) == 0 {
+		lines = append(lines, m.styles.Dimmed.Render("  (no actions)"))
+	}
+
+	return lines
+}
+
+func (m *Model) helpHints() []overlayHint {
+	hints := make([]overlayHint, 0, 5)
+
+	if hint, ok := m.actionHint(
+		"close",
+		keymap.ActionHelpClose,
+	); ok {
+		hints = append(hints, hint)
+	}
+
+	if hint, ok := m.actionHint(
+		"scroll",
+		keymap.ActionHelpScrollUp,
+		keymap.ActionHelpScrollDown,
+	); ok {
+		hints = append(hints, hint)
+	}
+
+	for _, action := range []struct {
+		label  string
+		action keymap.Action
+	}{
+		{label: "unbound", action: keymap.ActionHelpToggleUnbound},
+		{label: "scope", action: keymap.ActionHelpCycleScopeFilter},
+		{label: "names", action: keymap.ActionHelpToggleActionNames},
+	} {
+		if hint, ok := m.overlayHintForAction(action.label, action.action); ok {
+			hints = append(hints, hint)
+		}
+	}
+
+	return hints
+}
+
+func (m *Model) renderHelp() string {
+	m.ensureKeymap()
+
+	boxCfg := m.overlayBoxGeometry(m.helpTitle())
+	boxCfg.lines = m.helpLines(boxCfg.contentWidth)
+	boxCfg.footer = m.helpHints()
+	boxCfg.scroll = m.helpScroll
+
+	return m.renderOverlayBox(boxCfg)
+}
+
+func (m *Model) previewRawLines() []string {
+	lines := strings.Split(m.previewCommand, "\n")
+	out := make([]string, len(lines))
+
+	for i, line := range lines {
+		out[i] = strings.ReplaceAll(line, "\t", "    ")
+	}
+
+	return out
+}
+
+func (m *Model) previewLines(contentWidth int) []string {
+	raw := m.previewRawLines()
+	if m.previewNoWrap {
+		return raw
+	}
+
+	wrapped := make([]string, 0, len(raw))
+
+	for _, line := range raw {
+		wrapped = append(wrapped, wrapToWidth(line, contentWidth)...)
+	}
+
+	return wrapped
+}
+
+func sliceFromCellWidth(s string, skip int) string {
+	if skip <= 0 {
+		return s
+	}
+
+	runes := []rune(s)
+	pos := 0
+	cells := 0
+
+	for pos < len(runes) {
+		width := lipgloss.Width(string(runes[pos]))
+		if cells+width > skip {
+			break
+		}
+
+		cells += width
+		pos++
+	}
+
+	return string(runes[pos:])
+}
+
+func (m *Model) previewHints() []overlayHint {
+	hints := make([]overlayHint, 0, 7)
+
+	if m.statusMsg != "" {
+		hints = append(hints, overlayHint{keys: "", label: m.statusMsg})
+	}
+
+	for _, action := range []struct {
+		label  string
+		action keymap.Action
+	}{
+		{label: "close", action: keymap.ActionPreviewClose},
+		{label: "accept", action: keymap.ActionPreviewAccept},
+		{label: "copy", action: keymap.ActionPreviewCopy},
+		{label: "wrap", action: keymap.ActionPreviewToggleWrap},
+	} {
+		if hint, ok := m.overlayHintForAction(action.label, action.action); ok {
+			hints = append(hints, hint)
+		}
+	}
+
+	if hint, ok := m.actionHint(
+		"scroll",
+		keymap.ActionPreviewScrollUp,
+		keymap.ActionPreviewScrollDown,
+	); ok {
+		hints = append(hints, hint)
+	}
+
+	return hints
+}
+
+func (m *Model) renderPreviewPopup() string {
+	m.ensureKeymap()
+
+	boxCfg := m.overlayBoxGeometry(" Command Preview ")
+	lines := m.previewLines(boxCfg.contentWidth)
+
+	if m.previewNoWrap {
+		for i, line := range lines {
+			lines[i] = trimToWidth(sliceFromCellWidth(line, m.previewScrollX), boxCfg.contentWidth)
+		}
+	}
+
+	boxCfg.lines = lines
+	boxCfg.footer = m.previewHints()
+	boxCfg.scroll = m.previewScroll
+
+	return m.renderOverlayBox(boxCfg)
+}
+
+func (m *Model) overlayBudget() int {
+	return m.overlayBoxGeometry("").budget
+}
+
+func (m *Model) helpPageSize() int {
+	return max(m.overlayBudget(), 1)
+}
+
+func (m *Model) helpMaxScroll() int {
+	budget := m.overlayBudget()
+	if budget < 0 {
+		return 0
+	}
+
+	geo := m.overlayBoxGeometry("")
+	lines := m.helpLines(geo.contentWidth)
+
+	return max(len(lines)-budget, 0)
+}
+
+func (m *Model) previewPageSize() int {
+	return max(m.overlayBudget(), 1)
+}
+
+func (m *Model) previewMaxScroll() int {
+	budget := m.overlayBudget()
+	if budget < 0 {
+		return 0
+	}
+
+	geo := m.overlayBoxGeometry("")
+	lines := m.previewLines(geo.contentWidth)
+
+	return max(len(lines)-budget, 0)
 }
 
 func (m *Model) visibleResultRange() (int, int) {

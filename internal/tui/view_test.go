@@ -14,6 +14,7 @@ import (
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/history"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
 )
 
@@ -175,8 +176,8 @@ func TestRenderFooterRemappedNavigationKeys(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.Default()
-	cfg.Keys.Up = "k"
-	cfg.Keys.Down = "j"
+	cfg.Keys.Search["move_up"] = []string{"k"}
+	cfg.Keys.Search["move_down"] = []string{"j"}
 	m := &Model{
 		cfg:            cfg,
 		styles:         NewStyles(cfg.Theme),
@@ -202,10 +203,10 @@ func TestRenderFooterUsesRemappedKeys(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.Default()
-	cfg.Keys.ToggleCWD = "alt+c"
-	cfg.Keys.ToggleDedupe = "alt+d"
-	cfg.Keys.SortHistory = "alt+h"
-	cfg.Keys.ModeNext = "alt+m"
+	cfg.Keys.Search["cwd_toggle"] = []string{"alt+c"}
+	cfg.Keys.Search["dedupe_toggle"] = []string{"alt+d"}
+	cfg.Keys.Search["sort_next"] = []string{"alt+h"}
+	cfg.Keys.Search["mode_next"] = []string{"alt+m"}
 
 	m := &Model{
 		cfg:            cfg,
@@ -332,7 +333,7 @@ func TestRenderHelpShowsDateSortCycle(t *testing.T) {
 	}
 
 	rendered := m.renderHelp()
-	if !strings.Contains(rendered, "Cycle date sort (newest/oldest/off)") {
+	if !strings.Contains(rendered, "Cycle date sort") {
 		t.Fatalf("renderHelp() = %q, expected date sort help text", rendered)
 	}
 }
@@ -348,7 +349,7 @@ func TestRenderHelpShowsFailFilterCycle(t *testing.T) {
 	}
 
 	rendered := m.renderHelp()
-	if !strings.Contains(rendered, "Cycle fail filter (include/exclude/only)") {
+	if !strings.Contains(rendered, "Cycle fail filter") {
 		t.Fatalf("renderHelp() = %q, expected fail filter help text", rendered)
 	}
 }
@@ -748,13 +749,21 @@ func TestHelpViewFitsTerminalWithFooterVisible(t *testing.T) {
 			)
 		}
 
-		if !strings.Contains(view, "Press any key to dismiss") {
-			t.Fatalf(
-				"help view at %dx%d clipped dismiss footer:\n%s",
-				size.width,
-				size.height,
-				view,
-			)
+		needles := []string{"esc close", "up/down scroll"}
+		if size.width >= 60 {
+			needles = append(needles, "u unbound", "tab scope")
+		}
+
+		for _, needle := range needles {
+			if !strings.Contains(view, needle) {
+				t.Fatalf(
+					"help view at %dx%d clipped footer hint %q:\n%s",
+					size.width,
+					size.height,
+					needle,
+					view,
+				)
+			}
 		}
 	}
 }
@@ -782,8 +791,15 @@ func TestPreviewPopupFits80x24WithFooterVisible(t *testing.T) {
 			)
 		}
 
-		if !strings.Contains(view, "Press any key to dismiss") {
-			t.Fatalf("preview popup (%d lines cmd) clipped dismiss footer:\n%s", repeat, view)
+		for _, needle := range []string{"esc close", "enter accept", "y copy"} {
+			if !strings.Contains(view, needle) {
+				t.Fatalf(
+					"preview popup (%d lines cmd) clipped footer hint %q:\n%s",
+					repeat,
+					needle,
+					view,
+				)
+			}
 		}
 	}
 }
@@ -859,5 +875,204 @@ func TestHighlightMatchesOutOfBoundsRangeDoesNotDuplicateText(t *testing.T) {
 		if got != text {
 			t.Fatalf("highlightMatches(%q) = %q, want %q", text, got, text)
 		}
+	}
+}
+
+func TestHelpOverlayDynamicRegistryScrollingAndFilters(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(
+		config.Default(),
+		nil,
+		ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 20},
+	)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.showHelp = true
+
+	view := m.View()
+	for _, needle := range []string{
+		"Keybindings (all)",
+		"search.move_down",
+	} {
+		if !strings.Contains(view, needle) {
+			t.Fatalf("help view missing %q:\n%s", needle, view)
+		}
+	}
+
+	if m.helpMaxScroll() == 0 {
+		t.Fatal("help content did not overflow 80x24 viewport")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got, want := m.helpScroll, 1; got != want {
+		t.Fatalf("helpScroll after down = %d, want %d", got, want)
+	}
+
+	if scrolled := m.View(); scrolled == view {
+		t.Fatal("help view did not change after scrolling")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.helpScroll <= 1 {
+		t.Fatalf("helpScroll after pgdown = %d, want > 1", m.helpScroll)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if got, want := m.helpScroll, m.helpMaxScroll(); got != want {
+		t.Fatalf("helpScroll after G = %d, want %d", got, want)
+	}
+
+	if !strings.Contains(m.View(), "1-16 /") && !strings.Contains(m.View(), "/ ") {
+		t.Fatalf("scrolled help view missing scroll indicator:\n%s", m.View())
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	if m.helpScroll != 0 {
+		t.Fatalf("helpScroll after chord = %d, want 0", m.helpScroll)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if !m.helpShowUnbound {
+		t.Fatal("u did not enable unbound actions")
+	}
+
+	unboundView := m.View()
+	if !strings.Contains(unboundView, "+unbound") || !strings.Contains(unboundView, "(unbound)") ||
+		!strings.Contains(unboundView, "global.quit") {
+		t.Fatalf("unbound help view missing expected content:\n%s", unboundView)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if m.helpShowUnbound {
+		t.Fatal("second u did not hide unbound actions")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	if m.helpScopeFilter != keymap.ScopeSearch {
+		t.Fatalf("helpScopeFilter after tab = %q, want search", m.helpScopeFilter)
+	}
+
+	scopedView := m.View()
+	if !strings.Contains(scopedView, "Keybindings (search)") ||
+		strings.Contains(scopedView, "[global]") {
+		t.Fatalf("scoped help view incorrect:\n%s", scopedView)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	if m.helpScopeFilter != keymap.ScopeGlobal {
+		t.Fatalf("helpScopeFilter after second tab = %q, want global", m.helpScopeFilter)
+	}
+
+	m.dispatch(keymap.ActionHelpToggleActionNames)
+
+	if m.helpShowActionNames {
+		t.Fatal("toggle_action_names did not hide action names")
+	}
+
+	if strings.Contains(m.View(), "global.interrupt") {
+		t.Fatalf("action names remained visible after toggle:\n%s", m.View())
+	}
+
+	m.dispatch(keymap.ActionHelpToggleActionNames)
+
+	if !m.helpShowActionNames {
+		t.Fatal("toggle_action_names did not show action names")
+	}
+}
+
+func TestPreviewPopupScrollingWrapAndStatus(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(
+		config.Default(),
+		nil,
+		ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 20},
+	)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.showPreview = true
+	m.previewCommand = strings.Repeat("echo "+strings.Repeat("x", 120)+"\n", 40)
+
+	if m.previewMaxScroll() == 0 {
+		t.Fatal("preview content did not overflow 80x24 viewport")
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+	if got, want := m.previewScroll, 1; got != want {
+		t.Fatalf("previewScroll after down = %d, want %d", got, want)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.previewScroll <= 1 {
+		t.Fatalf("previewScroll after pgdown = %d, want > 1", m.previewScroll)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEnd})
+	if got, want := m.previewScroll, m.previewMaxScroll(); got != want {
+		t.Fatalf("previewScroll after end = %d, want %d", got, want)
+	}
+
+	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	if m.previewScroll != 0 {
+		t.Fatalf("previewScroll after home = %d, want 0", m.previewScroll)
+	}
+
+	if m.previewNoWrap {
+		t.Fatal("preview must wrap by default")
+	}
+
+	m.dispatch(keymap.ActionPreviewToggleWrap)
+
+	if !m.previewNoWrap || m.previewScrollX != 0 {
+		t.Fatalf("toggle wrap nowrap=%v scrollX=%d", m.previewNoWrap, m.previewScrollX)
+	}
+
+	noWrapBefore := m.View()
+	m.dispatch(keymap.ActionPreviewScrollRight)
+
+	if got, want := m.previewScrollX, 4; got != want {
+		t.Fatalf("previewScrollX after right = %d, want %d", got, want)
+	}
+
+	if noWrapAfter := m.View(); noWrapAfter == noWrapBefore {
+		t.Fatal("horizontal scroll did not change rendered preview")
+	}
+
+	m.dispatch(keymap.ActionPreviewScrollLeft)
+
+	if m.previewScrollX != 0 {
+		t.Fatalf("previewScrollX after left = %d, want 0", m.previewScrollX)
+	}
+
+	m.dispatch(keymap.ActionPreviewScrollLeft)
+
+	if m.previewScrollX != 0 {
+		t.Fatalf("previewScrollX after extra left = %d, want 0", m.previewScrollX)
+	}
+
+	m.dispatch(keymap.ActionPreviewToggleWrap)
+
+	if m.previewNoWrap || m.previewScrollX != 0 {
+		t.Fatalf("toggle wrap back nowrap=%v scrollX=%d", m.previewNoWrap, m.previewScrollX)
+	}
+
+	m.statusMsg = "Copied command"
+	if !strings.Contains(m.View(), "Copied command") {
+		t.Fatalf("preview footer missing status:\n%s", m.View())
+	}
+}
+
+func TestHelpTitleShowsScopeFilterAndUnboundMode(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
+	m.showHelp = true
+	m.helpScopeFilter = keymap.ScopeSearch
+	m.helpShowUnbound = true
+	m.helpScroll = 0
+
+	if title := m.helpTitle(); title != " Keybindings (search, +unbound) " {
+		t.Fatalf("helpTitle() = %q", title)
 	}
 }

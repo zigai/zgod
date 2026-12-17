@@ -13,6 +13,7 @@ import (
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/history"
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/match"
 )
 
@@ -74,7 +75,29 @@ type Model struct {
 	//exhaustruct:optional
 	previewCommand string
 	//exhaustruct:optional
-	hoveredFooterAction footerAction
+	keymap *keymap.Keymap
+	//exhaustruct:optional
+	resolver *keymap.Resolver
+	//exhaustruct:optional
+	executeOverride *bool
+	//exhaustruct:optional
+	statusMsg string
+	//exhaustruct:optional
+	helpScroll int
+	//exhaustruct:optional
+	helpShowUnbound bool
+	//exhaustruct:optional
+	helpScopeFilter keymap.Scope
+	//exhaustruct:optional
+	helpShowActionNames bool
+	//exhaustruct:optional
+	previewScroll int
+	//exhaustruct:optional
+	previewScrollX int
+	//exhaustruct:optional
+	previewNoWrap bool
+	//exhaustruct:optional
+	hoveredFooterAction keymap.Action
 	store               *db.HistoryStore
 	//exhaustruct:optional
 	dbErr          error
@@ -128,7 +151,10 @@ type indicatorCacheKey struct {
 type footerCache struct {
 	maxWidth        int
 	showPreviewHint bool
-	hoveredAction   footerAction
+	hoveredAction   keymap.Action
+	pending         string
+	status          string
+	keymap          *keymap.Keymap
 	left            string
 	valid           bool
 }
@@ -172,6 +198,7 @@ type resultsBlockCacheKey struct {
 	timeBucket       int64
 }
 
+//exhaustruct:optional
 type cachedResultsHeader struct {
 	key   resultsHeaderCacheKey
 	value string
@@ -214,6 +241,7 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 	ti.CharLimit = 256
 	ti.Width = width - 4
 	ti.Prompt = ""
+	ti.KeyMap = textinput.KeyMap{} //nolint:exhaustruct_v5 // disable textinput internal keybindings
 	ti.SetValue(opts.InitialQuery)
 
 	var enabledModes []match.Mode
@@ -229,7 +257,11 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 		enabledModes = append(enabledModes, match.ModeRegex)
 	}
 
-	initialMode := enabledModes[0]
+	initialMode := match.ModeFuzzy
+	if len(enabledModes) > 0 {
+		initialMode = enabledModes[0]
+	}
+
 	if parsed, ok := match.ParseMode(cfg.Display.DefaultMode); ok {
 		if slices.Contains(enabledModes, parsed) {
 			initialMode = parsed
@@ -243,23 +275,28 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 
 	failFilter, _ := db.ParseFailFilterMode(cfg.Display.DefaultFailFilter)
 
+	km := compileKeymap(cfg.Keys)
+
 	m := Model{
-		input:          ti,
-		cfg:            cfg,
-		styles:         NewStyles(cfg.Theme),
-		width:          width,
-		height:         height,
-		maxHeight:      height,
-		mode:           initialMode,
-		enabledModes:   enabledModes,
-		cwdMode:        cwdMode,
-		dedupe:         true,
-		failFilter:     failFilter,
-		cwd:            opts.CWD,
-		homeDir:        opts.HomeDir,
-		store:          store,
-		loadingHistory: true,
-		historyLoadGen: 1,
+		input:               ti,
+		cfg:                 cfg,
+		styles:              NewStyles(cfg.Theme),
+		width:               width,
+		height:              height,
+		maxHeight:           height,
+		mode:                initialMode,
+		enabledModes:        enabledModes,
+		cwdMode:             cwdMode,
+		dedupe:              true,
+		failFilter:          failFilter,
+		cwd:                 opts.CWD,
+		homeDir:             opts.HomeDir,
+		keymap:              km,
+		resolver:            keymap.NewResolver(km),
+		helpShowActionNames: true,
+		store:               store,
+		loadingHistory:      true,
+		historyLoadGen:      1,
 	}
 
 	return &m
@@ -275,6 +312,14 @@ func (m *Model) Interrupted() bool {
 
 func (m *Model) Canceled() bool {
 	return m.canceled
+}
+
+func (m *Model) Execute() bool {
+	if m.executeOverride != nil {
+		return *m.executeOverride
+	}
+
+	return m.cfg.Display.InstantExecute
 }
 
 func (m *Model) Init() tea.Cmd {
@@ -314,9 +359,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleHistoryBatchLoaded(msg)
 	}
 
+	prevValue := m.input.Value()
+
 	var cmd tea.Cmd
 
 	m.input, cmd = m.input.Update(msg)
+	if m.input.Value() != prevValue {
+		m.updateMatches()
+	}
 
 	return m, cmd
 }
@@ -689,27 +739,88 @@ func (m *Model) canIncrementalFuzzyMatch(query string) bool {
 		len(m.displayEntries) < len(m.candidates)
 }
 
-func (m *Model) handleNavigation(msg tea.KeyMsg) bool {
+func (m *Model) activeScopes() []keymap.Scope {
 	switch {
-	case matchKey(msg, m.cfg.Keys.Up) || matchKey(msg, "ctrl+p"):
-		m.moveNavigationCursor(-1)
-	case matchKey(msg, m.cfg.Keys.Down) || matchKey(msg, "ctrl+n") || matchKey(msg, "ctrl+r"):
-		m.moveNavigationCursor(1)
-	case matchKey(msg, m.cfg.Keys.PageUp):
-		m.moveNavigationCursor(-m.pageSize())
-	case matchKey(msg, m.cfg.Keys.PageDown):
-		m.moveNavigationCursor(m.pageSize())
-	case matchKey(msg, m.cfg.Keys.Top):
-		m.cursor = 0
-	case matchKey(msg, m.cfg.Keys.Bottom):
-		if len(m.displayEntries) > 0 {
-			m.cursor = len(m.displayEntries) - 1
-		}
+	case m.showPreview:
+		return []keymap.Scope{keymap.ScopePreview, keymap.ScopeGlobal}
+	case m.showHelp:
+		return []keymap.Scope{keymap.ScopeHelp, keymap.ScopeGlobal}
 	default:
-		return false
+		return []keymap.Scope{keymap.ScopeSearch, keymap.ScopeGlobal}
+	}
+}
+
+func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.statusMsg = ""
+	m.ensureKeymap()
+
+	if msg.Paste {
+		m.resolver.Reset()
+
+		if !m.showHelp && !m.showPreview {
+			m.insertQueryRunes(queryRunesFromKey(msg))
+		}
+
+		return m, nil
 	}
 
-	return true
+	res := m.resolver.Step(m.activeScopes(), msg)
+	if len(res.Flushed) > 0 && !m.showHelp && !m.showPreview {
+		for _, flushed := range res.Flushed {
+			if keymap.IsPrintableText(flushed) {
+				m.insertQueryRunes(queryRunesFromKey(flushed))
+			}
+		}
+	}
+
+	switch res.Status {
+	case keymap.MatchPending:
+		return m, nil
+	case keymap.MatchExact:
+		cmd := m.dispatch(res.Action)
+
+		return m, cmd
+	case keymap.MatchNone:
+		if !m.showHelp && !m.showPreview && keymap.IsPrintableText(msg) {
+			m.insertQueryRunes(queryRunesFromKey(msg))
+		}
+
+		return m, nil
+	default:
+		return m, nil
+	}
+}
+
+func queryRunesFromKey(msg tea.KeyMsg) []rune {
+	if msg.Type == tea.KeySpace {
+		return []rune{' '}
+	}
+
+	return msg.Runes
+}
+
+func compileKeymap(keys config.KeysConfig) *keymap.Keymap {
+	if keys.Global == nil && keys.Search == nil && keys.Help == nil && keys.Preview == nil {
+		return keymap.MustCompileDefault()
+	}
+
+	km, err := keys.Compile()
+	if err != nil || km == nil {
+		return keymap.MustCompileDefault()
+	}
+
+	return km
+}
+
+func (m *Model) ensureKeymap() {
+	if m.keymap == nil {
+		m.keymap = compileKeymap(m.cfg.Keys)
+		m.helpShowActionNames = true
+	}
+
+	if m.resolver == nil {
+		m.resolver = keymap.NewResolver(m.keymap)
+	}
 }
 
 func (m *Model) moveNavigationCursor(delta int) {
@@ -734,179 +845,6 @@ func (m *Model) pageSize() int {
 	return size
 }
 
-func (m *Model) handleModeSwitch(msg tea.KeyMsg) bool {
-	switch {
-	case matchKey(msg, m.cfg.Keys.ModeNext):
-		m.mode = m.mode.Next(m.enabledModes)
-	case matchKey(msg, m.cfg.Keys.ModeFuzzy) && m.cfg.Display.EnableFuzzy:
-		m.mode = match.ModeFuzzy
-	case matchKey(msg, m.cfg.Keys.ModeRegex) && m.cfg.Display.EnableRegex:
-		m.mode = match.ModeRegex
-	case matchKey(msg, m.cfg.Keys.ModeGlob) && m.cfg.Display.EnableGlob:
-		m.mode = match.ModeGlob
-	default:
-		return false
-	}
-
-	m.updateMatches()
-
-	return true
-}
-
-func (m *Model) handleToggle(msg tea.KeyMsg) (tea.Cmd, bool) {
-	switch {
-	case matchKey(msg, m.cfg.Keys.ToggleCWD):
-		m.cwdMode = !m.cwdMode
-	case matchKey(msg, m.cfg.Keys.ToggleDedupe):
-		m.dedupe = !m.dedupe
-	case matchKey(msg, m.cfg.Keys.ToggleFails):
-		m.failFilter = m.failFilter.Next()
-	case matchKey(msg, m.cfg.Keys.SortHistory):
-		m.cycleHistorySort()
-		return nil, true
-	default:
-		return nil, false
-	}
-
-	return m.startLoadingEntries(), true
-}
-
-func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if matchKey(msg, "ctrl+c") {
-		m.quitting = true
-		m.canceled = true
-		m.interrupted = true
-
-		return m, tea.Quit
-	}
-
-	if m.dismissTransientViews() {
-		return m, nil
-	}
-
-	if matchKey(msg, "ctrl+d") && m.input.Value() == "" {
-		m.quitting = true
-		m.canceled = true
-
-		return m, tea.Quit
-	}
-
-	if cmd, handled := m.handleControlKeys(msg); handled {
-		return m, cmd
-	}
-
-	prevValue := m.input.Value()
-
-	var cmd tea.Cmd
-
-	m.input, cmd = m.input.Update(msg)
-	if m.input.Value() != prevValue {
-		m.updateMatches()
-	}
-
-	return m, cmd
-}
-
-func (m *Model) dismissTransientViews() bool {
-	if m.showPreview {
-		m.showPreview = false
-		m.previewCommand = ""
-
-		return true
-	}
-
-	if m.showHelp {
-		m.showHelp = false
-		return true
-	}
-
-	return false
-}
-
-func (m *Model) handleControlKeys(msg tea.KeyMsg) (tea.Cmd, bool) {
-	switch {
-	case matchKey(msg, m.cfg.Keys.Help):
-		m.showHelp = true
-		return nil, true
-	case matchKey(msg, m.cfg.Keys.Cancel) || matchKey(msg, "ctrl+c"):
-		m.quitting = true
-		m.canceled = true
-
-		return tea.Quit, true
-	case matchKey(msg, m.cfg.Keys.Accept):
-		if !m.acceptCurrentSelection() {
-			return nil, true
-		}
-
-		m.quitting = true
-
-		return tea.Quit, true
-	}
-
-	if cmd, handled := m.handleVisibleResultShortcut(msg); handled {
-		return cmd, true
-	}
-
-	switch {
-	case m.handleNavigation(msg):
-		return nil, true
-	case m.handleModeSwitch(msg):
-		return nil, true
-	case m.handlePreview(msg):
-		return nil, true
-	default:
-		return m.handleToggle(msg)
-	}
-}
-
-func (m *Model) handleVisibleResultShortcut(msg tea.KeyMsg) (tea.Cmd, bool) {
-	slot, ok := m.visibleResultShortcutSlot(msg)
-	if !ok {
-		return nil, false
-	}
-
-	start, end := m.visibleResultRange()
-	target := start + slot
-
-	if target >= end {
-		return nil, true
-	}
-
-	m.cursor = target
-	if !m.acceptCurrentSelection() {
-		return nil, true
-	}
-
-	m.quitting = true
-
-	return tea.Quit, true
-}
-
-func (m *Model) visibleResultShortcutSlot(msg tea.KeyMsg) (int, bool) {
-	for slot, key := range m.visibleResultShortcutKeys() {
-		if key != "" && matchKey(msg, key) {
-			return slot, true
-		}
-	}
-
-	return 0, false
-}
-
-func (m *Model) visibleResultShortcutKeys() []string {
-	return []string{
-		m.cfg.Keys.Select1,
-		m.cfg.Keys.Select2,
-		m.cfg.Keys.Select3,
-		m.cfg.Keys.Select4,
-		m.cfg.Keys.Select5,
-		m.cfg.Keys.Select6,
-		m.cfg.Keys.Select7,
-		m.cfg.Keys.Select8,
-		m.cfg.Keys.Select9,
-		m.cfg.Keys.Select0,
-	}
-}
-
 func (m *Model) acceptCurrentSelection() bool {
 	if cmd, ok := m.currentResultCommand(); ok {
 		m.selected = cmd
@@ -923,16 +861,6 @@ func (m *Model) acceptCurrentSelection() bool {
 	return true
 }
 
-func (m *Model) handlePreview(msg tea.KeyMsg) bool {
-	if !matchKey(msg, m.cfg.Keys.PreviewCommand) {
-		return false
-	}
-
-	m.showCurrentPreview()
-
-	return true
-}
-
 func (m *Model) currentResultCommand() (string, bool) {
 	if len(m.displayEntries) == 0 {
 		return "", false
@@ -945,6 +873,19 @@ func (m *Model) currentResultCommand() (string, bool) {
 	return m.displayEntries[m.cursor].Entry.Command, true
 }
 
-func matchKey(msg tea.KeyMsg, spec string) bool {
-	return msg.String() == spec
+func (m *Model) showCurrentPreview() {
+	if m.cfg.Display.MultilinePreview != "popup" {
+		return
+	}
+
+	cmd, ok := m.currentResultCommand()
+	if !ok || !strings.Contains(cmd, "\n") {
+		return
+	}
+
+	m.showPreview = true
+	m.previewCommand = cmd
+	m.previewScroll = 0
+	m.previewScrollX = 0
+	m.resolver.Reset()
 }

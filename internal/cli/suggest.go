@@ -173,7 +173,6 @@ func loadSuggestConfig(cmd *cobra.Command) (config.Config, string, error) {
 	// Shells run suggest while the user types in any directory, so an untrusted
 	// ./.zgod.toml must not redirect it to another database.
 	opts := configOptions(cmd)
-	opts.NoCreate = true
 	opts.NoLocalConfig = true
 
 	cfg, err := config.LoadWithOptions(opts)

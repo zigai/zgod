@@ -1,379 +1,326 @@
 package config
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 
-	"github.com/BurntSushi/toml"
+	"github.com/zigai/strata"
+	"github.com/zigai/strata/codec"
 
+	"github.com/zigai/zgod/internal/keymap"
 	"github.com/zigai/zgod/internal/paths"
 )
-
-const maxConfigBytes = 1 << 20
-
-var errInvalidSetting = errors.New("invalid configuration setting")
 
 type LoadOptions struct {
 	Path     string
 	NoConfig bool
 	//exhaustruct:optional
 	NoLocalConfig bool
-	NoCreate      bool
 	Overrides     []string
 }
 
-// LoadWithOptions resolves files, environment and explicit TOML assignments.
-// Explicit config paths replace file discovery; --no-config skips every file.
-// NoLocalConfig skips ./.zgod.toml discovery in the working directory.
-func LoadWithOptions(opts LoadOptions) (Config, error) {
+func LoadWithMetadata(opts LoadOptions) (Config, *strata.Metadata, error) {
 	cfg := Default()
 	if err := ValidateOverrides(opts.Overrides); err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 
-	createPath, err := mergeConfigSources(&cfg, opts)
+	options, err := strataOptions(opts)
 	if err != nil {
-		return cfg, err
+		return cfg, nil, err
 	}
 
-	if err := mergeEnvironment(&cfg); err != nil {
-		return cfg, err
+	loaded, meta, err := strata.LoadWithMetadata[Config](options...)
+	if err != nil {
+		return cfg, nil, err
 	}
 
-	for _, assignment := range opts.Overrides {
-		if err := mergeTOML(&cfg, assignment); err != nil {
-			return cfg, err
-		}
-	}
-
-	if err := cfg.Validate(); err != nil {
-		return cfg, err
-	}
-
-	if createPath != "" && !opts.NoCreate {
-		if err := saveConfigFile(createPath, Default(), false); err != nil &&
-			!isUnwritableConfigError(err) {
-			return cfg, err
-		}
-	}
-
-	return cfg, nil
+	return loaded, meta, nil
 }
 
-func EnsureDefault(opts LoadOptions) error {
-	if opts.NoConfig {
-		return nil
-	}
+func LoadWithOptions(opts LoadOptions) (Config, error) {
+	cfg, _, err := LoadWithMetadata(opts)
 
-	_, path, err := configSources(opts)
-	if err != nil || path == "" {
-		return err
-	}
-
-	if err = saveConfigFile(path, Default(), false); err != nil && !isUnwritableConfigError(err) {
-		return err
-	}
-
-	return nil
+	return cfg, err
 }
 
 func ValidateOverrides(assignments []string) error {
 	for _, assignment := range assignments {
-		key, _, found := strings.Cut(assignment, "=")
-		if !found || strings.Count(strings.TrimSpace(key), ".") != 1 {
-			return fmt.Errorf("%w: --set requires section.key=TOML-value", errInvalidSetting)
+		key, _, err := splitAssignment(assignment)
+		if err != nil {
+			return err
 		}
 
-		cfg := Default()
-		if err := mergeTOML(&cfg, assignment); err != nil {
+		tokens := strings.Split(key, ".")
+		if !configKeyDeclared(reflect.TypeFor[Config](), tokens) {
+			return fmt.Errorf("%w: unknown key %q", errInvalidSetting, key)
+		}
+
+		if err := validateOverrideKeyAction(tokens); err != nil {
 			return err
+		}
+
+		var cfg Config
+		if err = codec.NewTOML().Decode([]byte(assignment), &cfg); err != nil {
+			return fmt.Errorf("%w: --set %s: %w", errInvalidSetting, key, err)
 		}
 	}
 
 	return nil
 }
 
-func isUnwritableConfigError(err error) bool {
-	return errors.Is(err, os.ErrPermission) || isReadOnlyFSError(err)
-}
-
-func mergeConfigSources(cfg *Config, opts LoadOptions) (string, error) {
-	if opts.NoConfig {
-		return "", nil
-	}
-
-	files, createPath, err := configSources(opts)
-	if err != nil {
-		return "", err
-	}
-
-	for _, file := range files {
-		if file == paths.LegacyConfigFile() {
-			if _, err = fmt.Fprintf(
-				os.Stderr,
-				"Warning: config %s is deprecated; move it to the XDG zgod/config.toml path.\n",
-				file,
-			); err != nil {
-				return "", fmt.Errorf("writing config migration warning: %w", err)
-			}
-		}
-
-		if err := mergeConfigFile(cfg, file); err != nil {
-			return "", err
-		}
-	}
-
-	return createPath, nil
-}
-
-func configSources(opts LoadOptions) ([]string, string, error) {
+func EditPath(opts LoadOptions) (string, error) {
 	explicit := opts.Path
 	if explicit == "" {
 		explicit = os.Getenv("ZGOD_CONFIG")
 	}
 
 	if explicit != "" {
-		path, err := paths.ExpandTilde(explicit)
+		expanded, err := paths.ExpandTilde(explicit)
 		if err != nil {
-			return nil, "", fmt.Errorf("expanding config path: %w", err)
+			return "", fmt.Errorf("expanding config path: %w", err)
 		}
 
-		return []string{path}, "", nil
+		return expanded, nil
 	}
 
-	userDir, err := paths.ConfigDir()
+	path, err := strata.EditPath(
+		strata.WithAppName(AppName),
+		strata.WithFormats("toml"),
+	)
 	if err != nil {
-		return nil, "", fmt.Errorf("resolving config directory: %w", err)
+		return "", fmt.Errorf("resolving config path: %w", err)
 	}
 
-	userPath := filepath.Join(userDir, "config.toml")
-	candidates := []string{paths.SystemConfigFile()}
+	return path, nil
+}
 
-	legacy := paths.LegacyConfigFile()
-	if _, err = os.Stat(userPath); errors.Is(err, os.ErrNotExist) && legacy != "" {
-		candidates = append(candidates, legacy)
+func Init(opts LoadOptions, overwrite bool) (string, error) {
+	path, err := EditPath(opts)
+	if err != nil {
+		return "", err
 	}
 
-	candidates = append(candidates, userPath)
+	if err = paths.EnsureParentDir(path, 0o700); err != nil {
+		return "", fmt.Errorf("creating config directory: %w", err)
+	}
+
+	initOptions := []strata.Option{strata.WithFileMode(0o600)}
+	if overwrite {
+		initOptions = append(initOptions, strata.WithOverwrite())
+	}
+
+	if err = strata.Init[Config](path, initOptions...); err != nil {
+		return "", fmt.Errorf("initializing configuration %q: %w", path, err)
+	}
+
+	return path, nil
+}
+
+func Set(opts LoadOptions, key string, value any) (string, error) {
+	path, err := EditPath(opts)
+	if err != nil {
+		return "", err
+	}
+
+	if err = strata.Set[Config](path, key, value); err != nil {
+		return "", fmt.Errorf("setting configuration %s in %q: %w", key, path, err)
+	}
+
+	return path, nil
+}
+
+func Unset(opts LoadOptions, key string) (string, error) {
+	path, err := EditPath(opts)
+	if err != nil {
+		return "", err
+	}
+
+	if err = strata.Unset[Config](path, key); err != nil {
+		return "", fmt.Errorf("unsetting configuration %s in %q: %w", key, path, err)
+	}
+
+	return path, nil
+}
+
+func EncodeTOML(cfg Config) ([]byte, error) {
+	data, err := codec.NewTOML().Encode(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encoding config TOML: %w", err)
+	}
+
+	return data, nil
+}
+
+func strataOptions(opts LoadOptions) ([]strata.Option, error) {
+	if opts.NoConfig {
+		options := []strata.Option{
+			strata.WithoutFileDiscovery(),
+			strata.WithEnvPrefix(EnvPrefix),
+			strata.WithStrict(),
+		}
+
+		return appendOverridesContribution(options, opts.Overrides), nil
+	}
+
+	options := []strata.Option{
+		strata.WithFormats("toml"),
+		strata.WithEnvPrefix(EnvPrefix),
+		strata.WithStrict(),
+	}
+
+	explicit := opts.Path
+	if explicit == "" {
+		explicit = os.Getenv("ZGOD_CONFIG")
+	}
+
+	if explicit != "" {
+		expanded, err := paths.ExpandTilde(explicit)
+		if err != nil {
+			return nil, fmt.Errorf("expanding config path: %w", err)
+		}
+
+		options = append(options, strata.WithoutFileDiscovery(), strata.WithPath(expanded))
+
+		return appendOverridesContribution(options, opts.Overrides), nil
+	}
+
+	options = append(options, strata.WithAppName(AppName))
 	if !opts.NoLocalConfig {
-		candidates = append(candidates, ".zgod.toml")
+		options = append(options, strata.WithOptionalPath(".zgod.toml"))
 	}
 
-	files, err := existingConfigFiles(candidates)
-	if err != nil {
-		return nil, "", err
-	}
-
-	createPath := userPath
-	if slices.Contains(files, userPath) || slices.Contains(files, legacy) {
-		createPath = ""
-	}
-
-	return files, createPath, nil
+	return appendOverridesContribution(options, opts.Overrides), nil
 }
 
-func existingConfigFiles(candidates []string) ([]string, error) {
-	var files []string
-
-	for _, path := range candidates {
-		if path == "" {
-			continue
-		}
-
-		_, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("checking config %q: %w", path, err)
-		}
-
-		files = append(files, path)
+func appendOverridesContribution(
+	options []strata.Option,
+	overrides []string,
+) []strata.Option {
+	if len(overrides) == 0 {
+		return options
 	}
 
-	return files, nil
-}
-
-func mergeConfigFile(cfg *Config, path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("reading config %q: %w", path, err)
-	}
-
-	if info.Size() > maxConfigBytes {
-		return fmt.Errorf("%w: config %q exceeds 1 MiB", errInvalidSetting, path)
-	}
-
-	file, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("opening config %q: %w", path, err)
-	}
-	defer func() { _ = file.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
-	if err != nil {
-		return fmt.Errorf("reading config %q: %w", path, err)
-	}
-
-	if len(data) > maxConfigBytes {
-		return fmt.Errorf("%w: config %q exceeds 1 MiB", errInvalidSetting, path)
-	}
-
-	if err = mergeTOML(cfg, string(data)); err != nil {
-		return fmt.Errorf("reading config %q: %w", path, err)
-	}
-
-	return nil
-}
-
-func mergeTOML(cfg *Config, input string) error {
-	metadata, err := toml.Decode(input, cfg)
-	if err != nil {
-		return fmt.Errorf("decoding config TOML: %w", err)
-	}
-
-	if unknown := metadata.Undecoded(); len(unknown) != 0 {
-		return fmt.Errorf("%w: unknown key %s", errInvalidSetting, unknown[0])
-	}
-
-	return nil
-}
-
-func mergeEnvironment(cfg *Config) error {
-	sections := reflect.TypeFor[Config]()
-	for section := range sections.Fields() {
-		name := section.Tag.Get("toml")
-		for field := range section.Type.Fields() {
-			key := field.Tag.Get("toml")
-			envName := "ZGOD_" + strings.ToUpper(name+"_"+key)
-
-			value, set := os.LookupEnv(envName)
-			if !set {
-				continue
-			}
-
-			assignment, err := environmentAssignment(name, key, field.Type, value)
+	return append(options, strata.WithContribution(func(cfg *Config, rec *strata.Recorder) error {
+		for _, assignment := range overrides {
+			key, rawValue, err := splitAssignment(assignment)
 			if err != nil {
-				return fmt.Errorf("%s: %w", envName, err)
+				return err
 			}
 
-			if err = mergeTOML(cfg, assignment); err != nil {
-				return fmt.Errorf("%s: %w", envName, err)
+			if err = codec.NewTOML().Decode([]byte(assignment), cfg); err != nil {
+				return fmt.Errorf("%w: --set %s: %w", errInvalidSetting, key, err)
 			}
+
+			rec.Record(strata.Origin{
+				Key:      key,
+				Source:   strata.SourceFlag,
+				Path:     "--set",
+				Line:     0,
+				RawValue: rawValue,
+				IsSecret: false,
+			})
 		}
+
+		return nil
+	}))
+}
+
+func splitAssignment(assignment string) (string, string, error) {
+	key, value, found := strings.Cut(assignment, "=")
+	key = strings.TrimSpace(key)
+
+	if !found || key == "" || !strings.Contains(key, ".") {
+		return "", "", fmt.Errorf("%w: --set requires key=TOML-value", errInvalidSetting)
+	}
+
+	if slices.Contains(strings.Split(key, "."), "") {
+		return "", "", fmt.Errorf(
+			"%w: --set key %q has an empty segment",
+			errInvalidSetting,
+			key,
+		)
+	}
+
+	return key, strings.TrimSpace(value), nil
+}
+
+func validateOverrideKeyAction(tokens []string) error {
+	if len(tokens) == 0 || tokens[0] != "keys" {
+		return nil
+	}
+
+	if len(tokens) != 3 {
+		return fmt.Errorf(
+			"%w: keybinding override must be keys.<scope>.<action>",
+			errInvalidSetting,
+		)
+	}
+
+	scope, ok := keymap.ParseScope(tokens[1])
+	if !ok {
+		return fmt.Errorf("%w: unknown keybinding scope %q", errInvalidSetting, tokens[1])
+	}
+
+	if _, ok = keymap.LookupAction(scope, tokens[2]); !ok {
+		return fmt.Errorf(
+			"%w: unknown keybinding action %q in scope %q",
+			errInvalidSetting,
+			tokens[2],
+			scope,
+		)
 	}
 
 	return nil
 }
 
-func environmentAssignment(
-	section string,
-	key string,
-	fieldType reflect.Type,
-	value string,
-) (string, error) {
-	if fieldType.Kind() == reflect.Pointer {
-		fieldType = fieldType.Elem()
+func configKeyDeclared(typ reflect.Type, tokens []string) bool {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
 	}
 
-	if fieldType.Kind() == reflect.String {
-		var output bytes.Buffer
-		if err := toml.NewEncoder(&output).
-			Encode(map[string]map[string]string{section: {key: value}}); err != nil {
-			return "", fmt.Errorf("encoding environment setting: %w", err)
+	if len(tokens) == 0 {
+		return true
+	}
+
+	if typ.Kind() == reflect.Struct {
+		field, ok := findConfigField(typ, tokens[0])
+		if !ok {
+			return false
 		}
 
-		return output.String(), nil
+		return configKeyDeclared(field.Type, tokens[1:])
 	}
 
-	if fieldType.Kind() == reflect.Bool {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			return "", fmt.Errorf("expected true or false: %w", err)
-		}
-
-		value = strconv.FormatBool(parsed)
+	if typ.Kind() == reflect.Map {
+		return configKeyDeclared(typ.Elem(), tokens[1:])
 	}
 
-	return section + "." + key + " = " + value, nil
+	return false
 }
 
-func saveConfigFile(path string, cfg Config, replace bool) error {
-	if err := paths.EnsureParentDir(path, 0o700); err != nil {
-		return fmt.Errorf("creating config directory: %w", err)
-	}
+func findConfigField(typ reflect.Type, name string) (reflect.StructField, bool) {
+	for field := range typ.Fields() {
+		if !field.IsExported() {
+			continue
+		}
 
-	file, err := os.CreateTemp(filepath.Dir(path), ".config-*.toml")
-	if err != nil {
-		return fmt.Errorf("creating config temporary file: %w", err)
-	}
+		tag, _, _ := strings.Cut(field.Tag.Get("toml"), ",")
+		if tag == "-" {
+			continue
+		}
 
-	defer func() { _ = os.Remove(file.Name()) }()
+		if tag == "" {
+			tag = field.Name
+		}
 
-	if err = writeConfig(file, cfg, !replace); err != nil {
-		_ = file.Close()
-		return err
-	}
-
-	if err = file.Close(); err != nil {
-		return fmt.Errorf("closing config: %w", err)
-	}
-
-	if replace {
-		err = os.Rename(file.Name(), path)
-	} else {
-		// A hard link publishes a complete file without overwriting a concurrent
-		// first-run writer. The temporary name is removed by the owner above.
-		err = os.Link(file.Name(), path)
-		if errors.Is(err, os.ErrExist) {
-			return nil
+		if tag == name {
+			return field, true
 		}
 	}
 
-	if err != nil {
-		return fmt.Errorf("publishing config %q: %w", path, err)
-	}
-
-	return nil
-}
-
-func writeConfig(file *os.File, cfg Config, commented bool) error {
-	const intro = "# zgod configuration. All fields are optional.\n" +
-		"# Overrides: CLI --set > ZGOD_SECTION_KEY > ./.zgod.toml > this file > system config.\n" +
-		"# Arrays replace lower-priority lists. Boolean values can be true or false.\n" +
-		"# Docs: https://github.com/zigai/zgod#configuration\n\n"
-	if _, err := file.WriteString(intro); err != nil {
-		return fmt.Errorf("writing config comments: %w", err)
-	}
-
-	var encoded bytes.Buffer
-	if err := toml.NewEncoder(&encoded).Encode(cfg); err != nil {
-		return fmt.Errorf("encoding config: %w", err)
-	}
-
-	content := encoded.String()
-	if commented {
-		// Generated defaults document settings without overriding system values on
-		// the next run. Explicit Save calls still persist active assignments.
-		content = "# " + strings.ReplaceAll(content, "\n", "\n# ")
-	}
-
-	if _, err := file.WriteString(content); err != nil {
-		return fmt.Errorf("writing config: %w", err)
-	}
-
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("syncing config: %w", err)
-	}
-
-	return nil
+	return reflect.StructField{}, false
 }

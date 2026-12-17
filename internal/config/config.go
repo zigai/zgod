@@ -5,11 +5,19 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/zigai/strata"
+
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/paths"
 )
 
+const (
+	AppName   = "zgod"
+	EnvPrefix = "ZGOD_"
+)
+
 var (
+	errInvalidSetting           = errors.New("invalid configuration setting")
 	errNoMatchModeEnabled       = errors.New("at least one match mode must be enabled")
 	errInvalidDBPath            = errors.New("invalid db.path")
 	errInvalidDefaultScope      = errors.New("invalid default_scope")
@@ -19,12 +27,13 @@ var (
 	errInvalidMultilinePreview  = errors.New("invalid multiline_preview")
 )
 
+//nolint:recvcheck // SetDefaults and ValidateWith mutate or carry metadata; read-only methods keep value receivers
 type Config struct {
 	DB      DBConfig      `json:"db"      toml:"db"`
 	Filters FilterConfig  `json:"filters" toml:"filters"`
 	Theme   ThemeConfig   `json:"theme"   toml:"theme"`
 	Display DisplayConfig `json:"display" toml:"display"`
-	Keys    KeyConfig     `json:"keys"    toml:"keys"`
+	Keys    KeysConfig    `json:"keys"    toml:"keys"`
 	Suggest SuggestConfig `json:"suggest" toml:"suggest"`
 }
 
@@ -43,70 +52,90 @@ type FilterConfig struct {
 }
 
 func Default() Config {
-	return Config{
-		DB: DBConfig{
-			Path: "",
-		},
-		Filters: FilterConfig{
-			IgnoreSpace:      true,
-			ExitCode:         []int{130},
-			CommandGlob:      []string{},
-			CommandRegex:     []string{},
-			DirectoryGlob:    []string{},
-			DirectoryRegex:   []string{},
-			MaxCommandLength: 0,
-		},
-		Theme:   DefaultTheme(),
-		Display: DefaultDisplay(),
-		Keys:    DefaultKeys(),
-		Suggest: DefaultSuggest(),
+	var cfg Config
+	cfg.SetDefaults()
+
+	return cfg
+}
+
+func (c *Config) SetDefaults() {
+	c.DB = DBConfig{
+		Path: "",
 	}
+	c.Filters = FilterConfig{
+		IgnoreSpace:      true,
+		ExitCode:         []int{130},
+		CommandGlob:      []string{},
+		CommandRegex:     []string{},
+		DirectoryGlob:    []string{},
+		DirectoryRegex:   []string{},
+		MaxCommandLength: 0,
+	}
+	c.Theme = DefaultTheme()
+	c.Display = DefaultDisplay()
+	c.Keys = DefaultKeys()
+	c.Suggest = DefaultSuggest()
 }
 
 func Load() (Config, error) {
-	return LoadWithOptions(LoadOptions{Path: "", NoConfig: false, NoCreate: false, Overrides: nil})
+	return LoadWithOptions(LoadOptions{Path: "", NoConfig: false, Overrides: nil})
 }
 
 func (c Config) Validate() error {
-	err := c.validateDBPath()
-	if err != nil {
+	return c.ValidateWith(nil)
+}
+
+func (c *Config) ValidateWith(meta *strata.Metadata) error {
+	if err := wrapConfigError(meta, "db.path", c.validateDBPath()); err != nil {
 		return err
 	}
 
-	err = c.validateEnabledModes()
-	if err != nil {
+	if err := wrapConfigError(meta, "display", c.validateEnabledModes()); err != nil {
 		return err
 	}
 
-	err = c.validateDefaultScope()
-	if err != nil {
+	if err := wrapConfigError(meta, "display.default_scope", c.validateDefaultScope()); err != nil {
 		return err
 	}
 
-	err = c.validateDefaultMode()
-	if err != nil {
+	if err := wrapConfigError(meta, "display.default_mode", c.validateDefaultMode()); err != nil {
 		return err
 	}
 
-	err = c.validateDefaultFailFilter()
-	if err != nil {
+	if err := wrapConfigError(
+		meta,
+		"display.default_fail_filter",
+		c.validateDefaultFailFilter(),
+	); err != nil {
 		return err
 	}
 
-	if err := c.validateMultilinePreview(); err != nil {
+	if err := wrapConfigError(
+		meta,
+		"display.multiline_preview",
+		c.validateMultilinePreview(),
+	); err != nil {
 		return err
 	}
 
-	return c.validateValues()
+	return c.validateValues(meta)
 }
 
 func (c Config) Save() error {
-	configPath, err := paths.ConfigFile()
+	configPath, err := EditPath(LoadOptions{Path: "", NoConfig: false, Overrides: nil})
 	if err != nil {
 		return fmt.Errorf("resolving config file path: %w", err)
 	}
 
-	return saveConfigFile(configPath, c, true)
+	if err = paths.EnsureParentDir(configPath, 0o700); err != nil {
+		return fmt.Errorf("creating config directory: %w", err)
+	}
+
+	if err = strata.Save[Config](configPath, c, strata.WithFileMode(0o600)); err != nil {
+		return fmt.Errorf("saving configuration: %w", err)
+	}
+
+	return nil
 }
 
 func (c Config) DatabasePath() (string, error) {
@@ -225,4 +254,17 @@ func (c Config) validateMultilinePreview() error {
 			c.Display.MultilinePreview,
 		)
 	}
+}
+
+func wrapConfigError(meta *strata.Metadata, key string, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if meta == nil {
+		return err
+	}
+
+	//nolint:wrapcheck // ConfigError already carries the key and responsible origin
+	return meta.NewConfigError(key, err)
 }

@@ -23,10 +23,7 @@ func registerInitCommand(root *cobra.Command) {
 				return fmt.Errorf("parsing shell %q: %w", args[0], err)
 			}
 
-			cfgOpts := configOptions(cmd)
-			cfgOpts.NoCreate = true
-
-			cfg, err := config.LoadWithOptions(cfgOpts)
+			cfg, err := config.LoadWithOptions(configOptions(cmd))
 			if err != nil {
 				return fmt.Errorf("loading configuration: %w", err)
 			}
