@@ -1,0 +1,327 @@
+package keymap
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+const maxFunctionKey = 20
+
+var (
+	ErrBlankBinding = errors.New("blank key binding")
+	ErrInvalidKey   = errors.New("invalid key")
+)
+
+type KeyStroke string
+
+type Sequence []KeyStroke
+
+func (s Sequence) String() string {
+	if len(s) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+
+	for i, stroke := range s {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+
+		b.WriteString(string(stroke))
+	}
+
+	return b.String()
+}
+
+func ParseSequence(spec string) (Sequence, error) {
+	tokens := strings.Fields(spec)
+	if len(tokens) == 0 {
+		return nil, ErrBlankBinding
+	}
+
+	seq := make(Sequence, 0, len(tokens))
+	for _, token := range tokens {
+		stroke, err := ParseKeyStroke(token)
+		if err != nil {
+			return nil, err
+		}
+
+		seq = append(seq, stroke)
+	}
+
+	return seq, nil
+}
+
+func ParseKeyStroke(token string) (KeyStroke, error) {
+	if token == "" {
+		return "", ErrBlankBinding
+	}
+
+	mods, base, err := splitModifiers(token)
+	if err != nil {
+		return "", err
+	}
+
+	lower := strings.ToLower(base)
+	if alias, ok := keyAliases[lower]; ok {
+		base = alias
+		lower = alias
+	}
+
+	if r, size := utf8.DecodeRuneInString(base); size == len(base) && r != utf8.RuneError {
+		return parseRuneKey(token, mods, r)
+	}
+
+	return parseNamedKey(token, mods, lower)
+}
+
+func FromBubbleTeaKey(msg tea.KeyMsg) (KeyStroke, bool) {
+	if msg.Paste {
+		return "", false
+	}
+
+	if msg.Type == tea.KeySpace {
+		if msg.Alt {
+			return "alt+space", true
+		}
+
+		return "space", true
+	}
+
+	if msg.Type == tea.KeyRunes {
+		if len(msg.Runes) != 1 {
+			return "", false
+		}
+
+		if msg.Alt {
+			return KeyStroke("alt+" + string(msg.Runes)), true
+		}
+
+		return KeyStroke(string(msg.Runes)), true
+	}
+
+	text := msg.String()
+	if text == "" {
+		return "", false
+	}
+
+	return KeyStroke(text), true
+}
+
+func IsPrintableText(msg tea.KeyMsg) bool {
+	return !msg.Alt && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace)
+}
+
+type modifiers uint8
+
+const (
+	modCtrl modifiers = 1 << iota
+	modAlt
+	modShift
+)
+
+var keyAliases = map[string]string{
+	"escape":   "esc",
+	"return":   "enter",
+	"del":      "delete",
+	"bs":       "backspace",
+	"pageup":   "pgup",
+	"pagedown": "pgdown",
+}
+
+func splitModifiers(token string) (modifiers, string, error) {
+	var mods modifiers
+
+	rest := token
+
+	for {
+		idx := strings.IndexByte(rest, '+')
+		if idx <= 0 {
+			break
+		}
+
+		name := rest[:idx]
+
+		var mod modifiers
+
+		switch strings.ToLower(name) {
+		case "ctrl":
+			mod = modCtrl
+		case "alt":
+			mod = modAlt
+		case "shift":
+			mod = modShift
+		default:
+			return 0, "", invalidKeyError(token, "unknown modifier "+strconv.Quote(name))
+		}
+
+		if mods&mod != 0 {
+			return 0, "", invalidKeyError(token, "duplicate modifier "+strconv.Quote(name))
+		}
+
+		mods |= mod
+		rest = rest[idx+1:]
+	}
+
+	if rest == "" {
+		return 0, "", invalidKeyError(token, "missing key")
+	}
+
+	return mods, rest, nil
+}
+
+func parseRuneKey(token string, mods modifiers, r rune) (KeyStroke, error) {
+	if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+		return "", invalidKeyError(token, "unsupported character")
+	}
+
+	switch {
+	case mods&modCtrl != 0:
+		if mods&modShift != 0 {
+			return "", invalidKeyError(token, "ctrl+shift is not supported on letters")
+		}
+
+		name, err := controlRuneName(token, r)
+		if err != nil {
+			return "", err
+		}
+
+		if mods&modAlt != 0 {
+			return KeyStroke("alt+ctrl+" + name), nil
+		}
+
+		return KeyStroke("ctrl+" + name), nil
+	case mods&modShift != 0:
+		if !unicode.IsLetter(r) {
+			return "", invalidKeyError(token, "shift requires a letter or named key")
+		}
+
+		upper := string(unicode.ToUpper(r))
+		if mods&modAlt != 0 {
+			return KeyStroke("alt+" + upper), nil
+		}
+
+		return KeyStroke(upper), nil
+	case mods&modAlt != 0:
+		return KeyStroke("alt+" + string(r)), nil
+	default:
+		return KeyStroke(string(r)), nil
+	}
+}
+
+func controlRuneName(token string, r rune) (string, error) {
+	lower := unicode.ToLower(r)
+
+	switch lower {
+	case 'i':
+		return "", invalidKeyError(token, "use tab instead of ctrl+i")
+	case 'm':
+		return "", invalidKeyError(token, "use enter instead of ctrl+m")
+	case '[':
+		return "", invalidKeyError(token, "use esc instead of ctrl+[")
+	}
+
+	if lower >= 'a' && lower <= 'z' {
+		return string(lower), nil
+	}
+
+	switch lower {
+	case '@', '\\', ']', '^', '_':
+		return string(lower), nil
+	}
+
+	return "", invalidKeyError(token, "unsupported control key")
+}
+
+func parseNamedKey(token string, mods modifiers, name string) (KeyStroke, error) {
+	switch {
+	case name == "space":
+		return namedKeyResult(token, mods, name, modAlt)
+	case name == "tab":
+		return namedKeyResult(token, mods, name, modAlt|modShift)
+	case isSimpleNamedKey(name):
+		return namedKeyResult(token, mods, name, modAlt)
+	case isDirectionalKey(name):
+		return namedKeyResult(token, mods, name, modAlt|modCtrl|modShift)
+	case name == "pgup" || name == "pgdown":
+		return namedKeyResult(token, mods, name, modAlt|modCtrl)
+	case isFunctionKey(name):
+		return namedKeyResult(token, mods, name, modAlt)
+	default:
+		return "", invalidKeyError(token, fmt.Sprintf("unknown key %q", name))
+	}
+}
+
+func namedKeyResult(
+	token string,
+	mods modifiers,
+	name string,
+	allowed modifiers,
+) (KeyStroke, error) {
+	if mods&^allowed != 0 {
+		return "", invalidKeyError(token, "unsupported modifier combination")
+	}
+
+	return KeyStroke(modifierPrefix(mods) + name), nil
+}
+
+func modifierPrefix(mods modifiers) string {
+	var b strings.Builder
+
+	if mods&modAlt != 0 {
+		b.WriteString("alt+")
+	}
+
+	if mods&modCtrl != 0 {
+		b.WriteString("ctrl+")
+	}
+
+	if mods&modShift != 0 {
+		b.WriteString("shift+")
+	}
+
+	return b.String()
+}
+
+func isSimpleNamedKey(name string) bool {
+	switch name {
+	case "enter", "esc", "backspace", "delete", "insert":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDirectionalKey(name string) bool {
+	switch name {
+	case "up", "down", "left", "right", "home", "end":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFunctionKey(name string) bool {
+	digits, ok := strings.CutPrefix(name, "f")
+	if !ok {
+		return false
+	}
+
+	n, err := strconv.Atoi(digits)
+	if err != nil {
+		return false
+	}
+
+	return n >= 1 && n <= maxFunctionKey && strconv.Itoa(n) == digits
+}
+
+func invalidKeyError(token string, reason string) error {
+	return fmt.Errorf("%w %q: %s", ErrInvalidKey, token, reason)
+}
