@@ -294,6 +294,7 @@ func newRootCommand() *cobra.Command {
 	registerImportCommand(root)
 	registerRecordCommand(root)
 	root.InitDefaultCompletionCmd()
+	registerDoctorCommand(root)
 	root.InitDefaultHelpCmd()
 	root.SetUsageTemplate(usageTemplate)
 	root.SetHelpTemplate(helpTemplate)
