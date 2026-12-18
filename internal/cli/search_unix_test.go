@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -166,6 +167,13 @@ func TestSearchInteractivePTYSubprocessHelper(t *testing.T) {
 		os.Stdout,
 		os.Stderr,
 	)
+
+	// macOS revokes the terminal when its session leader exits, so record the final state here.
+	lflag := strconv.FormatUint(terminalLflag(t, os.NewFile(3, "tty")), 10)
+	if err := os.WriteFile(os.Getenv("ZGOD_TEST_LFLAG_PATH"), []byte(lflag), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	os.Exit(code)
 }
 
@@ -285,6 +293,8 @@ func TestSearchInteractivePTYNoOSC11AndRestoresTerminal(t *testing.T) {
 
 			var stderr bytes.Buffer
 
+			lflagPath := filepath.Join(t.TempDir(), "lflag")
+
 			cmd := exec.CommandContext(
 				ctx,
 				os.Args[0],
@@ -295,6 +305,7 @@ func TestSearchInteractivePTYNoOSC11AndRestoresTerminal(t *testing.T) {
 				os.Environ(),
 				"ZGOD_TEST_SEARCH_PTY_HELPER=1",
 				"ZGOD_TEST_DB_PATH="+dbPath,
+				"ZGOD_TEST_LFLAG_PATH="+lflagPath,
 			)
 			cmd.Stdin = slaveA
 			cmd.Stdout = slaveA
@@ -369,10 +380,17 @@ func TestSearchInteractivePTYNoOSC11AndRestoresTerminal(t *testing.T) {
 				"search did not restore the cursor",
 			)
 
-			if lflag := terminalLflag(
-				t,
-				slaveB,
-			); lflag&(unix.ICANON|unix.ECHO) != unix.ICANON|unix.ECHO {
+			recorded, err := os.ReadFile(lflagPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			lflag, err := strconv.ParseUint(string(recorded), 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if lflag&(unix.ICANON|unix.ECHO) != unix.ICANON|unix.ECHO {
 				t.Fatalf("restored Lflag = %#x, want ICANON and ECHO set", lflag)
 			}
 
