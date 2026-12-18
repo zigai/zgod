@@ -6,9 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func doctorTestBinaryName() string {
+	if runtime.GOOS == "windows" {
+		return "zgod.exe"
+	}
+
+	return "zgod"
+}
 
 func setupDoctorTest(t *testing.T) (string, string) {
 	t.Helper()
@@ -19,7 +28,12 @@ func setupDoctorTest(t *testing.T) (string, string) {
 	t.Setenv("SHELL", "")
 
 	binDir := filepath.Join(base, "bin")
-	writeDoctorFixture(t, filepath.Join(binDir, "zgod"), "#!/bin/sh\nexit 0\n", 0o755)
+	writeDoctorFixture(
+		t,
+		filepath.Join(binDir, doctorTestBinaryName()),
+		"#!/bin/sh\nexit 0\n",
+		0o755,
+	)
 	t.Setenv("PATH", binDir)
 
 	return base, cwd
@@ -211,7 +225,9 @@ func TestDoctorUnknownConfigKey(t *testing.T) {
 	}
 
 	_, textOut, _ := runDoctorCommand(t, nil, "")
-	if !strings.Contains(textOut, `"unknown_key" at ~/config/zgod/config.toml:1`) {
+
+	wantDetail := `"unknown_key" at ` + filepath.FromSlash("~/config/zgod/config.toml") + ":1"
+	if !strings.Contains(textOut, wantDetail) {
 		t.Fatalf("text detail not abbreviated/present: %q", textOut)
 	}
 }
@@ -251,8 +267,8 @@ func TestDoctorDuplicateInstallPaths(t *testing.T) {
 
 	dirOne := t.TempDir()
 	dirTwo := t.TempDir()
-	pathOne := filepath.Join(dirOne, "zgod")
-	pathTwo := filepath.Join(dirTwo, "zgod")
+	pathOne := filepath.Join(dirOne, doctorTestBinaryName())
+	pathTwo := filepath.Join(dirTwo, doctorTestBinaryName())
 
 	writeDoctorFixture(t, pathOne, "#!/bin/sh\nexit 0\n", 0o755)
 	writeDoctorFixture(t, pathTwo, "#!/bin/sh\nexit 0\n", 0o755)
@@ -279,7 +295,7 @@ func TestDoctorDuplicateInstallPaths(t *testing.T) {
 	}
 
 	linkDir := t.TempDir()
-	if err := os.Symlink(pathOne, filepath.Join(linkDir, "zgod")); err != nil {
+	if err := os.Symlink(pathOne, filepath.Join(linkDir, doctorTestBinaryName())); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
 
@@ -441,6 +457,14 @@ func TestDoctorFixPermissionsAndQuarantine(t *testing.T) {
 	configPath := filepath.Join(base, "config", "zgod", "config.toml")
 	writeDoctorFixture(t, configPath, "# valid\n", 0o644)
 
+	before, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatalf("stat config before fix: %v", err)
+	}
+
+	// Windows has no group or other permission bits to loosen or repair.
+	checksPermissions := runtime.GOOS != "windows"
+
 	quarantinePath := filepath.Join(base, "data", "zgod", "history.db.corrupt-123")
 	writeDoctorFixture(t, quarantinePath, "corrupt", 0o600)
 
@@ -458,7 +482,7 @@ func TestDoctorFixPermissionsAndQuarantine(t *testing.T) {
 		t.Fatalf("stat config: %v", err)
 	}
 
-	if info.Mode().Perm() != 0o644 {
+	if info.Mode().Perm() != before.Mode().Perm() {
 		t.Fatalf("config permissions changed before confirmation: %04o", info.Mode().Perm())
 	}
 
@@ -481,26 +505,32 @@ func TestDoctorFixPermissionsAndQuarantine(t *testing.T) {
 		actionIDs[action.ID] = true
 	}
 
-	if !actionIDs["config.permissions"] || !actionIDs["database.quarantine"] {
-		t.Fatalf("fixes=%+v, want config.permissions and database.quarantine", *report.Fixes)
-	}
-
-	info, err = os.Stat(configPath)
-	if err != nil {
-		t.Fatalf("stat config after fix: %v", err)
-	}
-
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("config permissions=%04o, want 0600", info.Mode().Perm())
+	if !actionIDs["database.quarantine"] || actionIDs["config.permissions"] != checksPermissions {
+		t.Fatalf(
+			"fixes=%+v, want database.quarantine and config.permissions=%t",
+			*report.Fixes,
+			checksPermissions,
+		)
 	}
 
 	if _, err = os.Stat(quarantinePath); !os.IsNotExist(err) {
 		t.Fatalf("quarantine file still exists: %v", err)
 	}
 
-	permissions := requireDoctorCheck(t, report, "config.permissions")
-	if permissions.Status != doctorStatusOK || !strings.Contains(permissions.Message, "0600") {
-		t.Fatalf("final config.permissions=%+v", permissions)
+	if checksPermissions {
+		info, err = os.Stat(configPath)
+		if err != nil {
+			t.Fatalf("stat config after fix: %v", err)
+		}
+
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("config permissions=%04o, want 0600", info.Mode().Perm())
+		}
+
+		permissions := requireDoctorCheck(t, report, "config.permissions")
+		if permissions.Status != doctorStatusOK || !strings.Contains(permissions.Message, "0600") {
+			t.Fatalf("final config.permissions=%+v", permissions)
+		}
 	}
 
 	if hasDoctorCheck(report, "database.quarantine") {
