@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
@@ -56,6 +58,12 @@ type suggestRequest struct {
 	index       int
 }
 
+type suggestReadResult struct {
+	request    suggestRequest
+	hasRequest bool
+	err        error
+}
+
 func runSuggestServer(cmd *cobra.Command) error {
 	cfg, dbPath, err := loadSuggestConfig(cmd)
 	if err != nil {
@@ -86,51 +94,139 @@ func (s *suggestServer) serve(
 	reader := bufio.NewReader(input)
 	writer := bufio.NewWriter(output)
 
-	var (
-		payload []byte
-		reply   []byte
-	)
+	sigIntCh := make(chan os.Signal, 1)
+	sigTermCh := make(chan os.Signal, 1)
+
+	signal.Notify(sigIntCh, syscall.SIGINT)
+	signal.Notify(sigTermCh, syscall.SIGTERM)
+
+	defer signal.Stop(sigIntCh)
+	defer signal.Stop(sigTermCh)
+
+	requests := make(chan suggestReadResult)
+	done := make(chan struct{})
+
+	defer func() {
+		close(done)
+
+		if closer, ok := input.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}()
+
+	go readSuggestRequests(reader, requests, done)
+
+	var reply []byte
 
 	for {
-		request, ok, err := readSuggestRequest(reader, &payload)
-		if err != nil || !ok {
+		if stopped, err := s.signalStop(sigIntCh, sigTermCh); stopped {
 			return err
 		}
 
-		suggestion, err := s.suggest(ctx, request)
-		if !keepDatabaseOpenBetweenRequests {
+		select {
+		case <-sigIntCh:
 			s.closeDatabase()
-		}
+			return exitError{code: exitInterrupted}
+		case <-sigTermCh:
+			s.closeDatabase()
+			return nil
+		case read := <-requests:
+			if read.err != nil || !read.hasRequest {
+				return read.err
+			}
 
-		if err != nil {
-			// A failed lookup answers with no suggestion so the shell keeps its server.
-			if _, writeErr := fmt.Fprintf(
+			if err := s.answerSuggestRequest(
+				ctx,
+				read.request,
+				writer,
 				diagnostics,
-				"zgod suggest --serve: %v\n",
-				err,
-			); writeErr != nil {
-				return fmt.Errorf("writing diagnostics: %w", writeErr)
+				&reply,
+			); err != nil {
+				return err
 			}
 		}
+	}
+}
 
-		reply = append(reply[:0], "R "...)
-		reply = append(reply, request.seq...)
+func readSuggestRequests(
+	reader *bufio.Reader,
+	requests chan<- suggestReadResult,
+	done <-chan struct{},
+) {
+	var payload []byte
 
-		if suggestion != "" {
-			reply = append(reply, ' ')
-			reply = append(reply, suggestion...)
+	for {
+		request, ok, err := readSuggestRequest(reader, &payload)
+		select {
+		case requests <- suggestReadResult{request: request, hasRequest: ok, err: err}:
+		case <-done:
+			return
 		}
 
-		reply = append(reply, '\n')
-
-		if _, err = writer.Write(reply); err != nil {
-			return fmt.Errorf("writing suggestion: %w", err)
-		}
-
-		if err = writer.Flush(); err != nil {
-			return fmt.Errorf("writing suggestion: %w", err)
+		if err != nil || !ok {
+			return
 		}
 	}
+}
+
+func (s *suggestServer) signalStop(
+	sigIntCh <-chan os.Signal,
+	sigTermCh <-chan os.Signal,
+) (bool, error) {
+	select {
+	case <-sigIntCh:
+		s.closeDatabase()
+		return true, exitError{code: exitInterrupted}
+	case <-sigTermCh:
+		s.closeDatabase()
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (s *suggestServer) answerSuggestRequest(
+	ctx context.Context,
+	request suggestRequest,
+	writer *bufio.Writer,
+	diagnostics io.Writer,
+	reply *[]byte,
+) error {
+	suggestion, err := s.suggest(ctx, request)
+	if !keepDatabaseOpenBetweenRequests {
+		s.closeDatabase()
+	}
+
+	if err != nil {
+		// A failed lookup answers with no suggestion so the shell keeps its server.
+		if _, writeErr := fmt.Fprintf(
+			diagnostics,
+			"zgod suggest --serve: %v\n",
+			err,
+		); writeErr != nil {
+			return fmt.Errorf("writing diagnostics: %w", writeErr)
+		}
+	}
+
+	*reply = append((*reply)[:0], "R "...)
+	*reply = append(*reply, request.seq...)
+
+	if suggestion != "" {
+		*reply = append(*reply, ' ')
+		*reply = append(*reply, suggestion...)
+	}
+
+	*reply = append(*reply, '\n')
+
+	if _, err = writer.Write(*reply); err != nil {
+		return fmt.Errorf("writing suggestion: %w", err)
+	}
+
+	if err = writer.Flush(); err != nil {
+		return fmt.Errorf("writing suggestion: %w", err)
+	}
+
+	return nil
 }
 
 func readSuggestRequest(reader *bufio.Reader, payload *[]byte) (suggestRequest, bool, error) {

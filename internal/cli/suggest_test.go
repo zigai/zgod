@@ -11,8 +11,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/paths"
@@ -1084,5 +1088,190 @@ func BenchmarkSuggestOneShot(b *testing.B) {
 		if code := execute(args, strings.NewReader(""), io.Discard, io.Discard); code != 0 {
 			b.Fatalf("exit = %d", code)
 		}
+	}
+}
+
+func signalSuggestTestProcess(t *testing.T, sig os.Signal) {
+	t.Helper()
+
+	process, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type blockingSuggestWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	buffer  bytes.Buffer
+}
+
+func newBlockingSuggestWriter() *blockingSuggestWriter {
+	return &blockingSuggestWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *blockingSuggestWriter) Write(data []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.buffer.Write(data)
+}
+
+func (w *blockingSuggestWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.buffer.String()
+}
+
+func TestSuggestServeSIGTERMFlushesInFlightReply(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals need a Unix terminal process")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	insertSuggestTestHistory(
+		t,
+		dbPath,
+		db.HistoryEntry{TimestampMS: 1, Command: "ls -la", Directory: "/"},
+	)
+
+	requests, requestWriter := io.Pipe()
+	output := newBlockingSuggestWriter()
+
+	var diagnostics bytes.Buffer
+
+	done := make(chan int, 1)
+	go func() {
+		done <- execute(
+			append([]string{"suggest", "--serve", "--skip-exact"}, suggestServeDBArgs(dbPath)...),
+			requests,
+			output,
+			&diagnostics,
+		)
+	}()
+
+	t.Cleanup(func() {
+		_ = requestWriter.Close()
+		_ = requests.CloseWithError(io.ErrClosedPipe)
+	})
+
+	if _, err := io.WriteString(requestWriter, "S 1 1 2 0 0 0\n/ls"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-output.started:
+	case code := <-done:
+		t.Fatalf(
+			"serve exited before flushing reply: code=%d stderr=%q",
+			code,
+			diagnostics.String(),
+		)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for in-flight reply")
+	}
+
+	signalSuggestTestProcess(t, syscall.SIGTERM)
+	close(output.release)
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("SIGTERM exit = %d, want 0 (stderr=%q)", code, diagnostics.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SIGTERM shutdown")
+	}
+
+	if got := output.String(); got != "R 1 ls -la\n" {
+		t.Fatalf("reply = %q, want %q", got, "R 1 ls -la\n")
+	}
+
+	if diagnostics.Len() != 0 {
+		t.Fatalf("diagnostics = %q, want empty", diagnostics.String())
+	}
+}
+
+func TestSuggestServeSIGINTExitsInterrupted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals need a Unix terminal process")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "history.db")
+	insertSuggestTestHistory(
+		t,
+		dbPath,
+		db.HistoryEntry{TimestampMS: 1, Command: "ls -la", Directory: "/"},
+	)
+
+	requests, requestWriter := io.Pipe()
+	replyReader, replyWriter := io.Pipe()
+
+	var diagnostics bytes.Buffer
+
+	done := make(chan int, 1)
+
+	go func() {
+		code := execute(
+			append([]string{"suggest", "--serve", "--skip-exact"}, suggestServeDBArgs(dbPath)...),
+			requests,
+			replyWriter,
+			&diagnostics,
+		)
+		_ = replyWriter.Close()
+
+		done <- code
+	}()
+
+	t.Cleanup(func() {
+		_ = requestWriter.Close()
+		_ = requests.CloseWithError(io.ErrClosedPipe)
+		_ = replyReader.Close()
+	})
+
+	if _, err := io.WriteString(requestWriter, "S 1 1 2 0 0 0\n/ls"); err != nil {
+		t.Fatal(err)
+	}
+
+	reply, err := bufio.NewReader(replyReader).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if reply != "R 1 ls -la\n" {
+		t.Fatalf("reply = %q, want %q", reply, "R 1 ls -la\n")
+	}
+
+	signalSuggestTestProcess(t, syscall.SIGINT)
+
+	select {
+	case code := <-done:
+		if code != exitInterrupted {
+			t.Fatalf(
+				"SIGINT exit = %d, want %d (stderr=%q)",
+				code,
+				exitInterrupted,
+				diagnostics.String(),
+			)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SIGINT exit")
+	}
+
+	if diagnostics.Len() != 0 {
+		t.Fatalf("diagnostics = %q, want empty", diagnostics.String())
 	}
 }
