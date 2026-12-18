@@ -119,12 +119,12 @@ func IsPrintableText(msg tea.KeyMsg) bool {
 	return !msg.Alt && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace)
 }
 
-type modifiers uint8
+type modifier uint8
 
 const (
-	modCtrl modifiers = 1 << iota
-	modAlt
-	modShift
+	modifierCtrl modifier = 1 << iota
+	modifierAlt
+	modifierShift
 )
 
 var keyAliases = map[string]string{
@@ -136,8 +136,8 @@ var keyAliases = map[string]string{
 	"pagedown": "pgdown",
 }
 
-func splitModifiers(token string) (modifiers, string, error) {
-	var mods modifiers
+func splitModifiers(token string) (modifier, string, error) {
+	var mods modifier
 
 	rest := token
 
@@ -149,15 +149,15 @@ func splitModifiers(token string) (modifiers, string, error) {
 
 		name := rest[:idx]
 
-		var mod modifiers
+		var mod modifier
 
 		switch strings.ToLower(name) {
 		case "ctrl":
-			mod = modCtrl
+			mod = modifierCtrl
 		case "alt":
-			mod = modAlt
+			mod = modifierAlt
 		case "shift":
-			mod = modShift
+			mod = modifierShift
 		default:
 			return 0, "", invalidKeyError(token, "unknown modifier "+strconv.Quote(name))
 		}
@@ -177,14 +177,14 @@ func splitModifiers(token string) (modifiers, string, error) {
 	return mods, rest, nil
 }
 
-func parseRuneKey(token string, mods modifiers, r rune) (KeyStroke, error) {
+func parseRuneKey(token string, mods modifier, r rune) (KeyStroke, error) {
 	if !unicode.IsPrint(r) || unicode.IsSpace(r) {
 		return "", invalidKeyError(token, "unsupported character")
 	}
 
 	switch {
-	case mods&modCtrl != 0:
-		if mods&modShift != 0 {
+	case mods&modifierCtrl != 0:
+		if mods&modifierShift != 0 {
 			return "", invalidKeyError(token, "ctrl+shift is not supported on letters")
 		}
 
@@ -193,23 +193,23 @@ func parseRuneKey(token string, mods modifiers, r rune) (KeyStroke, error) {
 			return "", err
 		}
 
-		if mods&modAlt != 0 {
+		if mods&modifierAlt != 0 {
 			return KeyStroke("alt+ctrl+" + name), nil
 		}
 
 		return KeyStroke("ctrl+" + name), nil
-	case mods&modShift != 0:
+	case mods&modifierShift != 0:
 		if !unicode.IsLetter(r) {
 			return "", invalidKeyError(token, "shift requires a letter or named key")
 		}
 
 		upper := string(unicode.ToUpper(r))
-		if mods&modAlt != 0 {
+		if mods&modifierAlt != 0 {
 			return KeyStroke("alt+" + upper), nil
 		}
 
 		return KeyStroke(upper), nil
-	case mods&modAlt != 0:
+	case mods&modifierAlt != 0:
 		return KeyStroke("alt+" + string(r)), nil
 	default:
 		return KeyStroke(string(r)), nil
@@ -240,20 +240,20 @@ func controlRuneName(token string, r rune) (string, error) {
 	return "", invalidKeyError(token, "unsupported control key")
 }
 
-func parseNamedKey(token string, mods modifiers, name string) (KeyStroke, error) {
+func parseNamedKey(token string, mods modifier, name string) (KeyStroke, error) {
 	switch {
 	case name == "space":
-		return namedKeyResult(token, mods, name, modAlt)
+		return namedKeyResult(token, mods, name, modifierAlt)
 	case name == "tab":
-		return namedKeyResult(token, mods, name, modAlt|modShift)
+		return namedKeyResult(token, mods, name, modifierAlt|modifierShift)
 	case isSimpleNamedKey(name):
-		return namedKeyResult(token, mods, name, modAlt)
+		return namedKeyResult(token, mods, name, modifierAlt)
 	case isDirectionalKey(name):
-		return namedKeyResult(token, mods, name, modAlt|modCtrl|modShift)
+		return namedKeyResult(token, mods, name, modifierAlt|modifierCtrl|modifierShift)
 	case name == "pgup" || name == "pgdown":
-		return namedKeyResult(token, mods, name, modAlt|modCtrl)
+		return namedKeyResult(token, mods, name, modifierAlt|modifierCtrl)
 	case isFunctionKey(name):
-		return namedKeyResult(token, mods, name, modAlt)
+		return namedKeyResult(token, mods, name, modifierAlt)
 	default:
 		return "", invalidKeyError(token, fmt.Sprintf("unknown key %q", name))
 	}
@@ -261,9 +261,9 @@ func parseNamedKey(token string, mods modifiers, name string) (KeyStroke, error)
 
 func namedKeyResult(
 	token string,
-	mods modifiers,
+	mods modifier,
 	name string,
-	allowed modifiers,
+	allowed modifier,
 ) (KeyStroke, error) {
 	if mods&^allowed != 0 {
 		return "", invalidKeyError(token, "unsupported modifier combination")
@@ -272,18 +272,18 @@ func namedKeyResult(
 	return KeyStroke(modifierPrefix(mods) + name), nil
 }
 
-func modifierPrefix(mods modifiers) string {
+func modifierPrefix(mods modifier) string {
 	var b strings.Builder
 
-	if mods&modAlt != 0 {
+	if mods&modifierAlt != 0 {
 		b.WriteString("alt+")
 	}
 
-	if mods&modCtrl != 0 {
+	if mods&modifierCtrl != 0 {
 		b.WriteString("ctrl+")
 	}
 
-	if mods&modShift != 0 {
+	if mods&modifierShift != 0 {
 		b.WriteString("shift+")
 	}
 

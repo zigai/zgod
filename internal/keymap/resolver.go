@@ -59,7 +59,7 @@ func (r *Resolver) Step(scopes []Scope, msg tea.KeyMsg) ResolveResult {
 	copy(candidate, r.pending)
 	candidate[len(r.pending)] = stroke
 
-	status, action := r.lookup(scopes, candidate)
+	status, action := r.match(scopes, candidate)
 	if status == MatchExact {
 		r.clearPending()
 
@@ -94,7 +94,7 @@ func (r *Resolver) stepFresh(
 	msg tea.KeyMsg,
 	flushed []tea.KeyMsg,
 ) ResolveResult {
-	status, action := r.lookup(scopes, Sequence{stroke})
+	status, action := r.match(scopes, Sequence{stroke})
 	if status == MatchExact {
 		return ResolveResult{Status: MatchExact, Action: action, Flushed: flushed}
 	}
@@ -124,7 +124,7 @@ func (r *Resolver) clearPending() {
 	r.pendingMsgs = nil
 }
 
-func (r *Resolver) lookup(scopes []Scope, seq Sequence) (MatchStatus, Action) {
+func (r *Resolver) match(scopes []Scope, seq Sequence) (MatchStatus, Action) {
 	for _, scope := range scopes {
 		root, ok := r.km.tries[scope]
 		if !ok || root == nil {
