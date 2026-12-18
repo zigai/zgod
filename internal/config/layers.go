@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -28,12 +30,12 @@ func LoadWithMetadata(opts LoadOptions) (Config, *strata.Metadata, error) {
 		return cfg, nil, err
 	}
 
-	options, err := strataOptions(opts)
+	strataOpts, err := strataOptions(opts)
 	if err != nil {
 		return cfg, nil, err
 	}
 
-	loaded, meta, err := strata.LoadWithMetadata[Config](options...)
+	loaded, meta, err := strata.LoadWithMetadata[Config](strataOpts...)
 	if err != nil {
 		return cfg, nil, err
 	}
@@ -98,26 +100,74 @@ func EditPath(opts LoadOptions) (string, error) {
 	return path, nil
 }
 
-func Init(opts LoadOptions, overwrite bool) (string, error) {
-	path, err := EditPath(opts)
+type InitOptions struct {
+	Load      LoadOptions
+	Overwrite bool
+}
+
+func Init(opts InitOptions) (string, error) {
+	path, err := EditPath(opts.Load)
 	if err != nil {
 		return "", err
+	}
+
+	if !opts.Overwrite {
+		_, statErr := os.Stat(path)
+		switch {
+		case statErr == nil:
+			return "", fmt.Errorf("%w: %s: %w", strata.ErrFileExists, path, os.ErrExist)
+		case !errors.Is(statErr, os.ErrNotExist):
+			return "", fmt.Errorf("stating configuration %q: %w", path, statErr)
+		}
 	}
 
 	if err = paths.EnsureParentDir(path, 0o700); err != nil {
 		return "", fmt.Errorf("creating config directory: %w", err)
 	}
 
-	initOptions := []strata.Option{strata.WithFileMode(0o600)}
-	if overwrite {
-		initOptions = append(initOptions, strata.WithOverwrite())
-	}
-
-	if err = strata.Init[Config](path, initOptions...); err != nil {
+	if err = writeConfigFile(path, []byte(DefaultTemplate())); err != nil {
 		return "", fmt.Errorf("initializing configuration %q: %w", path, err)
 	}
 
 	return path, nil
+}
+
+func writeConfigFile(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".zgod-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temporary config file: %w", err)
+	}
+
+	tempPath := file.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+
+	if err = file.Chmod(0o600); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("setting temporary config permissions: %w", err)
+	}
+
+	if _, err = file.Write(data); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("writing temporary config: %w", err)
+	}
+
+	if err = file.Sync(); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("syncing temporary config: %w", err)
+	}
+
+	if err = file.Close(); err != nil {
+		return fmt.Errorf("closing temporary config: %w", err)
+	}
+
+	if err = os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("replacing config file: %w", err)
+	}
+
+	return nil
 }
 
 func Set(opts LoadOptions, key string, value any) (string, error) {
@@ -157,16 +207,16 @@ func EncodeTOML(cfg Config) ([]byte, error) {
 
 func strataOptions(opts LoadOptions) ([]strata.Option, error) {
 	if opts.NoConfig {
-		options := []strata.Option{
+		strataOpts := []strata.Option{
 			strata.WithoutFileDiscovery(),
 			strata.WithEnvPrefix(EnvPrefix),
 			strata.WithStrict(),
 		}
 
-		return appendOverridesContribution(options, opts.Overrides), nil
+		return appendOverridesContribution(strataOpts, opts.Overrides), nil
 	}
 
-	options := []strata.Option{
+	strataOpts := []strata.Option{
 		strata.WithFormats("toml"),
 		strata.WithEnvPrefix(EnvPrefix),
 		strata.WithStrict(),
@@ -183,50 +233,53 @@ func strataOptions(opts LoadOptions) ([]strata.Option, error) {
 			return nil, fmt.Errorf("expanding config path: %w", err)
 		}
 
-		options = append(options, strata.WithoutFileDiscovery(), strata.WithPath(expanded))
+		strataOpts = append(strataOpts, strata.WithoutFileDiscovery(), strata.WithPath(expanded))
 
-		return appendOverridesContribution(options, opts.Overrides), nil
+		return appendOverridesContribution(strataOpts, opts.Overrides), nil
 	}
 
-	options = append(options, strata.WithAppName(AppName))
+	strataOpts = append(strataOpts, strata.WithAppName(AppName))
 	if !opts.NoLocalConfig {
-		options = append(options, strata.WithOptionalPath(".zgod.toml"))
+		strataOpts = append(strataOpts, strata.WithOptionalPath(".zgod.toml"))
 	}
 
-	return appendOverridesContribution(options, opts.Overrides), nil
+	return appendOverridesContribution(strataOpts, opts.Overrides), nil
 }
 
 func appendOverridesContribution(
-	options []strata.Option,
+	strataOpts []strata.Option,
 	overrides []string,
 ) []strata.Option {
 	if len(overrides) == 0 {
-		return options
+		return strataOpts
 	}
 
-	return append(options, strata.WithContribution(func(cfg *Config, rec *strata.Recorder) error {
-		for _, assignment := range overrides {
-			key, rawValue, err := splitAssignment(assignment)
-			if err != nil {
-				return err
+	return append(
+		strataOpts,
+		strata.WithContribution(func(cfg *Config, rec *strata.Recorder) error {
+			for _, assignment := range overrides {
+				key, rawValue, err := splitAssignment(assignment)
+				if err != nil {
+					return err
+				}
+
+				if err = codec.NewTOML().Decode([]byte(assignment), cfg); err != nil {
+					return fmt.Errorf("%w: --set %s: %w", errInvalidSetting, key, err)
+				}
+
+				rec.Record(strata.Origin{
+					Key:      key,
+					Source:   strata.SourceFlag,
+					Path:     "--set",
+					Line:     0,
+					RawValue: rawValue,
+					IsSecret: false,
+				})
 			}
 
-			if err = codec.NewTOML().Decode([]byte(assignment), cfg); err != nil {
-				return fmt.Errorf("%w: --set %s: %w", errInvalidSetting, key, err)
-			}
-
-			rec.Record(strata.Origin{
-				Key:      key,
-				Source:   strata.SourceFlag,
-				Path:     "--set",
-				Line:     0,
-				RawValue: rawValue,
-				IsSecret: false,
-			})
-		}
-
-		return nil
-	}))
+			return nil
+		}),
+	)
 }
 
 func splitAssignment(assignment string) (string, string, error) {

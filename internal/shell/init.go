@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,7 +64,11 @@ func InitScript(s Shell, opts InitOptions) (string, error) {
 	return buf.String(), nil
 }
 
-func Install(s Shell, zgodConfigPath string) error {
+func Install(w io.Writer, s Shell, zgodConfigPath string) error {
+	if w == nil {
+		w = os.Stderr
+	}
+
 	resolvedZgodConfigPath, err := resolveInstallConfigPath(zgodConfigPath)
 	if err != nil {
 		return err
@@ -102,8 +107,8 @@ func Install(s Shell, zgodConfigPath string) error {
 	}
 
 	if updated {
-		fmt.Fprintf(os.Stderr, "Updated zgod in %s\n", profilePath)
-		printRestartHint(s, profilePath)
+		_, _ = fmt.Fprintf(w, "Updated zgod in %s\n", profilePath)
+		printRestartHint(w, s, profilePath)
 
 		return nil
 	}
@@ -112,8 +117,8 @@ func Install(s Shell, zgodConfigPath string) error {
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "Added zgod to %s\n", profilePath)
-	printRestartHint(s, profilePath)
+	_, _ = fmt.Fprintf(w, "Added zgod to %s\n", profilePath)
+	printRestartHint(w, s, profilePath)
 
 	return nil
 }
@@ -553,10 +558,10 @@ func isShellSetupLine(line string, s Shell) bool {
 	return false
 }
 
-func printRestartHint(s Shell, configPath string) {
+func printRestartHint(w io.Writer, s Shell, configPath string) {
 	if s == ShellPowerShell || s == ShellPwsh {
-		fmt.Fprintln(os.Stderr, "Restart PowerShell or run: . $PROFILE")
+		_, _ = fmt.Fprintln(w, "Restart PowerShell or run: . $PROFILE")
 	} else {
-		fmt.Fprintln(os.Stderr, "Restart your shell or run: source "+configPath)
+		_, _ = fmt.Fprintln(w, "Restart your shell or run: source "+configPath)
 	}
 }

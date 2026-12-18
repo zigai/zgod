@@ -28,10 +28,6 @@ func validateCommand(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: --config and --no-config cannot be combined", errUsage)
 	}
 
-	if flagBool(cmd, "no-color") && flagBool(cmd, "color") {
-		return fmt.Errorf("%w: --color and --no-color cannot be combined", errUsage)
-	}
-
 	overrides, _ := cmd.Flags().GetStringArray("set")
 	if err := config.ValidateOverrides(overrides); err != nil {
 		return fmt.Errorf("%w: %w", errUsage, err)
@@ -71,6 +67,13 @@ func validateConfigCommand(cmd *cobra.Command, overrides []string) error {
 				errUsage,
 			)
 		}
+
+		if flagBool(cmd, "no-truncate") && !flagBool(cmd, "history") {
+			return fmt.Errorf(
+				"%w: --no-truncate requires --history",
+				errUsage,
+			)
+		}
 	case "edit":
 		if flagBool(cmd, "no-config") || len(overrides) != 0 {
 			return fmt.Errorf(
@@ -79,9 +82,9 @@ func validateConfigCommand(cmd *cobra.Command, overrides []string) error {
 			)
 		}
 
-		if !inputIsTerminal(cmd) {
+		if !inputIsTerminal(cmd) || !outputIsTerminal(cmd) {
 			return fmt.Errorf(
-				"%w: config edit needs interactive stdin; use 'zgod config show' to inspect configuration",
+				"%w: config edit needs interactive stdin and stdout; use 'zgod config show' to inspect configuration",
 				errUsage,
 			)
 		}
@@ -123,8 +126,10 @@ func validateConfigKeys(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: --bound and --unbound cannot be combined", errUsage)
 	}
 
-	if flagBool(cmd, "json") && flagBool(cmd, "toml") {
-		return fmt.Errorf("%w: --json and --toml cannot be combined", errUsage)
+	switch flagString(cmd, "format") {
+	case "table", "json", "toml":
+	default:
+		return fmt.Errorf("%w: --format must be one of table, json, toml", errUsage)
 	}
 
 	return nil
@@ -197,7 +202,7 @@ func validateRecord(cmd *cobra.Command) error {
 	}
 
 	if _, _, err := parseRecordTimingMS(cmd, 0); err != nil {
-		return fmt.Errorf("%w: %w", errUsage, err)
+		return err
 	}
 
 	code, _ := cmd.Flags().GetInt("exit-code")
@@ -213,6 +218,38 @@ func validateRecord(cmd *cobra.Command) error {
 			errUsage,
 			minimumExitCode,
 		)
+	}
+
+	return nil
+}
+
+func exactArgs(names ...string) cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		if len(args) < len(names) {
+			return fmt.Errorf("%w: missing required argument %s", errUsage, names[len(args)])
+		}
+
+		if len(args) > len(names) {
+			return fmt.Errorf("%w: unexpected argument %q", errUsage, args[len(names)])
+		}
+
+		return nil
+	}
+}
+
+func noArgs() cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		if len(args) > 0 {
+			return fmt.Errorf("%w: unexpected argument %q", errUsage, args[0])
+		}
+
+		return nil
+	}
+}
+
+func validShellArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.OnlyValidArgs(cmd, args); err != nil {
+		return fmt.Errorf("%w; valid shells: %s", err, strings.Join(cmd.ValidArgs, ", "))
 	}
 
 	return nil

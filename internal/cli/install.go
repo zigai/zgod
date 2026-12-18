@@ -10,13 +10,12 @@ import (
 
 func registerInstallCommand(root *cobra.Command) {
 	installCmd := &cobra.Command{
-		Use:     "install <shell>",
-		GroupID: "management",
-		Args:    cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
-		Short:   "Install zgod shell integration",
-		Long: "Install zgod shell integration by adding the setup to your shell config file. " +
-			"Supported shells: bash, zsh, fish, powershell.",
-		ValidArgs:    []string{"zsh", "bash", "fish", "powershell", "pwsh"},
+		Use:   "install <shell>",
+		Args:  cobra.MatchAll(exactArgs("<shell>"), validShellArgs),
+		Short: "Install zgod shell integration",
+		Long: "Install zgod shell integration in your shell configuration.\n" +
+			"Supported shells: bash, zsh, fish, powershell, pwsh.",
+		ValidArgs:    []string{"bash", "zsh", "fish", "powershell", "pwsh"},
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := shell.Parse(args[0])
@@ -24,7 +23,7 @@ func registerInstallCommand(root *cobra.Command) {
 				return fmt.Errorf("parsing shell %q: %w", args[0], err)
 			}
 
-			if err = shell.Install(s, flagString(cmd, "config")); err != nil {
+			if err = shell.Install(cmd.ErrOrStderr(), s, flagString(cmd, "config")); err != nil {
 				return fmt.Errorf("installing shell integration for %s: %w", s, err)
 			}
 

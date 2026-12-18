@@ -48,21 +48,20 @@ type pendingHistoryRecord struct {
 
 func registerRecordCommand(root *cobra.Command) {
 	recordCmd := &cobra.Command{
-		Use:     "record",
-		Short:   "Record a command to history",
-		Hidden:  true,
-		GroupID: "core",
-		RunE:    runRecord,
+		Use:    "record",
+		Short:  "Record a command to history",
+		Hidden: true,
+		RunE:   runRecord,
 	}
 	recordCmd.Flags().
-		String("ts", "", "start timestamp: milliseconds, seconds (with 's' suffix), or 'now'")
+		String("ts", "", "Start `timestamp`: milliseconds, seconds (with 's' suffix), or 'now'")
 	recordCmd.Flags().
-		Int64("duration", 0, "Duration in milliseconds (-1 or omitted: compute from ts; otherwise >=0)")
+		Int64("duration", 0, "Duration in `ms` (-1 or omitted: compute from ts; otherwise >=0)")
 	recordCmd.Flags().
-		Int("exit-code", 0, "Exit status (0–4294967295; Windows also accepts signed 32-bit statuses; default 0)")
-	recordCmd.Flags().String("command", "", "command string")
-	recordCmd.Flags().String("directory", "", "working directory")
-	recordCmd.Flags().String("session", "", "session ID")
+		Int("exit-code", 0, "Exit `code` (0–4294967295; Windows also accepts signed 32-bit statuses)")
+	recordCmd.Flags().String("command", "", "Record `command` string")
+	recordCmd.Flags().String("directory", "", "Working directory `dir`")
+	recordCmd.Flags().String("session", "", "Session `id`")
 	recordCmd.Flags().
 		Bool("command-stdin", false, "Read the command from stdin instead of process arguments (maximum 1 MiB)")
 	root.AddCommand(recordCmd)
@@ -118,7 +117,7 @@ func runRecord(cmd *cobra.Command, args []string) error {
 
 	timestampMS, durationMS, err := parseRecordTimingMS(cmd, nowMS)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errUsage, err)
+		return err
 	}
 
 	sessionID, _ := cmd.Flags().GetString("session")

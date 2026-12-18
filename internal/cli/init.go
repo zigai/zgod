@@ -11,12 +11,12 @@ import (
 
 func registerInitCommand(root *cobra.Command) {
 	initCmd := &cobra.Command{
-		Use:       "init <shell>",
-		GroupID:   "integration",
-		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
-		Short:     "Print shell integration script",
-		Long:      "Print shell integration script. Supported shells: bash, zsh, fish, powershell.",
-		ValidArgs: []string{"zsh", "bash", "fish", "powershell", "pwsh"},
+		Use:   "init <shell>",
+		Args:  cobra.MatchAll(exactArgs("<shell>"), validShellArgs),
+		Short: "Print shell integration script",
+		Long: "Print shell integration script.\n" +
+			"Supported shells: bash, zsh, fish, powershell, pwsh.",
+		ValidArgs: []string{"bash", "zsh", "fish", "powershell", "pwsh"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := shell.Parse(args[0])
 			if err != nil {

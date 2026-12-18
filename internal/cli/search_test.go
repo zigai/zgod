@@ -15,6 +15,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/muesli/termenv"
+	"github.com/spf13/cobra"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -400,6 +401,61 @@ func TestSearchAndSuggestWorkFromDeletedWorkingDirectory(t *testing.T) {
 	}
 }
 
+func TestSearchShortFlagsAndModeCompletion(t *testing.T) {
+	root := newRootCommand()
+
+	cmd, _, err := root.Find([]string{"search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = cmd.ParseFlags(
+		[]string{"-q", "git status", "-m", "regex", "-l", "20", "-h", "7"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := flagString(cmd, "query"); got != "git status" {
+		t.Fatalf("--query = %q, want %q", got, "git status")
+	}
+
+	if got := flagString(cmd, "mode"); got != "regex" {
+		t.Fatalf("--mode = %q, want %q", got, "regex")
+	}
+
+	limit, err := cmd.Flags().GetInt("limit")
+	if err != nil || limit != 20 {
+		t.Fatalf("--limit = %d, err=%v, want 20", limit, err)
+	}
+
+	height, err := cmd.Flags().GetInt("height")
+	if err != nil || height != 7 {
+		t.Fatalf("--height = %d, err=%v, want 7", height, err)
+	}
+
+	completion, ok := cmd.GetFlagCompletionFunc("mode")
+	if !ok {
+		t.Fatal("search --mode completion is not registered")
+	}
+
+	values, directive := completion(cmd, nil, "")
+
+	want := []string{"fuzzy", "regex", "glob"}
+	if len(values) != len(want) {
+		t.Fatalf("mode completions = %v, want %v", values, want)
+	}
+
+	for i := range want {
+		if values[i] != want[i] {
+			t.Fatalf("mode completions = %v, want %v", values, want)
+		}
+	}
+
+	if directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("mode completion directive = %v, want NoFileComp", directive)
+	}
+}
+
 func TestDetectColorProfileHonorsNoColorEnv(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("pty tests need a Unix terminal")
@@ -414,44 +470,34 @@ func TestDetectColorProfileHonorsNoColorEnv(t *testing.T) {
 		_ = slave.Close()
 	}()
 
-	root := newRootCommand()
-
-	cmd, _, err := root.Find([]string{"search"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR", "")
 
 	out := termenv.NewOutput(slave)
-	if got := detectColorProfile(cmd, out); got == termenv.Ascii {
-		t.Fatalf("expected color profile without NO_COLOR, got Ascii")
+	if got := detectColorProfile(out); got != termenv.ANSI {
+		t.Fatalf("default profile = %v, want ANSI", got)
 	}
 
 	t.Setenv("NO_COLOR", "1")
 
-	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.Ascii {
+	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
 		t.Fatalf("NO_COLOR=1 profile = %v, want Ascii", got)
 	}
 
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR", "0")
 
-	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.Ascii {
+	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
 		t.Fatalf("CLICOLOR=0 profile = %v, want Ascii", got)
 	}
 
-	t.Setenv("NO_COLOR", "1")
+	t.Setenv("CLICOLOR", "")
+	t.Setenv("TERM", "dumb")
 
-	if err = cmd.ParseFlags([]string{"--color"}); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := detectColorProfile(cmd, termenv.NewOutput(slave)); got != termenv.TrueColor {
-		t.Fatalf("--color with NO_COLOR=1 profile = %v, want TrueColor", got)
+	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
+		t.Fatalf("TERM=dumb profile = %v, want Ascii", got)
 	}
 }
 

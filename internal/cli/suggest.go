@@ -21,27 +21,29 @@ const (
 
 func registerSuggestCommand(root *cobra.Command) {
 	suggestCmd := &cobra.Command{
-		Use:     "suggest",
-		Short:   "Suggest history commands for the current directory and prefix",
-		GroupID: "core",
-		RunE:    runSuggest,
-		Long: "Return deduplicated command suggestions ranked by current directory, " +
+		Use:   "suggest",
+		Short: "Suggest history commands for the current directory and prefix",
+		RunE:  runSuggest,
+		Long: "Return deduplicated command suggestions ranked by current directory,\n" +
 			"git repository root, and global history.",
 		Example: "  zgod suggest --prefix 'git '\n" +
 			"  zgod suggest --cwd /path/to/repo --limit 50 --null\n" +
-			"  zgod suggest --prefix 'cargo ' --limit 1 --skip-exact --single-line --exclude-global\n" +
+			"  zgod suggest --prefix 'cargo ' --limit 1 --skip-exact\n" +
+			"  zgod suggest --prefix 'cargo ' --single-line --exclude-global\n" +
 			"  zgod suggest --serve --skip-exact --exclude-global",
 	}
 	suggestCmd.Flags().
-		String("cwd", "", "Directory to prioritize (defaults to current working directory)")
+		String("cwd", "", "Prioritize commands from `dir` (defaults to current working directory)")
 	suggestCmd.Flags().
-		String("repo-root", "", "Repository root directory (defaults to nearest .git parent)")
-	suggestCmd.Flags().String("prefix", "", "Case-sensitive command prefix to match")
+		String("repo-root", "", "Repository root `dir` (defaults to nearest .git parent)")
 	suggestCmd.Flags().
-		String("session", "", "Session ID for session-aware ranking and --include-last-fail")
+		StringP("prefix", "p", "", "Match commands starting with `text` (case-sensitive)")
 	suggestCmd.Flags().
-		String("prev-command", "", "Previous command in the current session for transition ranking")
-	suggestCmd.Flags().Int("limit", defaultSuggestLimit, "Maximum suggestions to print (1–1000)")
+		String("session", "", "Session `id` for session-aware ranking and --include-last-fail")
+	suggestCmd.Flags().
+		String("prev-command", "", "Previous `command` in the current session for transition ranking")
+	suggestCmd.Flags().
+		IntP("limit", "l", defaultSuggestLimit, "Maximum suggestions to print (`1-1000`)")
 	suggestCmd.Flags().
 		Bool("include-last-fail", false, "Prepend the latest command in --session when it failed")
 	suggestCmd.Flags().Bool("skip-exact", false, "Omit commands identical to --prefix")
@@ -54,6 +56,8 @@ func registerSuggestCommand(root *cobra.Command) {
 	suggestCmd.Flags().
 		Bool("serve", false, "Answer single-line suggestion requests from stdin until Q or EOF "+
 			"(for shell integrations)")
+	_ = suggestCmd.MarkFlagDirname("cwd")
+	_ = suggestCmd.MarkFlagDirname("repo-root")
 	root.AddCommand(suggestCmd)
 }
 

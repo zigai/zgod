@@ -102,11 +102,10 @@ type importPathCheckResult struct {
 
 func registerImportCommand(root *cobra.Command) {
 	importCmd := &cobra.Command{
-		Use:     "import <source-db-path|->",
-		Short:   "Import history from a SQLite database or stdin",
-		GroupID: "management",
-		Args:    cobra.ExactArgs(1),
-		RunE:    runImport,
+		Use:   "import <source-db-path|->",
+		Short: "Import history from a SQLite database or stdin",
+		Args:  exactArgs("<source-db-path|->"),
+		RunE:  runImport,
 	}
 	importCmd.Flags().Bool("include-failed", false, "Include commands with non-zero exit code")
 	importCmd.Flags().Bool(

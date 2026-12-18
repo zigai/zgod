@@ -1,16 +1,18 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 	"github.com/zigai/strata"
@@ -18,11 +20,14 @@ import (
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/keymap"
+	"github.com/zigai/zgod/internal/paths"
 )
 
 var (
-	errNoEditorConfigured   = errors.New("no editor found: set $EDITOR or $VISUAL")
 	errInvalidEditorCommand = errors.New("invalid editor command")
+	errMissingKeyValue      = errors.New("missing required argument <key=value>")
+	errMissingKey           = errors.New("missing required argument <key>")
+	errUnexpectedArgument   = errors.New("unexpected argument")
 )
 
 var runEditorProcess = func(name string, args []string) error {
@@ -60,7 +65,12 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 			return fmt.Errorf("loading configuration: %w", err)
 		}
 
-		return writeConfigHistory(cmd.OutOrStdout(), meta)
+		maxWidth := 0
+		if !flagBool(cmd, "no-truncate") {
+			maxWidth = terminalWidth(cmd.OutOrStdout())
+		}
+
+		return writeConfigHistory(cmd.OutOrStdout(), meta, maxWidth)
 	}
 
 	cfg, err := loadConfig(cmd)
@@ -84,22 +94,17 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
-func writeConfigHistory(output io.Writer, meta *strata.Metadata) error {
-	w := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "KEY\tVALUE\tSOURCE"); err != nil {
-		return fmt.Errorf("writing history heading: %w", err)
+func writeConfigHistory(output io.Writer, meta *strata.Metadata, maxWidth int) error {
+	columns := []tableColumn{
+		{Header: "KEY", Alignment: tableAlignmentLeft, Truncatable: false},
+		{Header: "VALUE", Alignment: tableAlignmentLeft, Truncatable: true},
+		{Header: "SOURCE", Alignment: tableAlignmentLeft, Truncatable: false},
 	}
 
+	rows := make([][]string, 0)
+
 	for _, origin := range meta.Origins() {
-		if _, err := fmt.Fprintf(
-			w,
-			"%s\t%s\t%s\n",
-			origin.Key,
-			origin.RawValue,
-			origin.Location(),
-		); err != nil {
-			return fmt.Errorf("writing setting: %w", err)
-		}
+		rows = append(rows, []string{origin.Key, origin.RawValue, origin.Location()})
 
 		history := meta.History(origin.Key)
 		if len(history) <= 1 {
@@ -107,59 +112,192 @@ func writeConfigHistory(output io.Writer, meta *strata.Metadata) error {
 		}
 
 		for _, prior := range slices.Backward(history[:len(history)-1]) {
-			if _, err := fmt.Fprintf(
-				w,
-				"  (overrode)\t%s\t%s\n",
-				prior.RawValue,
-				prior.Location(),
-			); err != nil {
-				return fmt.Errorf("writing setting history: %w", err)
-			}
+			rows = append(rows, []string{"  (overrode)", prior.RawValue, prior.Location()})
 		}
 	}
 
-	if err := w.Flush(); err != nil {
-		return fmt.Errorf("flushing settings: %w", err)
+	return writeTable(output, columns, rows, tableOptions{
+		MaxWidth:     maxWidth,
+		EmptyMessage: "No configuration values found.",
+	})
+}
+
+func runConfigEdit(cmd *cobra.Command, _ []string) error {
+	editor := configEditor()
+
+	path, err := config.EditPath(configOptions(cmd))
+	if err != nil {
+		return fmt.Errorf("resolving config path: %w", err)
+	}
+
+	original, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading config file: %w", err)
+	}
+
+	if errors.Is(err, os.ErrNotExist) {
+		original = []byte(config.DefaultTemplate())
+	}
+
+	tempPath, cleanup, err := createEditTempFile(path, original)
+	if err != nil {
+		return err
+	}
+
+	defer cleanup()
+
+	if err = runEditor(editor, tempPath); err != nil {
+		return fmt.Errorf("running editor: %w", err)
+	}
+
+	// #nosec G703 -- tempPath was created by this process
+	edited, err := os.ReadFile(tempPath)
+	if err != nil {
+		return fmt.Errorf("reading edited config: %w", err)
+	}
+
+	if len(bytes.TrimSpace(edited)) == 0 || bytes.Equal(edited, original) {
+		if _, err = fmt.Fprintln(cmd.ErrOrStderr(), "No changes saved."); err != nil {
+			return fmt.Errorf("writing edit notice: %w", err)
+		}
+
+		return nil
+	}
+
+	if err = paths.EnsureParentDir(path, 0o700); err != nil {
+		return fmt.Errorf("creating config directory: %w", err)
+	}
+
+	if err = writeEditedConfig(path, edited); err != nil {
+		return fmt.Errorf("writing edited config: %w", err)
 	}
 
 	return nil
 }
 
-func runConfigEdit(cmd *cobra.Command, _ []string) error {
-	editor := os.Getenv("EDITOR")
-	if editor == "" {
-		editor = os.Getenv("VISUAL")
+func configEditor() string {
+	if editor := os.Getenv("VISUAL"); editor != "" {
+		return editor
 	}
 
-	if editor == "" {
-		return errNoEditorConfigured
+	if editor := os.Getenv("EDITOR"); editor != "" {
+		return editor
 	}
 
-	opts := configOptions(cmd)
-
-	path, err := config.EditPath(opts)
-	if err != nil {
-		return fmt.Errorf("resolving config path: %w", err)
+	if runtime.GOOS == "windows" {
+		return "notepad"
 	}
 
-	if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		if _, err = config.Init(opts, false); err != nil {
-			return fmt.Errorf("creating config file: %w", err)
+	return "vi"
+}
+
+func createEditTempFile(targetPath string, content []byte) (string, func(), error) {
+	dir := filepath.Dir(targetPath)
+
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		file, err := os.CreateTemp(dir, ".zgod-edit-*.toml")
+		if err != nil {
+			return "", nil, fmt.Errorf("creating edit temp file: %w", err)
 		}
-	} else if err != nil {
-		return fmt.Errorf("stating config file: %w", err)
+
+		path := file.Name()
+		cleanup := func() { _ = os.Remove(path) }
+
+		if err = writeTempContent(file, content); err != nil {
+			cleanup()
+
+			return "", nil, err
+		}
+
+		return path, cleanup, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", nil, fmt.Errorf("stating config directory: %w", err)
 	}
 
-	return runEditor(editor, path)
+	tempDir, err := os.MkdirTemp("", "zgod-edit-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("creating edit temp dir: %w", err)
+	}
+
+	file, err := os.CreateTemp(tempDir, "config-*.toml")
+	if err != nil {
+		_ = os.RemoveAll(tempDir)
+
+		return "", nil, fmt.Errorf("creating edit temp file: %w", err)
+	}
+
+	path := file.Name()
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
+
+	if err = writeTempContent(file, content); err != nil {
+		cleanup()
+
+		return "", nil, err
+	}
+
+	return path, cleanup, nil
+}
+
+func writeEditedConfig(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".zgod-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temporary config file: %w", err)
+	}
+
+	tempPath := file.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+
+	if err := writeTempContent(file, data); err != nil {
+		return err
+	}
+
+	if err = os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("replacing config file: %w", err)
+	}
+
+	return nil
+}
+
+func writeTempContent(file *os.File, content []byte) error {
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("setting temporary file permissions: %w", err)
+	}
+
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("writing temporary file: %w", err)
+	}
+
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+
+		return fmt.Errorf("syncing temporary file: %w", err)
+	}
+
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("closing temporary file: %w", err)
+	}
+
+	return nil
 }
 
 func runConfigInit(cmd *cobra.Command, _ []string) error {
-	path, err := config.Init(configOptions(cmd), flagBool(cmd, "force"))
+	path, err := config.Init(config.InitOptions{
+		Load:      configOptions(cmd),
+		Overwrite: flagBool(cmd, "force"),
+	})
 	if err != nil {
 		return fmt.Errorf("initializing config: %w", err)
 	}
 
-	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", path); err != nil {
+	if _, err = fmt.Fprintf(
+		cmd.ErrOrStderr(),
+		"Created configuration file at %s\n",
+		path,
+	); err != nil {
 		return fmt.Errorf("writing init result: %w", err)
 	}
 
@@ -180,16 +318,16 @@ func runConfigPath(cmd *cobra.Command, _ []string) error {
 }
 
 func runConfigSet(cmd *cobra.Command, args []string) error {
-	path, err := config.Set(
-		configOptions(cmd),
-		args[0],
-		parseConfigValue(args[0], args[1]),
-	)
+	key, raw, _ := strings.Cut(args[0], "=")
+	key = strings.TrimSpace(key)
+	raw = strings.TrimSpace(raw)
+
+	path, err := config.Set(configOptions(cmd), key, parseConfigValue(key, raw))
 	if err != nil {
 		return fmt.Errorf("setting configuration: %w", err)
 	}
 
-	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: set %s\n", path, args[0]); err != nil {
+	if _, err = fmt.Fprintf(cmd.ErrOrStderr(), "%s: set %s\n", path, key); err != nil {
 		return fmt.Errorf("writing set result: %w", err)
 	}
 
@@ -202,7 +340,7 @@ func runConfigUnset(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("unsetting configuration: %w", err)
 	}
 
-	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: unset %s\n", path, args[0]); err != nil {
+	if _, err = fmt.Fprintf(cmd.ErrOrStderr(), "%s: unset %s\n", path, args[0]); err != nil {
 		return fmt.Errorf("writing unset result: %w", err)
 	}
 
@@ -238,13 +376,20 @@ func runConfigKeys(cmd *cobra.Command, _ []string) error {
 		flagBool(cmd, "unbound"),
 	)
 
-	switch {
-	case flagBool(cmd, "json"):
+	switch flagString(cmd, "format") {
+	case "json":
 		return writeJSON(cmd.OutOrStdout(), entries)
-	case flagBool(cmd, "toml"):
+	case "toml":
 		return writeConfigKeysTOML(cmd.OutOrStdout(), entries)
+	case "table":
+		maxWidth := 0
+		if !flagBool(cmd, "no-truncate") {
+			maxWidth = terminalWidth(cmd.OutOrStdout())
+		}
+
+		return writeConfigKeysTable(cmd.OutOrStdout(), entries, maxWidth)
 	default:
-		return writeConfigKeysTable(cmd.OutOrStdout(), entries)
+		return fmt.Errorf("%w: --format must be one of table, json, toml", errUsage)
 	}
 }
 
@@ -296,11 +441,16 @@ func nonNilStrings(values []string) []string {
 	return values
 }
 
-func writeConfigKeysTable(output io.Writer, entries []configKeyEntry) error {
-	w := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "SCOPE\tACTION\tKEYS\tDEFAULT\tDESCRIPTION"); err != nil {
-		return fmt.Errorf("writing keybinding heading: %w", err)
+func writeConfigKeysTable(output io.Writer, entries []configKeyEntry, maxWidth int) error {
+	columns := []tableColumn{
+		{Header: "SCOPE", Alignment: tableAlignmentLeft, Truncatable: false},
+		{Header: "ACTION", Alignment: tableAlignmentLeft, Truncatable: false},
+		{Header: "KEYS", Alignment: tableAlignmentLeft, Truncatable: false},
+		{Header: "DEFAULT", Alignment: tableAlignmentLeft, Truncatable: false},
+		{Header: "DESCRIPTION", Alignment: tableAlignmentLeft, Truncatable: true},
 	}
+
+	rows := make([][]string, 0, len(entries))
 
 	for _, entry := range entries {
 		keys := strings.Join(entry.Keys, ", ")
@@ -313,24 +463,19 @@ func writeConfigKeysTable(output io.Writer, entries []configKeyEntry) error {
 			defaults = "(unbound)"
 		}
 
-		if _, err := fmt.Fprintf(
-			w,
-			"%s\t%s\t%s\t%s\t%s\n",
+		rows = append(rows, []string{
 			entry.Scope,
 			entry.Action,
 			keys,
 			defaults,
 			entry.Description,
-		); err != nil {
-			return fmt.Errorf("writing keybinding: %w", err)
-		}
+		})
 	}
 
-	if err := w.Flush(); err != nil {
-		return fmt.Errorf("flushing keybindings: %w", err)
-	}
-
-	return nil
+	return writeTable(output, columns, rows, tableOptions{
+		MaxWidth:     maxWidth,
+		EmptyMessage: "No keybindings found.",
+	})
 }
 
 func writeConfigKeysTOML(output io.Writer, entries []configKeyEntry) error {
@@ -505,15 +650,19 @@ func splitCommandLine(command string) ([]string, error) {
 
 func registerConfigCommand(root *cobra.Command) {
 	cmd := &cobra.Command{
-		Use:     "config",
-		Short:   "Manage configuration",
-		GroupID: "management",
-		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+		Use:   "config",
+		Short: "Manage configuration",
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	show := &cobra.Command{Use: "show", Short: "Print effective configuration", RunE: runConfigShow}
 	show.Flags().Bool("raw", false, "Print the chosen config file without validation")
 	show.Flags().Bool("json", false, "Print effective configuration as JSON")
 	show.Flags().Bool("history", false, "Show overridden values from lower layers")
+	show.Flags().Bool(
+		"no-truncate",
+		false,
+		"Do not truncate long values in --history output (requires --history)",
+	)
 
 	edit := &cobra.Command{
 		Use:   "edit",
@@ -527,7 +676,7 @@ func registerConfigCommand(root *cobra.Command) {
 		Args:  cobra.NoArgs,
 		RunE:  runConfigInit,
 	}
-	initCmd.Flags().Bool("force", false, "Overwrite an existing config file")
+	initCmd.Flags().BoolP("force", "f", false, "Overwrite an existing config file")
 
 	path := &cobra.Command{
 		Use:   "path",
@@ -537,17 +686,35 @@ func registerConfigCommand(root *cobra.Command) {
 	}
 
 	set := &cobra.Command{
-		Use:   "set <key> <value>",
+		Use:   "set <key=value>",
 		Short: "Change one setting in the config file",
-		Args:  cobra.ExactArgs(2),
-		RunE:  runConfigSet,
+		Args: func(_ *cobra.Command, args []string) error {
+			switch len(args) {
+			case 0:
+				return errMissingKeyValue
+			case 1:
+				return config.ValidateOverrides([]string{args[0]})
+			default:
+				return fmt.Errorf("%w %q", errUnexpectedArgument, args[1])
+			}
+		},
+		RunE: runConfigSet,
 	}
 
 	unset := &cobra.Command{
 		Use:   "unset <key>",
 		Short: "Remove one setting from the config file",
-		Args:  cobra.ExactArgs(1),
-		RunE:  runConfigUnset,
+		Args: func(_ *cobra.Command, args []string) error {
+			switch len(args) {
+			case 0:
+				return errMissingKey
+			case 1:
+				return nil
+			default:
+				return fmt.Errorf("%w %q", errUnexpectedArgument, args[1])
+			}
+		},
+		RunE: runConfigUnset,
 	}
 
 	keys := &cobra.Command{
@@ -556,12 +723,31 @@ func registerConfigCommand(root *cobra.Command) {
 		Args:  cobra.NoArgs,
 		RunE:  runConfigKeys,
 	}
-	keys.Flags().String("scope", "", "Filter to a single scope (global, search, help, preview)")
+	keys.Flags().
+		StringP("scope", "s", "", "Filter to a single `global|search|help|preview` scope")
+	keys.Flags().String("format", "table", "Output `table|json|toml` format (table, json, or toml)")
 	keys.Flags().Bool("bound", false, "Show only currently bound actions")
 	keys.Flags().Bool("unbound", false, "Show only currently unbound actions")
-	keys.Flags().Bool("json", false, "Print actions as JSON")
-	keys.Flags().Bool("toml", false, "Print a copy-pasteable TOML template")
+	keys.Flags().Bool(
+		"no-truncate",
+		false,
+		"Do not truncate long descriptions in table output",
+	)
+	registerFlagCompletions(keys, "format", []string{"table", "json", "toml"})
+	registerFlagCompletions(keys, "scope", []string{"global", "search", "help", "preview"})
 
 	cmd.AddCommand(show, edit, initCmd, path, set, unset, keys)
 	root.AddCommand(cmd)
+}
+
+func registerFlagCompletions(cmd *cobra.Command, name string, values []string) {
+	err := cmd.RegisterFlagCompletionFunc(
+		name,
+		func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+			return values, cobra.ShellCompDirectiveNoFileComp
+		},
+	)
+	if err != nil {
+		panic(fmt.Sprintf("registering %s completion: %v", name, err))
+	}
 }

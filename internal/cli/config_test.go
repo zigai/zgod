@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -104,8 +105,11 @@ func TestConfigEditAllowsInvalidConfigAndParsesEditorArgs(t *testing.T) {
 	t.Setenv("VISUAL", "")
 
 	var (
-		gotName string
-		gotArgs []string
+		gotName       string
+		gotArgs       []string
+		gotTempData   []byte
+		gotTempStat   os.FileInfo
+		gotEditedPath string
 	)
 
 	oldRunner := runEditorProcess
@@ -113,15 +117,30 @@ func TestConfigEditAllowsInvalidConfigAndParsesEditorArgs(t *testing.T) {
 		gotName = name
 
 		gotArgs = append([]string(nil), args...)
+		gotEditedPath = args[len(args)-1]
 
-		return nil
+		var readErr error
+
+		gotTempData, readErr = os.ReadFile(gotEditedPath)
+		if readErr != nil {
+			return readErr
+		}
+
+		gotTempStat, readErr = os.Stat(gotEditedPath)
+
+		return readErr
 	}
 
 	t.Cleanup(func() {
 		runEditorProcess = oldRunner
 	})
 
-	if err = runConfigEdit(&cobra.Command{}, nil); err != nil {
+	cmd := &cobra.Command{}
+
+	var diagnostics bytes.Buffer
+	cmd.SetErr(&diagnostics)
+
+	if err = runConfigEdit(cmd, nil); err != nil {
 		t.Fatalf("config edit error: %v", err)
 	}
 
@@ -129,9 +148,28 @@ func TestConfigEditAllowsInvalidConfigAndParsesEditorArgs(t *testing.T) {
 		t.Fatalf("editor name = %q, want %q", gotName, "code")
 	}
 
-	wantArgs := []string{"-w", configPath}
-	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
-		t.Fatalf("editor args = %q, want %q", gotArgs, wantArgs)
+	if len(gotArgs) != 2 || gotArgs[0] != "-w" {
+		t.Fatalf("editor args = %q, want -w and temp path", gotArgs)
+	}
+
+	if gotEditedPath == configPath || filepath.Dir(gotEditedPath) != filepath.Dir(configPath) {
+		t.Fatalf("edited path = %q, want temp path beside %q", gotEditedPath, configPath)
+	}
+
+	if string(gotTempData) != "not = [valid\n" {
+		t.Fatalf("seeded temp data = %q, want existing config", gotTempData)
+	}
+
+	if runtime.GOOS != "windows" && gotTempStat.Mode().Perm() != 0o600 {
+		t.Fatalf("temp mode = %o, want 600", gotTempStat.Mode().Perm())
+	}
+
+	if _, err = os.Stat(gotEditedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temp file still exists after edit: %v", err)
+	}
+
+	if diagnostics.Len() == 0 || !strings.Contains(diagnostics.String(), "No changes saved.") {
+		t.Fatalf("diagnostics = %q, want no-changes notice", diagnostics.String())
 	}
 }
 
@@ -302,7 +340,10 @@ func TestConfigEditPreservesEmptyQuotedEditorArgument(t *testing.T) {
 		runEditorProcess = oldRunner
 	})
 
-	if err = runConfigEdit(&cobra.Command{}, nil); err != nil {
+	cmd := &cobra.Command{}
+	cmd.SetErr(&bytes.Buffer{})
+
+	if err = runConfigEdit(cmd, nil); err != nil {
 		t.Fatalf("config edit error: %v", err)
 	}
 
@@ -310,9 +351,12 @@ func TestConfigEditPreservesEmptyQuotedEditorArgument(t *testing.T) {
 		t.Fatalf("editor name = %q, want %q", gotName, "code")
 	}
 
-	wantArgs := []string{"--profile", "", configPath}
-	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
-		t.Fatalf("editor args = %q, want %q", gotArgs, wantArgs)
+	if len(gotArgs) != 3 || gotArgs[0] != "--profile" || gotArgs[1] != "" {
+		t.Fatalf("editor args = %q, want --profile and empty argument", gotArgs)
+	}
+
+	if gotArgs[2] == configPath || filepath.Dir(gotArgs[2]) != filepath.Dir(configPath) {
+		t.Fatalf("editor path = %q, want temp path beside %q", gotArgs[2], configPath)
 	}
 }
 
@@ -368,16 +412,23 @@ func setCLITestHomes(t *testing.T) string {
 func executeConfigCLI(t *testing.T, args []string) string {
 	t.Helper()
 
+	output, diagnostics := executeConfigCLIStreams(t, args)
+	if diagnostics != "" {
+		t.Fatalf("%v stderr=%q", args, diagnostics)
+	}
+
+	return output
+}
+
+func executeConfigCLIStreams(t *testing.T, args []string) (string, string) {
+	t.Helper()
+
 	var out, diagnostics bytes.Buffer
 	if code := execute(args, strings.NewReader(""), &out, &diagnostics); code != 0 {
 		t.Fatalf("%v exit=%d: %s", args, code, diagnostics.String())
 	}
 
-	if diagnostics.Len() != 0 {
-		t.Fatalf("%v stderr=%q", args, diagnostics.String())
-	}
-
-	return out.String()
+	return out.String(), diagnostics.String()
 }
 
 func searchTableRowFor(t *testing.T, output string, action string) string {
@@ -399,13 +450,17 @@ func TestConfigKeysDefaultTable(t *testing.T) {
 	setCLITestHomes(t)
 	t.Chdir(t.TempDir())
 
-	output := executeConfigCLI(t, []string{"config", "keys"})
+	output := executeConfigCLI(t, []string{"config", "keys", "--no-truncate"})
 	lines := strings.Split(output, "\n")
 	header := strings.Fields(lines[0])
 
 	wantHeader := []string{"SCOPE", "ACTION", "KEYS", "DEFAULT", "DESCRIPTION"}
 	if !reflect.DeepEqual(header, wantHeader) {
 		t.Fatalf("header = %q, want %q", header, wantHeader)
+	}
+
+	if strings.Trim(lines[1], "─") != "" || strings.ContainsAny(output, "│┼") {
+		t.Fatalf("output lacks borderless thin-rule table:\n%s", output)
 	}
 
 	moveRow := searchTableRowFor(t, output, "move_up")
@@ -424,14 +479,14 @@ func TestConfigKeysScopeFilter(t *testing.T) {
 	setCLITestHomes(t)
 	t.Chdir(t.TempDir())
 
-	output := executeConfigCLI(t, []string{"config", "keys", "--scope", "help"})
+	output := executeConfigCLI(t, []string{"config", "keys", "-s", "help"})
 
 	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) < 2 {
+	if len(lines) < 3 {
 		t.Fatalf("scope-filtered output too short: %q", output)
 	}
 
-	for _, line := range lines[1:] {
+	for _, line := range lines[2:] {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
@@ -469,8 +524,18 @@ func TestConfigKeysBoundAndUnboundFilters(t *testing.T) {
 		t.Fatalf("default bound output missing move_up:\n%s", bound)
 	}
 
-	executeConfigCLI(t, []string{"config", "init"})
-	executeConfigCLI(t, []string{"config", "set", "keys.search.half_page_down", `["ctrl+y"]`})
+	initOut, initErr := executeConfigCLIStreams(t, []string{"config", "init"})
+	if initOut != "" || !strings.Contains(initErr, "Created configuration file at ") {
+		t.Fatalf("config init stdout=%q stderr=%q", initOut, initErr)
+	}
+
+	setOut, setErr := executeConfigCLIStreams(
+		t,
+		[]string{"config", "set", `keys.search.half_page_down=["ctrl+y"]`},
+	)
+	if setOut != "" || !strings.Contains(setErr, ": set keys.search.half_page_down") {
+		t.Fatalf("config set stdout=%q stderr=%q", setOut, setErr)
+	}
 
 	unboundAfterSet := executeConfigCLI(
 		t,
@@ -480,7 +545,10 @@ func TestConfigKeysBoundAndUnboundFilters(t *testing.T) {
 		t.Fatalf("unbound output after set contains half_page_down:\n%s", unboundAfterSet)
 	}
 
-	boundAfterSet := executeConfigCLI(t, []string{"config", "keys", "--scope", "search", "--bound"})
+	boundAfterSet := executeConfigCLI(
+		t,
+		[]string{"config", "keys", "--scope", "search", "--bound", "--no-truncate"},
+	)
 
 	halfRow := searchTableRowFor(t, boundAfterSet, "half_page_down")
 	if !strings.Contains(halfRow, "ctrl+y") ||
@@ -493,7 +561,7 @@ func TestConfigKeysJSON(t *testing.T) {
 	setCLITestHomes(t)
 	t.Chdir(t.TempDir())
 
-	output := executeConfigCLI(t, []string{"config", "keys", "--json"})
+	output := executeConfigCLI(t, []string{"config", "keys", "--format", "json"})
 	for _, field := range []string{
 		`"scope":`,
 		`"action":`,
@@ -555,7 +623,7 @@ func TestConfigKeysTOMLIsValidConfig(t *testing.T) {
 	setCLITestHomes(t)
 	t.Chdir(t.TempDir())
 
-	output := executeConfigCLI(t, []string{"config", "keys", "--toml"})
+	output := executeConfigCLI(t, []string{"config", "keys", "--format", "toml"})
 	if !strings.Contains(output, "[keys.search]") {
 		t.Fatalf("TOML output missing [keys.search]:\n%s", output)
 	}
@@ -612,9 +680,9 @@ func TestConfigKeysRejectsInvalidUsage(t *testing.T) {
 			wantError: "--bound and --unbound",
 		},
 		{
-			name:      "json and toml",
-			args:      []string{"config", "keys", "--json", "--toml"},
-			wantError: "--json and --toml",
+			name:      "invalid format",
+			args:      []string{"config", "keys", "--format", "yaml"},
+			wantError: "table, json, toml",
 		},
 	}
 
@@ -627,7 +695,8 @@ func TestConfigKeysRejectsInvalidUsage(t *testing.T) {
 				t.Fatalf("%v exit=%d, want 2 (stderr=%q)", tt.args, code, diagnostics.String())
 			}
 
-			if out.Len() != 0 || !strings.Contains(diagnostics.String(), documentationURL) ||
+			if out.Len() != 0 || !strings.Contains(diagnostics.String(), "Usage:") ||
+				!strings.Contains(diagnostics.String(), "--help") ||
 				!strings.Contains(diagnostics.String(), tt.wantError) {
 				t.Fatalf(
 					"%v stdout=%q stderr=%q",
@@ -644,9 +713,10 @@ func TestConfigKeysSetUnsetRoundTrip(t *testing.T) {
 	setCLITestHomes(t)
 	t.Chdir(t.TempDir())
 
-	initOutput := executeConfigCLI(t, []string{"config", "init"})
-	if !strings.HasPrefix(initOutput, "wrote ") {
-		t.Fatalf("config init output = %q", initOutput)
+	initOutput, initDiagnostics := executeConfigCLIStreams(t, []string{"config", "init"})
+	if initOutput != "" ||
+		!strings.Contains(initDiagnostics, "Created configuration file at ") {
+		t.Fatalf("config init stdout=%q stderr=%q", initOutput, initDiagnostics)
 	}
 
 	if !strings.Contains(
@@ -656,12 +726,12 @@ func TestConfigKeysSetUnsetRoundTrip(t *testing.T) {
 		t.Fatal("initial unbound output missing half_page_down")
 	}
 
-	setOutput := executeConfigCLI(
+	setOutput, setDiagnostics := executeConfigCLIStreams(
 		t,
-		[]string{"config", "set", "keys.search.half_page_down", `["ctrl+y"]`},
+		[]string{"config", "set", `keys.search.half_page_down=["ctrl+y"]`},
 	)
-	if !strings.Contains(setOutput, "set keys.search.half_page_down") {
-		t.Fatalf("config set output = %q", setOutput)
+	if setOutput != "" || !strings.Contains(setDiagnostics, ": set keys.search.half_page_down") {
+		t.Fatalf("config set stdout=%q stderr=%q", setOutput, setDiagnostics)
 	}
 
 	if strings.Contains(
@@ -679,12 +749,13 @@ func TestConfigKeysSetUnsetRoundTrip(t *testing.T) {
 		t.Fatalf("bound output after set missing ctrl+y:\n%s", boundOutput)
 	}
 
-	unsetOutput := executeConfigCLI(
+	unsetOutput, unsetDiagnostics := executeConfigCLIStreams(
 		t,
 		[]string{"config", "unset", "keys.search.half_page_down"},
 	)
-	if !strings.Contains(unsetOutput, "unset keys.search.half_page_down") {
-		t.Fatalf("config unset output = %q", unsetOutput)
+	if unsetOutput != "" ||
+		!strings.Contains(unsetDiagnostics, ": unset keys.search.half_page_down") {
+		t.Fatalf("config unset stdout=%q stderr=%q", unsetOutput, unsetDiagnostics)
 	}
 
 	if !strings.Contains(
@@ -700,5 +771,691 @@ func TestConfigKeysSetUnsetRoundTrip(t *testing.T) {
 	)
 	if strings.Contains(boundAfterUnset, "half_page_down") {
 		t.Fatalf("bound output after unset contains half_page_down:\n%s", boundAfterUnset)
+	}
+}
+
+func TestConfigKeysTableTruncatesLongDescriptions(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	output := executeConfigCLI(t, []string{"config", "keys"})
+	lines := strings.Split(output, "\n")
+
+	if strings.Trim(lines[1], "─") != "" || strings.ContainsAny(output, "│┼") {
+		t.Fatalf("output lacks borderless thin-rule table:\n%s", output)
+	}
+
+	if !strings.Contains(output, "…") {
+		t.Fatalf("default table output did not truncate descriptions:\n%s", output)
+	}
+
+	if strings.Contains(output, "Move selection up one result") {
+		t.Fatalf("default table output kept full long description:\n%s", output)
+	}
+}
+
+func TestConfigKeysCompletions(t *testing.T) {
+	root := newRootCommand()
+
+	cmd, _, err := root.Find([]string{"config", "keys"})
+	if err != nil {
+		t.Fatalf("Find(config keys) error: %v", err)
+	}
+
+	if cmd.Name() != "keys" {
+		t.Fatalf("command = %q, want keys", cmd.Name())
+	}
+
+	tests := []struct {
+		name   string
+		values []string
+	}{
+		{name: "format", values: []string{"table", "json", "toml"}},
+		{name: "scope", values: []string{"global", "search", "help", "preview"}},
+	}
+
+	for _, test := range tests {
+		complete, ok := cmd.GetFlagCompletionFunc(test.name)
+		if !ok {
+			t.Fatalf("missing --%s completion", test.name)
+		}
+
+		values, directive := complete(cmd, nil, "")
+		if !reflect.DeepEqual(values, test.values) {
+			t.Fatalf("--%s completions = %q, want %q", test.name, values, test.values)
+		}
+
+		if directive != cobra.ShellCompDirectiveNoFileComp {
+			t.Fatalf("--%s completion directive = %v, want NoFileComp", test.name, directive)
+		}
+	}
+
+	if cmd.Flags().ShorthandLookup("s") == nil {
+		t.Fatal("--scope missing -s shorthand")
+	}
+
+	if usage := cmd.Flags().Lookup("format").Usage; !strings.Contains(usage, "`table|json|toml`") {
+		t.Fatalf("--format usage = %q, want backtick placeholder", usage)
+	}
+
+	if usage := cmd.Flags().Lookup("scope").Usage; !strings.Contains(
+		usage,
+		"`global|search|help|preview`",
+	) {
+		t.Fatalf("--scope usage = %q, want backtick placeholder", usage)
+	}
+}
+
+func TestConfigSetKeyValueValidationAndStreams(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	configPath := configFilePath(t)
+
+	for _, test := range []struct {
+		name      string
+		args      []string
+		wantError string
+	}{
+		{
+			name:      "missing assignment",
+			args:      []string{"config", "set"},
+			wantError: "<key=value>",
+		},
+		{
+			name:      "extra argument",
+			args:      []string{"config", "set", "theme.prompt=1", "extra"},
+			wantError: "unexpected argument",
+		},
+		{
+			name:      "missing equals",
+			args:      []string{"config", "set", "theme.prompt"},
+			wantError: "key=TOML-value",
+		},
+		{
+			name:      "unknown key",
+			args:      []string{"config", "set", "display.unknown=true"},
+			wantError: "unknown key",
+		},
+		{
+			name:      "malformed value",
+			args:      []string{"config", "set", "theme.prompt=\"unterminated"},
+			wantError: "theme.prompt",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assertConfigUsageError(t, test.args, test.wantError)
+		})
+	}
+
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config set created config file: %v", err)
+	}
+
+	initOut, initErr := executeConfigCLIStreams(t, []string{"config", "init"})
+	if initOut != "" || !strings.Contains(initErr, "Created configuration file at ") {
+		t.Fatalf("config init stdout=%q stderr=%q", initOut, initErr)
+	}
+
+	setOut, setErr := executeConfigCLIStreams(
+		t,
+		[]string{"config", "set", "display.show_hints=false"},
+	)
+	if setOut != "" || !strings.Contains(setErr, ": set display.show_hints") {
+		t.Fatalf("config set stdout=%q stderr=%q", setOut, setErr)
+	}
+
+	var cfg config.Config
+	if err := json.Unmarshal(
+		[]byte(executeConfigCLI(t, []string{"config", "show", "--json"})),
+		&cfg,
+	); err != nil {
+		t.Fatalf("unmarshaling config show --json: %v", err)
+	}
+
+	if cfg.Display.ShowHints {
+		t.Fatal("config set did not update display.show_hints")
+	}
+}
+
+func TestConfigUnsetArgumentValidation(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	assertConfigUsageError(t, []string{"config", "unset"}, "<key>")
+	assertConfigUsageError(
+		t,
+		[]string{"config", "unset", "theme.prompt", "extra"},
+		"unexpected argument",
+	)
+}
+
+func TestConfigInitForceAndRefuseOverwrite(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	configPath := configFilePath(t)
+
+	out, diagnostics := executeConfigCLIStreams(t, []string{"config", "init"})
+	if out != "" || !strings.Contains(diagnostics, "Created configuration file at "+configPath) {
+		t.Fatalf("config init stdout=%q stderr=%q", out, diagnostics)
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+	}
+
+	if string(data) != config.DefaultTemplate() {
+		t.Fatal("config init did not write DefaultTemplate()")
+	}
+
+	var duplicateOut, duplicateDiagnostics bytes.Buffer
+
+	code := execute(
+		[]string{"config", "init"},
+		strings.NewReader(""),
+		&duplicateOut,
+		&duplicateDiagnostics,
+	)
+	if code != 1 {
+		t.Fatalf("duplicate config init exit=%d, want 1", code)
+	}
+
+	if duplicateOut.Len() != 0 ||
+		!strings.Contains(duplicateDiagnostics.String(), "already exists") {
+		t.Fatalf(
+			"duplicate config init stdout=%q stderr=%q",
+			duplicateOut.String(),
+			duplicateDiagnostics.String(),
+		)
+	}
+
+	if err = os.WriteFile(configPath, []byte("custom = true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+	}
+
+	forceOut, forceDiagnostics := executeConfigCLIStreams(t, []string{"config", "init", "-f"})
+	if forceOut != "" || !strings.Contains(forceDiagnostics, "Created configuration file at ") {
+		t.Fatalf("config init -f stdout=%q stderr=%q", forceOut, forceDiagnostics)
+	}
+
+	data, err = os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+	}
+
+	if string(data) != config.DefaultTemplate() {
+		t.Fatal("config init -f did not restore DefaultTemplate()")
+	}
+}
+
+func TestConfigShowHistoryTableAndNoTruncate(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	configPath := configFilePath(t)
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+
+	longValue := strings.Repeat("v", 500)
+	content := "[theme]\nprompt = \"" + longValue + "\"\n"
+
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+	}
+
+	output := executeConfigCLI(t, []string{"config", "show", "--history"})
+	lines := strings.Split(output, "\n")
+
+	if len(lines) < 3 || strings.Fields(lines[0])[0] != "KEY" ||
+		strings.Trim(lines[1], "─") != "" || strings.ContainsAny(output, "│┼") {
+		t.Fatalf("history output lacks borderless thin-rule table:\n%s", output)
+	}
+
+	var promptRow string
+
+	for _, line := range lines {
+		if strings.HasPrefix(line, "theme.prompt") {
+			promptRow = line
+
+			break
+		}
+	}
+
+	if promptRow == "" {
+		t.Fatalf("history output missing theme.prompt row:\n%s", output)
+	}
+
+	if !strings.Contains(promptRow, "…") || strings.Contains(promptRow, longValue) {
+		t.Fatalf("theme.prompt row = %q, want truncated value", promptRow)
+	}
+
+	if len(promptRow) > 300 {
+		t.Fatalf("theme.prompt row too wide (%d bytes): %q", len(promptRow), promptRow)
+	}
+
+	fullOutput := executeConfigCLI(
+		t,
+		[]string{"config", "show", "--history", "--no-truncate"},
+	)
+	if !strings.Contains(fullOutput, longValue) {
+		t.Fatal("--no-truncate history output missing full value")
+	}
+
+	if strings.Contains(fullOutput, "…") {
+		t.Fatal("--no-truncate history output contains ellipsis")
+	}
+}
+
+func TestConfigShowNoTruncateRequiresHistory(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	assertConfigUsageError(
+		t,
+		[]string{"config", "show", "--no-truncate"},
+		"--no-truncate requires --history",
+	)
+}
+
+func TestConfigEditRequiresTerminalStreams(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	configPath := configFilePath(t)
+	assertConfigUsageError(
+		t,
+		[]string{"config", "edit"},
+		"interactive stdin and stdout",
+	)
+
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config edit created config file: %v", err)
+	}
+}
+
+func TestConfigEditResolvesVisualThenEditorThenFallback(t *testing.T) {
+	fallback := "vi"
+	if runtime.GOOS == "windows" {
+		fallback = "notepad"
+	}
+
+	tests := []struct {
+		name   string
+		visual string
+		editor string
+		want   string
+	}{
+		{name: "visual wins", visual: "visual-ed", editor: "editor-ed", want: "visual-ed"},
+		{name: "editor fallback", visual: "", editor: "editor-ed", want: "editor-ed"},
+		{name: "os fallback", visual: "", editor: "", want: fallback},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setCLITestHomes(t)
+			t.Chdir(t.TempDir())
+			t.Setenv("VISUAL", test.visual)
+			t.Setenv("EDITOR", test.editor)
+
+			var gotName string
+
+			stubEditorProcess(t, func(name string, _ []string) error {
+				gotName = name
+
+				return nil
+			})
+
+			cmd := &cobra.Command{}
+			cmd.SetErr(&bytes.Buffer{})
+
+			if err := runConfigEdit(cmd, nil); err != nil {
+				t.Fatalf("config edit error: %v", err)
+			}
+
+			if gotName != test.want {
+				t.Fatalf("editor = %q, want %q", gotName, test.want)
+			}
+		})
+	}
+}
+
+func TestConfigEditCreatesTargetOnlyAfterSave(t *testing.T) {
+	setCLITestHomes(t)
+	t.Chdir(t.TempDir())
+
+	configPath := configFilePath(t)
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config already exists: %v", err)
+	}
+
+	const editedContent = "[theme]\nprompt = \"λ \"\n"
+
+	var (
+		editedPath       string
+		targetWasMissing bool
+		seed             []byte
+		tempMode         os.FileMode
+	)
+
+	stubEditorProcess(t, func(_ string, args []string) error {
+		editedPath = args[len(args)-1]
+
+		_, statErr := os.Stat(configPath)
+		targetWasMissing = errors.Is(statErr, os.ErrNotExist)
+
+		var readErr error
+
+		seed, readErr = os.ReadFile(editedPath)
+		if readErr != nil {
+			return readErr
+		}
+
+		info, statErr := os.Stat(editedPath)
+		if statErr != nil {
+			return statErr
+		}
+
+		tempMode = info.Mode().Perm()
+
+		return os.WriteFile(editedPath, []byte(editedContent), 0o600)
+	})
+
+	cmd := &cobra.Command{}
+	cmd.SetErr(&bytes.Buffer{})
+
+	if err := runConfigEdit(cmd, nil); err != nil {
+		t.Fatalf("config edit error: %v", err)
+	}
+
+	if !targetWasMissing {
+		t.Fatal("config edit created target before editor ran")
+	}
+
+	if string(seed) != config.DefaultTemplate() {
+		t.Fatal("new config edit did not seed DefaultTemplate()")
+	}
+
+	if runtime.GOOS != "windows" && tempMode != 0o600 {
+		t.Fatalf("edit temp mode = %o, want 600", tempMode)
+	}
+
+	if _, err := os.Stat(editedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("edit temp file still exists: %v", err)
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+	}
+
+	if string(data) != editedContent {
+		t.Fatalf("saved config = %q, want %q", data, editedContent)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(configPath)
+		if statErr != nil {
+			t.Fatalf("Stat(%q) error: %v", configPath, statErr)
+		}
+
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("config mode = %o, want 600", info.Mode().Perm())
+		}
+
+		dirInfo, statErr := os.Stat(filepath.Dir(configPath))
+		if statErr != nil {
+			t.Fatalf("Stat(config dir) error: %v", statErr)
+		}
+
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("config dir mode = %o, want 700", dirInfo.Mode().Perm())
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatalf("ReadDir() error: %v", err)
+	}
+
+	for _, entry := range entries {
+		if entry.Name() != filepath.Base(configPath) {
+			t.Fatalf("unexpected file left in config dir: %q", entry.Name())
+		}
+	}
+}
+
+func TestConfigEditAbortsOnEditorFailure(t *testing.T) {
+	t.Run("missing target", func(t *testing.T) {
+		setCLITestHomes(t)
+		t.Chdir(t.TempDir())
+
+		configPath := configFilePath(t)
+
+		var editedPath string
+
+		stubEditorProcess(t, func(_ string, args []string) error {
+			editedPath = args[len(args)-1]
+
+			return errors.New("editor failed")
+		})
+
+		cmd := &cobra.Command{}
+		cmd.SetErr(&bytes.Buffer{})
+
+		err := runConfigEdit(cmd, nil)
+		if err == nil || !strings.Contains(err.Error(), "editor failed") {
+			t.Fatalf("config edit error = %v, want editor failure", err)
+		}
+
+		if _, statErr := os.Stat(configPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("editor failure created config file: %v", statErr)
+		}
+
+		if _, statErr := os.Stat(editedPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("editor failure left temp file: %v", statErr)
+		}
+	})
+
+	t.Run("existing target", func(t *testing.T) {
+		setCLITestHomes(t)
+		t.Chdir(t.TempDir())
+
+		configPath := configFilePath(t)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll() error: %v", err)
+		}
+
+		const original = "theme.prompt = '> '\n"
+		if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+		}
+
+		var editedPath string
+
+		stubEditorProcess(t, func(_ string, args []string) error {
+			editedPath = args[len(args)-1]
+
+			if err := os.WriteFile(editedPath, []byte("changed = true\n"), 0o600); err != nil {
+				return err
+			}
+
+			return errors.New("editor failed")
+		})
+
+		cmd := &cobra.Command{}
+		cmd.SetErr(&bytes.Buffer{})
+
+		if err := runConfigEdit(cmd, nil); err == nil {
+			t.Fatal("config edit error = nil, want editor failure")
+		}
+
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+		}
+
+		if string(data) != original {
+			t.Fatalf("editor failure modified config: %q", data)
+		}
+
+		if _, statErr := os.Stat(editedPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("editor failure left temp file: %v", statErr)
+		}
+	})
+}
+
+func TestConfigEditAbortsOnEmptyOrUnchanged(t *testing.T) {
+	t.Run("new target unchanged", func(t *testing.T) {
+		setCLITestHomes(t)
+		t.Chdir(t.TempDir())
+
+		configPath := configFilePath(t)
+		stubEditorProcess(t, func(_ string, _ []string) error { return nil })
+
+		cmd := &cobra.Command{}
+
+		var diagnostics bytes.Buffer
+		cmd.SetErr(&diagnostics)
+
+		if err := runConfigEdit(cmd, nil); err != nil {
+			t.Fatalf("config edit error: %v", err)
+		}
+
+		if !strings.Contains(diagnostics.String(), "No changes saved.") {
+			t.Fatalf("diagnostics = %q, want no-changes notice", diagnostics.String())
+		}
+
+		if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unchanged edit created config file: %v", err)
+		}
+	})
+
+	t.Run("existing target emptied", func(t *testing.T) {
+		setCLITestHomes(t)
+		t.Chdir(t.TempDir())
+
+		configPath := configFilePath(t)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll() error: %v", err)
+		}
+
+		const original = "theme.prompt = '> '\n"
+		if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+		}
+
+		stubEditorProcess(t, func(_ string, args []string) error {
+			return os.WriteFile(args[len(args)-1], []byte("  \n"), 0o600)
+		})
+
+		cmd := &cobra.Command{}
+
+		var diagnostics bytes.Buffer
+		cmd.SetErr(&diagnostics)
+
+		if err := runConfigEdit(cmd, nil); err != nil {
+			t.Fatalf("config edit error: %v", err)
+		}
+
+		if !strings.Contains(diagnostics.String(), "No changes saved.") {
+			t.Fatalf("diagnostics = %q, want no-changes notice", diagnostics.String())
+		}
+
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+		}
+
+		if string(data) != original {
+			t.Fatalf("emptied edit modified config: %q", data)
+		}
+	})
+
+	t.Run("existing target unchanged", func(t *testing.T) {
+		setCLITestHomes(t)
+		t.Chdir(t.TempDir())
+
+		configPath := configFilePath(t)
+		if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll() error: %v", err)
+		}
+
+		const original = "theme.prompt = '> '\n"
+		if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q) error: %v", configPath, err)
+		}
+
+		stubEditorProcess(t, func(_ string, args []string) error {
+			return os.WriteFile(args[len(args)-1], []byte(original), 0o600)
+		})
+
+		cmd := &cobra.Command{}
+
+		var diagnostics bytes.Buffer
+		cmd.SetErr(&diagnostics)
+
+		if err := runConfigEdit(cmd, nil); err != nil {
+			t.Fatalf("config edit error: %v", err)
+		}
+
+		if !strings.Contains(diagnostics.String(), "No changes saved.") {
+			t.Fatalf("diagnostics = %q, want no-changes notice", diagnostics.String())
+		}
+
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", configPath, err)
+		}
+
+		if string(data) != original {
+			t.Fatalf("unchanged edit modified config: %q", data)
+		}
+	})
+}
+
+func configFilePath(t *testing.T) string {
+	t.Helper()
+
+	path, err := config.EditPath(config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config.EditPath() error: %v", err)
+	}
+
+	return path
+}
+
+func stubEditorProcess(t *testing.T, runner func(string, []string) error) {
+	t.Helper()
+
+	previous := runEditorProcess
+	runEditorProcess = runner
+
+	t.Cleanup(func() {
+		runEditorProcess = previous
+	})
+}
+
+func assertConfigUsageError(t *testing.T, args []string, wantError string) {
+	t.Helper()
+
+	var out, diagnostics bytes.Buffer
+
+	code := execute(args, strings.NewReader(""), &out, &diagnostics)
+	if code != 2 {
+		t.Fatalf("%v exit=%d, want 2 (stderr=%q)", args, code, diagnostics.String())
+	}
+
+	if out.Len() != 0 || !strings.Contains(diagnostics.String(), "Usage:") ||
+		!strings.Contains(diagnostics.String(), "--help") ||
+		!strings.Contains(diagnostics.String(), wantError) {
+		t.Fatalf(
+			"%v stdout=%q stderr=%q",
+			args,
+			out.String(),
+			diagnostics.String(),
+		)
 	}
 }

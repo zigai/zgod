@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/zigai/strata"
+	"github.com/zigai/strata/codec"
 	"pgregory.net/rapid"
 
 	"github.com/zigai/zgod/internal/keymap"
@@ -101,6 +102,26 @@ func TestDefault(t *testing.T) {
 
 	if !cfg.Display.NerdFont {
 		t.Error("default NerdFont should be true")
+	}
+}
+
+func TestDefaultTemplateMatchesDefault(t *testing.T) {
+	template := DefaultTemplate()
+	if !strings.Contains(template, "# zgod configuration") {
+		t.Fatalf("DefaultTemplate() is not commented:\n%s", template)
+	}
+
+	var decoded Config
+	if err := codec.NewTOML().Decode([]byte(template), &decoded); err != nil {
+		t.Fatalf("DefaultTemplate() is not valid TOML: %v\n%s", err, template)
+	}
+
+	if !reflect.DeepEqual(decoded, Default()) {
+		t.Fatalf(
+			"decoded template differs from Default():\ngot:  %+v\nwant: %+v",
+			decoded,
+			Default(),
+		)
 	}
 }
 
@@ -1006,8 +1027,10 @@ func TestREADMESampleMatchesDefault(t *testing.T) {
 		t.Fatalf("loading README TOML sample error: %v", err)
 	}
 
-	want := Default()
-	if !reflect.DeepEqual(canonicalConfiguration(got), canonicalConfiguration(want)) {
+	want := canonicalConfiguration(Default())
+	got = canonicalConfiguration(got)
+
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("README sample differs from Default():\ngot:  %+v\nwant: %+v", got, want)
 	}
 }

@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
 	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 
@@ -25,42 +26,54 @@ import (
 const (
 	searchDefaultHeight       = 15
 	searchExitCodeCanceled    = 1
-	searchExitCodeInstantExec = 2
 	searchPendingDrainTimeout = 250 * time.Millisecond
 )
 
 var errUnexpectedModelType = errors.New("unexpected model type")
 
 type searchSession struct {
-	cfg     config.Config
-	model   *tui.Model
-	ttyIn   *os.File
-	ttyOut  *os.File
-	cleanup func()
+	cfg             config.Config
+	model           *tui.Model
+	ttyIn           *os.File
+	ttyOut          *os.File
+	cleanup         func()
+	restoreTerminal func()
 }
 
 func registerSearchCommand(root *cobra.Command) {
 	searchCmd := &cobra.Command{
-		Use:     "search",
-		Short:   "Search shell history",
-		GroupID: "core",
-		RunE:    runSearch,
+		Use:   "search",
+		Short: "Search shell history",
+		RunE:  runSearch,
 		Long: "Search interactively when stdin and stdout are terminals.\n" +
 			"When either stream is redirected, print matching commands as plain text.\n" +
 			"Use --json for structured records or --shell for interactive shell integration.",
 		Example: "  zgod search\n  zgod search --cwd=false --query git\n  zgod search --query git | head\n" +
 			"  zgod search --json --mode regex --query '^git ' --limit 20",
 	}
-	searchCmd.Flags().Bool("cwd", false, "filter by current directory")
-	searchCmd.Flags().Int("height", 0, "Visible result lines (1–1000; default 15)")
-	searchCmd.Flags().String("query", "", "initial search query")
+	searchCmd.Flags().Bool("cwd", false, "Filter by current directory")
+	searchCmd.Flags().
+		IntP("height", "h", 0, "Visible result lines in `1-1000` (default 15)")
+	searchCmd.Flags().StringP("query", "q", "", "Initial search `text`")
 	searchCmd.Flags().
 		Bool("json", false, "Print matching history records as JSON without opening the UI")
 	searchCmd.Flags().
-		String("mode", "", "Match mode: fuzzy (approximate), regex (regular expression), glob (wildcards)")
-	searchCmd.Flags().Int("limit", 0, "Maximum matching records to print (1–100000; default 1000)")
+		StringP(
+			"mode",
+			"m",
+			"",
+			"Match mode `fuzzy|regex|glob`: fuzzy (approximate), regex (regular expression), glob (wildcards)",
+		)
+	searchCmd.Flags().
+		IntP("limit", "l", 0, "Maximum matching records to print in `1-100000` (default 1000)")
 	searchCmd.Flags().
 		Bool("shell", false, "Return select/execute on the first line and the selected command below; success exits 0")
+	_ = searchCmd.RegisterFlagCompletionFunc(
+		"mode",
+		func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+			return []string{"fuzzy", "regex", "glob"}, cobra.ShellCompDirectiveNoFileComp
+		},
+	)
 	root.AddCommand(searchCmd)
 }
 
@@ -119,14 +132,27 @@ func searchConfig(cmd *cobra.Command) (config.Config, error) {
 }
 
 func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
+	sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
 	session, err := prepareSearchSession(cmd, cfg)
 	if err != nil {
 		return 0, err
 	}
-	defer session.cleanup()
 
-	sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopSignals()
+	defer session.cleanup()
+	defer session.restoreTerminal()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			session.restoreTerminal()
+
+			panic(recovered)
+		}
+	}()
+
+	if sigCtx.Err() != nil {
+		return exitInterrupted, nil
+	}
 
 	shellMode := flagBool(cmd, "shell")
 	if shellMode {
@@ -196,16 +222,40 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 		return searchSession{}, fmt.Errorf("opening TTY: %w", err)
 	}
 
+	savedState, err := term.GetState(ttyIn.Fd())
+	if err != nil {
+		ttyCleanup()
+
+		_ = database.Close()
+
+		return searchSession{}, fmt.Errorf("reading terminal state: %w", err)
+	}
+
+	restoreTerminal := func() {
+		_ = term.Restore(ttyIn.Fd(), savedState)
+		_, _ = ttyOut.WriteString("\x1b[?25h\x1b[?1002l\x1b[?1003l\x1b[?1006l")
+	}
+
+	prepared := false
+	defer func() {
+		if !prepared {
+			restoreTerminal()
+			ttyCleanup()
+
+			_ = database.Close()
+		}
+	}()
+
 	// A preset profile stops NewOutput from probing the terminal before detectColorProfile does.
 	output := termenv.NewOutput(ttyOut, termenv.WithProfile(termenv.Ascii))
-	output.Profile = detectColorProfile(cmd, output)
+	output.Profile = detectColorProfile(output)
 	profile := output.Profile
 
 	termenv.SetDefaultOutput(output)
 
 	lipgloss.SetColorProfile(profile)
 
-	renderer := lipgloss.NewRenderer(ttyOut)
+	renderer := lipgloss.NewRenderer(ttyOut, termenv.WithProfile(profile))
 	renderer.SetColorProfile(profile)
 	lipgloss.SetDefaultRenderer(renderer)
 
@@ -213,10 +263,6 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
-		ttyCleanup()
-
-		_ = database.Close()
-
 		return searchSession{}, fmt.Errorf("getting home directory: %w", err)
 	}
 
@@ -240,44 +286,34 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 		_ = database.Close()
 	}
 
+	prepared = true
+
 	return searchSession{
-		cfg:     cfg,
-		model:   model,
-		ttyIn:   ttyIn,
-		ttyOut:  ttyOut,
-		cleanup: cleanup,
+		cfg:             cfg,
+		model:           model,
+		ttyIn:           ttyIn,
+		ttyOut:          ttyOut,
+		cleanup:         cleanup,
+		restoreTerminal: restoreTerminal,
 	}, nil
 }
 
-func detectColorProfile(cmd *cobra.Command, out *termenv.Output) termenv.Profile {
-	if flagBool(cmd, "no-color") {
+func detectColorProfile(out *termenv.Output) termenv.Profile {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" || out.EnvNoColor() {
 		return termenv.Ascii
 	}
 
-	if flagBool(cmd, "color") {
-		return termenv.TrueColor
+	if out.EnvColorProfile() != termenv.Ascii {
+		return termenv.ANSI
 	}
 
-	if out.EnvNoColor() {
-		return termenv.Ascii
-	}
-
-	profile := out.EnvColorProfile()
-	if profile != termenv.Ascii {
-		return profile
-	}
-
-	// termenv doesn't recognize xterm-ghostty in its static tables.
-	// Fall back to environment indicators for modern terminals.
+	// termenv doesn't recognize every modern terminal in its static tables.
 	colorterm := os.Getenv("COLORTERM")
 
-	term := os.Getenv("TERM")
-	if colorterm == "truecolor" || colorterm == "24bit" || strings.Contains(term, "ghostty") {
-		return termenv.TrueColor
-	}
-
-	if strings.Contains(term, "256color") || strings.Contains(term, "xterm") {
-		return termenv.ANSI256
+	termEnv := os.Getenv("TERM")
+	if colorterm == "truecolor" || colorterm == "24bit" || strings.Contains(termEnv, "ghostty") ||
+		strings.Contains(termEnv, "256color") || strings.Contains(termEnv, "xterm") {
+		return termenv.ANSI
 	}
 
 	return termenv.Ascii
@@ -398,18 +434,6 @@ func resolveSearchResult(cmd *cobra.Command, finalModel tea.Model) (int, error) 
 
 	if _, err := fmt.Fprint(cmd.OutOrStdout(), selected); err != nil {
 		return 0, fmt.Errorf("writing selection: %w", err)
-	}
-
-	if selected != "" && m.Execute() {
-		if _, err := fmt.Fprintln(
-			cmd.ErrOrStderr(),
-			"Warning: search exit code 2 is deprecated; "+
-				"regenerate shell integration with 'zgod init <shell>' or use 'zgod search --shell'.",
-		); err != nil {
-			return 0, fmt.Errorf("writing compatibility warning: %w", err)
-		}
-
-		return searchExitCodeInstantExec, nil
 	}
 
 	return 0, nil

@@ -3462,7 +3462,7 @@ func TestInstallFishWritesToConfD(t *testing.T) {
 	binPath := filepath.Join(home, "bin", "zgod")
 	t.Setenv("ZGOD_BIN", binPath)
 
-	if err := Install(ShellFish, ""); err != nil {
+	if err := Install(io.Discard, ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) error: %v", err)
 	}
 
@@ -3498,7 +3498,7 @@ func TestInstallFishDetectsLegacyConfigFishInstall(t *testing.T) {
 		t.Fatalf("WriteFile(%q) error: %v", legacyPath, err)
 	}
 
-	err := Install(ShellFish, "")
+	err := Install(io.Discard, ShellFish, "")
 	if !errors.Is(err, errAlreadyInstalled) {
 		t.Fatalf("Install(Fish) error = %v, want errAlreadyInstalled", err)
 	}
@@ -3530,7 +3530,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 	oldBin := filepath.Join(t.TempDir(), "zgod-old")
 	t.Setenv("ZGOD_BIN", oldBin)
 
-	if err := Install(ShellBash, "rel/old.toml"); err != nil {
+	if err := Install(io.Discard, ShellBash, "rel/old.toml"); err != nil {
 		t.Fatalf("first Install error: %v", err)
 	}
 
@@ -3557,7 +3557,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 	newCfg := filepath.Join(t.TempDir(), "new.toml")
 	t.Setenv("ZGOD_BIN", newBin)
 
-	if err := Install(ShellBash, newCfg); err != nil {
+	if err := Install(io.Discard, ShellBash, newCfg); err != nil {
 		t.Fatalf("second Install error: %v", err)
 	}
 
@@ -3591,7 +3591,7 @@ func TestInstallZshUsesZDOTDIR(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "zgod")
 	t.Setenv("ZGOD_BIN", bin)
 
-	if err := Install(ShellZsh, ""); err != nil {
+	if err := Install(io.Discard, ShellZsh, ""); err != nil {
 		t.Fatalf("Install(Zsh) error: %v", err)
 	}
 
@@ -3615,7 +3615,7 @@ func TestInstallFishUsesXDGConfigHomeAndIgnoresRelative(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "zgod")
 	t.Setenv("ZGOD_BIN", bin)
 
-	if err := Install(ShellFish, ""); err != nil {
+	if err := Install(io.Discard, ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) error: %v", err)
 	}
 
@@ -3626,7 +3626,7 @@ func TestInstallFishUsesXDGConfigHomeAndIgnoresRelative(t *testing.T) {
 
 	t.Setenv("XDG_CONFIG_HOME", "relative/xdg")
 
-	if err := Install(ShellFish, ""); err != nil {
+	if err := Install(io.Discard, ShellFish, ""); err != nil {
 		t.Fatalf("Install(Fish) with relative XDG error: %v", err)
 	}
 

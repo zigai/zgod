@@ -191,7 +191,7 @@ nerd_font = true                # use nerd font icon for navigation by default
 
 # Arrays list alternative bindings; [] unbinds an action.
 # Space-separated strokes define a sequence, e.g. ["g g"].
-# Run `zgod config keys --toml` for every available action (including unbound ones),
+# Run `zgod config keys --format toml` for every available action (including unbound ones),
 # and `zgod config init` to write the default config file.
 
 [keys.global]

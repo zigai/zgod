@@ -23,6 +23,49 @@ import (
 	"github.com/zigai/zgod/internal/paths"
 )
 
+func TestMain(m *testing.M) {
+	cobra.EnableCommandSorting = false
+
+	os.Exit(m.Run())
+}
+
+func errorOutputIsJSON(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+
+		if arg == "--json" || arg == "--format=json" || arg == "--format" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func assertErrorStreams(t *testing.T, args []string, out string, diagnostics string) {
+	t.Helper()
+
+	if out != "" || diagnostics == "" {
+		t.Fatalf("%v stdout=%q stderr=%q", args, out, diagnostics)
+	}
+
+	if errorOutputIsJSON(args) {
+		var envelope jsonErrorEnvelope
+		if err := json.Unmarshal([]byte(diagnostics), &envelope); err != nil ||
+			envelope.Error.Code == "" || envelope.Error.Message == "" {
+			t.Fatalf("%v JSON error=%q err=%v", args, diagnostics, err)
+		}
+
+		return
+	}
+
+	if strings.Contains(diagnostics, "invalid usage: invalid usage:") ||
+		strings.Contains(diagnostics, "Docs:") {
+		t.Fatalf("%v stderr=%q", args, diagnostics)
+	}
+}
+
 func TestUsageErrorsHaveNoStateSideEffects(t *testing.T) {
 	base := setCLITestHomes(t)
 	t.Chdir(t.TempDir())
@@ -46,12 +89,19 @@ func TestUsageErrorsHaveNoStateSideEffects(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var out, diagnostics bytes.Buffer
-			if code := execute(args, strings.NewReader(""), &out, &diagnostics); code != 2 {
+
+			code := execute(args, strings.NewReader(""), &out, &diagnostics)
+			if code != 2 {
 				t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, out.String(), diagnostics.String())
 			}
 
-			if out.Len() != 0 || !strings.Contains(diagnostics.String(), documentationURL) {
-				t.Fatalf("stdout=%q stderr=%q", out.String(), diagnostics.String())
+			assertErrorStreams(t, args, out.String(), diagnostics.String())
+
+			if !errorOutputIsJSON(args) &&
+				(!strings.Contains(diagnostics.String(), "Usage:") ||
+					!strings.Contains(diagnostics.String(), "Run '") ||
+					!strings.Contains(diagnostics.String(), " --help' for details.")) {
+				t.Fatalf("%v stderr=%q", args, diagnostics.String())
 			}
 
 			for _, dir := range []string{"config", "data"} {
@@ -240,7 +290,7 @@ func TestCLIRejectionHasNoEffectsProperty(t *testing.T) {
 			)
 		}
 
-		if out.Len() != 0 || !strings.Contains(diagnostics.String(), documentationURL) {
+		if out.Len() != 0 || diagnostics.Len() == 0 {
 			check.Fatalf(
 				"rejection streams: stdout=%q stderr=%q",
 				out.String(),
@@ -494,14 +544,15 @@ func TestVersionAndHelpStreams(t *testing.T) {
 		}
 	}
 
-	var out, diagnostics bytes.Buffer
-	if code := execute([]string{"-v"}, strings.NewReader(""), &out, &diagnostics); code != 0 {
-		t.Fatalf("legacy version exit=%d: %s", code, &diagnostics)
-	}
+	for _, arg := range []string{"-h", "-v"} {
+		var out, diagnostics bytes.Buffer
+		if code := execute([]string{arg}, strings.NewReader(""), &out, &diagnostics); code != 2 {
+			t.Fatalf("%s exit=%d stderr=%q", arg, code, diagnostics.String())
+		}
 
-	if !strings.Contains(diagnostics.String(), "deprecated") ||
-		!strings.Contains(out.String(), "zgod") {
-		t.Fatalf("legacy version stdout=%q stderr=%q", out.String(), diagnostics.String())
+		if out.Len() != 0 || diagnostics.Len() == 0 {
+			t.Fatalf("%s stdout=%q stderr=%q", arg, out.String(), diagnostics.String())
+		}
 	}
 }
 

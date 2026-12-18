@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zigai/strata"
 	"github.com/zigai/strata/codec"
 	"pgregory.net/rapid"
 )
@@ -68,6 +70,85 @@ func TestConfigurationLayersAndExplicitPresence(t *testing.T) {
 
 	if cfg.Display.CWDBoost != 40 || !reflect.DeepEqual(cfg.Filters.ExitCode, []int{1, 2}) {
 		t.Fatalf("explicit file should replace discovery while yielding to env: %+v", cfg)
+	}
+}
+
+func TestInitWritesCommentedTemplateAndRefusesOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	path := setTestHomes(t, dir)
+
+	got, err := Init(InitOptions{Load: LoadOptions{}, Overwrite: false})
+	if err != nil {
+		t.Fatalf("Init() error: %v", err)
+	}
+
+	if got != path {
+		t.Fatalf("Init() path = %q, want %q", got, path)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+
+	if string(data) != DefaultTemplate() {
+		t.Fatalf("initialized content differs from DefaultTemplate()\n%s", data)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", path, err)
+	}
+
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("config mode = %o, want 600", info.Mode().Perm())
+	}
+
+	if err = os.WriteFile(path, []byte("custom = true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", path, err)
+	}
+
+	if _, err = Init(
+		InitOptions{Load: LoadOptions{}, Overwrite: false},
+	); !errors.Is(
+		err,
+		strata.ErrFileExists,
+	) ||
+		!errors.Is(err, os.ErrExist) {
+		t.Fatalf("Init() overwrite=false error = %v, want ErrFileExists and os.ErrExist", err)
+	}
+
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+
+	if string(data) != "custom = true\n" {
+		t.Fatalf("existing config modified: %q", data)
+	}
+
+	if _, err = Init(InitOptions{Load: LoadOptions{}, Overwrite: true}); err != nil {
+		t.Fatalf("Init() overwrite=true error: %v", err)
+	}
+
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+
+	if string(data) != DefaultTemplate() {
+		t.Fatal("overwritten config does not match DefaultTemplate()")
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("ReadDir() error: %v", err)
+	}
+
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temporary file %q", entry.Name())
+		}
 	}
 }
 
