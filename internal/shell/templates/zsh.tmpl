@@ -461,7 +461,25 @@ if is-at-least 5.9 && zmodload zsh/system 2>/dev/null; then
     # A plain fd handler rather than a -w widget, and a -f nolast widget call, so a
     # finished fetch never replaces LASTWIDGET between the user's keystrokes. -w makes
     # zle -f in the called widget flag that widget instead of the last key's widget.
+    #
+    # zsh resumes waiting for a key after an fd handler is interrupted, so Ctrl-C would do
+    # nothing until the next keystroke. Hold it until the reply is handled, then raise it again
+    # with a child whose SIGCHLD wakes that wait.
     __zgod_suggest_async_cb() {
+        emulate -L zsh
+        setopt NO_MONITOR NO_NOTIFY
+        local -i interrupted=0
+        () {
+            emulate -L zsh
+            trap 'interrupted=1' INT
+            __zgod_suggest_receive "$@"
+        } "$@"
+        (( interrupted )) || return 0
+        command sleep 0.05 </dev/null &>/dev/null &!
+        kill -INT $$
+    }
+
+    __zgod_suggest_receive() {
         emulate -L zsh
         local fd="$1"
         if [[ "$fd" != "$__zgod_suggest_out_fd" ]]; then

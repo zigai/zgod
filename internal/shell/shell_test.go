@@ -1978,6 +1978,64 @@ func TestZshAutosuggestServerExitsWithShell(t *testing.T) {
 	}
 }
 
+// Ctrl-C must end the line even when it lands while a suggestion reply is being handled.
+func TestZshAutosuggestKeepsInterruptDuringReply(t *testing.T) {
+	z := startZshPTY(t, zshPTYOptions{
+		history: []string{"git status --short"},
+		rcAfter: `sysread() {
+    builtin sysread "$@"
+    local -i rc=$? i
+    if (( rc == 0 )) && [[ ! -e "$ZDOTDIR/reading" ]]; then
+        : > "$ZDOTDIR/reading"
+        for (( i = 0; i < 1000000; i++ )); do
+            [[ -e "$ZDOTDIR/interrupted" ]] && break
+        done
+    fi
+    return $rc
+}`,
+	})
+
+	z.send("gi")
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		if _, err := os.Stat(filepath.Join(z.dir, "reading")); err == nil {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("no reply was read\ntranscript:\n%q", z.transcript())
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mark := len(z.transcript())
+	z.send(keyCtrlC)
+	// Keep the handler running until the signal has reached the shell.
+	time.Sleep(100 * time.Millisecond)
+
+	if err := os.WriteFile(filepath.Join(z.dir, "interrupted"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	z.waitForOutput(mark, "\x1b[J> ")
+
+	if state := z.state(); state.buffer != "" || state.postDisplay != "" {
+		t.Fatalf("after ctrl+c: state = %v, want an empty line", state)
+	}
+
+	server := z.waitForServers(1)[0]
+
+	z.send("gi")
+	z.waitForGhost("gi", "t status --short")
+
+	if pids := z.waitForServers(1); !slices.Equal(pids, []int{server}) {
+		t.Fatalf("server pids = %v, want only %d", pids, server)
+	}
+}
+
 // waitForFetchPID returns the pid a stalling fake fetch wrote to name once it has started.
 func (z *zshPTY) waitForFetchPID(name string) int {
 	z.t.Helper()
