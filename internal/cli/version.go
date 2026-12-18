@@ -7,13 +7,15 @@ import (
 
 const shortCommitLen = 7
 
+var buildDate = ""
+
 func versionText() string {
 	info, _ := debug.ReadBuildInfo()
 
-	return formatVersion(version, commit, dirty, info)
+	return formatVersion(version, commit, dirty, buildDate, info)
 }
 
-func formatVersion(v string, c string, modified string, info *debug.BuildInfo) string {
+func formatVersion(v string, c string, modified string, date string, info *debug.BuildInfo) string {
 	if info != nil {
 		if v == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
 			v = info.Main.Version
@@ -31,6 +33,10 @@ func formatVersion(v string, c string, modified string, info *debug.BuildInfo) s
 
 	if modified == "true" {
 		c += ", dirty"
+	}
+
+	if date != "" {
+		return fmt.Sprintf("zgod %s (%s, %s)", v, c, date)
 	}
 
 	return fmt.Sprintf("zgod %s (%s)", v, c)

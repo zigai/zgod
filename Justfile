@@ -49,7 +49,8 @@ build:
     set -e
     version=$(git describe --tags --dirty)
     commit=$(git rev-parse --short HEAD)
-    go build -ldflags "-X github.com/zigai/zgod/internal/cli.version=${version} -X github.com/zigai/zgod/internal/cli.commit=${commit}" -o bin/zgod .
+    build_date=$(date -u +%Y-%m-%d)
+    go build -ldflags "-X github.com/zigai/zgod/internal/cli.version=${version} -X github.com/zigai/zgod/internal/cli.commit=${commit} -X github.com/zigai/zgod/internal/cli.buildDate=${build_date}" -o bin/zgod .
 
 # Install the command to ~/.local/bin
 install: build && (report-install home_directory() / ".local/bin/zgod")
