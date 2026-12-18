@@ -134,8 +134,11 @@ func (m *Model) panelLayout() panelLayout {
 	panelHeight := bodyHeight + panelBorderH + (panelPaddingY * 2)
 
 	originY := 0
-	if m.terminalHeight > 0 {
-		originY = max(m.terminalHeight-panelHeight, 0)
+	if m.hasOriginY {
+		originY = m.originY
+		if m.terminalHeight > 0 {
+			originY = min(originY, max(m.terminalHeight-panelHeight, 0))
+		}
 	}
 
 	return panelLayout{
@@ -158,6 +161,29 @@ func (l panelLayout) bodyHeight() int {
 	return l.inputRows + l.resultsRows + l.previewRows + l.footerRows
 }
 
+func (m *Model) usableTerminalHeight() int {
+	if m.terminalHeight <= 0 {
+		return 0
+	}
+
+	if m.reservedTopRows > 0 && m.terminalHeight > m.reservedTopRows {
+		return m.terminalHeight - m.reservedTopRows
+	}
+
+	return m.terminalHeight
+}
+
+func (m *Model) clampOriginY(renderedHeight int) {
+	if !m.hasOriginY || m.terminalHeight <= 0 || renderedHeight <= 0 {
+		return
+	}
+
+	maxOriginY := max(m.terminalHeight-renderedHeight, 0)
+	if m.originY > maxOriginY {
+		m.originY = maxOriginY
+	}
+}
+
 func (m *Model) View() string {
 	if m.quitting {
 		return ""
@@ -170,11 +196,17 @@ func (m *Model) View() string {
 	}
 
 	if m.showPreview {
-		return m.renderPreviewPopup()
+		rendered := m.renderPreviewPopup()
+		m.clampOriginY(strings.Count(rendered, "\n") + 1)
+
+		return rendered
 	}
 
 	if m.showHelp {
-		return m.renderHelp()
+		rendered := m.renderHelp()
+		m.clampOriginY(strings.Count(rendered, "\n") + 1)
+
+		return rendered
 	}
 
 	layout := m.panelLayout()
@@ -198,9 +230,7 @@ func (m *Model) View() string {
 		Padding(panelPaddingY, panelPaddingX).
 		Render(body)
 
-	if layout.originY > 0 {
-		return strings.Repeat("\n", layout.originY) + panel
-	}
+	m.clampOriginY(layout.panelHeight)
 
 	return panel
 }
@@ -1189,7 +1219,8 @@ func (m *Model) overlayBoxGeometry(title string) overlayBoxConfig {
 	sep := "\n\n"
 	chromeRows := 8
 
-	if m.terminalHeight > 0 && m.terminalHeight < 9 {
+	usableHeight := m.usableTerminalHeight()
+	if usableHeight > 0 && usableHeight < 9 {
 		padY = 0
 		padX = 1
 		sep = "\n"
@@ -1199,8 +1230,8 @@ func (m *Model) overlayBoxGeometry(title string) overlayBoxConfig {
 	contentWidth := max(boxWidth-(padX*2), 1)
 
 	budget := -1
-	if m.terminalHeight > 0 {
-		budget = max(m.terminalHeight-chromeRows, 0)
+	if usableHeight > 0 {
+		budget = max(usableHeight-chromeRows, 0)
 	}
 
 	return overlayBoxConfig{

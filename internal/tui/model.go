@@ -52,6 +52,12 @@ type Model struct {
 	//exhaustruct:optional
 	terminalHeight int
 	//exhaustruct:optional
+	originY int
+	//exhaustruct:optional
+	hasOriginY bool
+	//exhaustruct:optional
+	reservedTopRows int
+	//exhaustruct:optional
 	selected     string
 	mode         match.Mode
 	enabledModes []match.Mode
@@ -224,11 +230,14 @@ type compiledRegexCache struct {
 
 //exhaustruct:optional
 type ModelOptions struct {
-	CWD          string
-	HomeDir      string
-	Height       int
-	CWDMode      bool
-	InitialQuery string
+	CWD             string
+	HomeDir         string
+	Height          int
+	CWDMode         bool
+	InitialQuery    string
+	StartRow        int
+	HasStartRow     bool
+	ReservedTopRows int
 }
 
 func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Model {
@@ -284,6 +293,9 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 		width:               width,
 		height:              height,
 		maxHeight:           height,
+		originY:             max(opts.StartRow, 0),
+		hasOriginY:          opts.HasStartRow && opts.StartRow >= 0,
+		reservedTopRows:     max(opts.ReservedTopRows, 0),
 		mode:                initialMode,
 		enabledModes:        enabledModes,
 		cwdMode:             cwdMode,
@@ -304,6 +316,16 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 
 func (m *Model) Selected() string {
 	return m.selected
+}
+
+func (m *Model) SetStartRow(row int) {
+	if row < 0 {
+		return
+	}
+
+	m.originY = row
+	m.hasOriginY = true
+	m.clampOriginY(m.panelLayout().panelHeight)
 }
 
 func (m *Model) Interrupted() bool {
@@ -342,7 +364,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		innerWidth := max(msg.Width-panelBorderW-(panelPaddingX*2), 1)
 		m.width = innerWidth
 
-		available := max(msg.Height-m.chromeHeight()-panelBorderH-(panelPaddingY*2), 1)
+		usableHeight := m.usableTerminalHeight()
+
+		available := max(usableHeight-m.chromeHeight()-panelBorderH-(panelPaddingY*2), 1)
 		if m.maxHeight < 1 {
 			m.maxHeight = 1
 		}
@@ -353,6 +377,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		m.height = available
 		m.input.Width = max(m.width-4, 1)
+		m.clampOriginY(m.panelLayout().panelHeight)
 
 		return m, nil
 	case historyBatchLoadedMsg:

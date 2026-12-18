@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -127,6 +128,23 @@ func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
 	sigCtx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
+	shellMode := flagBool(cmd, "shell")
+	if shellMode {
+		_, _ = session.ttyOut.WriteString("\r\n")
+	}
+
+	if startRow, ok := queryCursorRow(sigCtx, session.ttyIn, session.ttyOut); ok {
+		session.model.SetStartRow(startRow)
+	}
+
+	if sigCtx.Err() != nil {
+		if shellMode {
+			_, _ = session.ttyOut.WriteString("\x1b[A")
+		}
+
+		return exitInterrupted, nil
+	}
+
 	p := tea.NewProgram(
 		session.model,
 		tea.WithContext(sigCtx),
@@ -137,6 +155,10 @@ func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
 	)
 
 	finalModel, err := p.Run()
+	if shellMode && err == nil {
+		_, _ = session.ttyOut.WriteString("\x1b[A")
+	}
+
 	if err != nil {
 		return 0, fmt.Errorf("running TUI: %w", err)
 	}
@@ -198,13 +220,19 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 		return searchSession{}, fmt.Errorf("getting home directory: %w", err)
 	}
 
+	reservedTopRows := 0
+	if flagBool(cmd, "shell") {
+		reservedTopRows = 1
+	}
+
 	store := db.NewHistoryStore(database)
 	model := tui.NewModel(cfg, store, tui.ModelOptions{
-		CWD:          cwd,
-		HomeDir:      homeDir,
-		Height:       height,
-		CWDMode:      cwdFlag,
-		InitialQuery: query,
+		CWD:             cwd,
+		HomeDir:         homeDir,
+		Height:          height,
+		CWDMode:         cwdFlag,
+		InitialQuery:    query,
+		ReservedTopRows: reservedTopRows,
 	})
 	cleanup := func() {
 		ttyCleanup()
@@ -385,4 +413,44 @@ func resolveSearchResult(cmd *cobra.Command, finalModel tea.Model) (int, error) 
 	}
 
 	return 0, nil
+}
+
+func parseCursorPositionReport(data []byte) (int, bool) {
+	for i := 0; i+6 <= len(data); i++ {
+		if data[i] != '\x1b' || data[i+1] != '[' {
+			continue
+		}
+
+		row, next, ok := parsePositiveDecimal(data, i+2, ';')
+		if !ok {
+			continue
+		}
+
+		_, _, ok = parsePositiveDecimal(data, next, 'R')
+		if !ok {
+			continue
+		}
+
+		return row - 1, true
+	}
+
+	return 0, false
+}
+
+func parsePositiveDecimal(data []byte, start int, delim byte) (int, int, bool) {
+	pos := start
+	for pos < len(data) && data[pos] >= '0' && data[pos] <= '9' {
+		pos++
+	}
+
+	if pos == start || pos >= len(data) || data[pos] != delim {
+		return 0, 0, false
+	}
+
+	value, err := strconv.Atoi(string(data[start:pos]))
+	if err != nil || value < 1 {
+		return 0, 0, false
+	}
+
+	return value, pos + 1, true
 }

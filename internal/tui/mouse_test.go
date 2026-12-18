@@ -288,80 +288,147 @@ func testMouseIndicatorBodyX(t *testing.T, m *Model, action keymap.Action) int {
 	return 0
 }
 
-func TestHandleMouseRenderedViewShortPanelAndClearedScreen(t *testing.T) {
+func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 	t.Parallel()
 
-	m := testMouseModel(3, 5)
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	t.Run("near top keeps inline start row without blank padding", func(t *testing.T) {
+		t.Parallel()
 
-	lines := strings.Split(m.View(), "\n")
-	if got := len(lines); got != 24 {
-		t.Fatalf("View() line count = %d, want 24", got)
-	}
+		m := testMouseModel(3, 5)
+		m.SetStartRow(3)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 
-	screenY := -1
-
-	for i, line := range lines {
-		if strings.Contains(line, "command 1") {
-			screenY = i
-			break
+		layout := m.panelLayout()
+		if layout.originY != 3 {
+			t.Fatalf("originY = %d, want 3", layout.originY)
 		}
-	}
 
-	if screenY < 0 {
-		t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
-	}
+		lines := strings.Split(m.View(), "\n")
+		if got := len(lines); got != layout.panelHeight {
+			t.Fatalf("View() line count = %d, want %d", got, layout.panelHeight)
+		}
 
-	_, cmd := m.handleMouse(tea.MouseMsg{
-		X:      m.panelLayout().bodyOriginX + 2,
-		Y:      screenY,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		viewRow := -1
+
+		for i, line := range lines {
+			if strings.Contains(line, "command 1") {
+				viewRow = i
+				break
+			}
+		}
+
+		if viewRow < 0 {
+			t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
+		}
+
+		_, cmd := m.handleMouse(tea.MouseMsg{
+			X:      layout.bodyOriginX + 2,
+			Y:      layout.originY + viewRow,
+			Button: tea.MouseButtonLeft,
+			Action: tea.MouseActionPress,
+		})
+
+		if cmd == nil {
+			t.Fatal("click on rendered command 1 row returned nil command")
+		}
+
+		if got := m.Selected(); got != "command 1" {
+			t.Fatalf("Selected() = %q, want %q", got, "command 1")
+		}
 	})
 
-	if cmd == nil {
-		t.Fatal("click on rendered command 1 row returned nil command")
-	}
+	t.Run("near bottom clamps origin after scroll and taller overlay", func(t *testing.T) {
+		t.Parallel()
 
-	if got := m.Selected(); got != "command 1" {
-		t.Fatalf("Selected() = %q, want %q", got, "command 1")
-	}
+		m := testMouseModel(3, 5)
+		m.SetStartRow(20)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+
+		layout := m.panelLayout()
+
+		wantOrigin := 24 - layout.panelHeight
+		if layout.originY != wantOrigin {
+			t.Fatalf("originY after bottom clamp = %d, want %d", layout.originY, wantOrigin)
+		}
+
+		m.showHelp = true
+		helpLines := len(strings.Split(m.View(), "\n"))
+		m.showHelp = false
+
+		wantAfterHelp := min(wantOrigin, max(24-helpLines, 0))
+
+		layout = m.panelLayout()
+		if layout.originY != wantAfterHelp {
+			t.Fatalf("originY after help overlay = %d, want %d", layout.originY, wantAfterHelp)
+		}
+
+		lines := strings.Split(m.View(), "\n")
+		viewRow := -1
+
+		for i, line := range lines {
+			if strings.Contains(line, "command 1") {
+				viewRow = i
+				break
+			}
+		}
+
+		if viewRow < 0 {
+			t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
+		}
+
+		_, cmd := m.handleMouse(tea.MouseMsg{
+			X:      layout.bodyOriginX + 2,
+			Y:      layout.originY + viewRow,
+			Button: tea.MouseButtonLeft,
+			Action: tea.MouseActionPress,
+		})
+
+		if cmd == nil || m.Selected() != "command 1" {
+			t.Fatalf(
+				"click after overlay scroll selected %q (cmd=%v), want command 1",
+				m.Selected(),
+				cmd,
+			)
+		}
+	})
 }
 
 func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 	t.Parallel()
 
 	m := testMouseModel(0, 6)
+	m.SetStartRow(4)
 	m.input.SetValue("abcdef")
 	m.input.SetCursor(0)
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 24})
 
+	layout := m.panelLayout()
+
 	lines := strings.Split(m.View(), "\n")
-	if got := len(lines); got != 24 {
-		t.Fatalf("empty View() line count = %d, want 24", got)
+	if got := len(lines); got != layout.panelHeight {
+		t.Fatalf("empty View() line count = %d, want %d", got, layout.panelHeight)
 	}
 
-	footerScreenY := -1
+	footerViewRow := -1
 
 	for i, line := range lines {
 		if strings.Contains(line, "matches: 0") {
-			footerScreenY = i
+			footerViewRow = i
 			break
 		}
 	}
 
-	if footerScreenY < 0 {
+	if footerViewRow < 0 {
 		t.Fatalf("could not find rendered footer row:\n%s", m.View())
 	}
 
-	layout := m.panelLayout()
 	_, _ = m.handleMouse(tea.MouseMsg{
 		X: layout.bodyOriginX + testMouseFooterShortcutBodyX(
 			t,
 			m,
 			keymap.ActionSearchModeNext,
 		),
-		Y:      footerScreenY,
+		Y:      layout.originY + footerViewRow,
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
 	})

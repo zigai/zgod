@@ -677,7 +677,9 @@ func (m *Model) recomputeHeight() {
 		return
 	}
 
-	available := max(m.terminalHeight-m.chromeHeight()-panelBorderH-(panelPaddingY*2), 1)
+	usableHeight := m.usableTerminalHeight()
+
+	available := max(usableHeight-m.chromeHeight()-panelBorderH-(panelPaddingY*2), 1)
 	if m.maxHeight < 1 {
 		m.maxHeight = 1
 	}
@@ -688,6 +690,7 @@ func (m *Model) recomputeHeight() {
 
 	m.height = available
 	m.invalidateAllCaches()
+	m.clampOriginY(m.panelLayout().panelHeight)
 }
 
 func (m *Model) scrollHelp(delta int) {

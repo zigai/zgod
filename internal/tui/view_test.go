@@ -1076,3 +1076,32 @@ func TestHelpTitleShowsScopeFilterAndUnboundMode(t *testing.T) {
 		t.Fatalf("helpTitle() = %q", title)
 	}
 }
+
+func TestReservedTopRowsKeepsPanelAndOverlaysBelowPrompt(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(
+		config.Default(),
+		nil,
+		ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 15, ReservedTopRows: 1},
+	)
+	m.loadingHistory = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 15})
+
+	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+		t.Fatalf("panel View() height = %d, want <= 14", got)
+	}
+
+	m.showHelp = true
+	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+		t.Fatalf("help View() height = %d, want <= 14", got)
+	}
+
+	m.showHelp = false
+	m.showPreview = true
+
+	m.previewCommand = strings.Repeat("echo line\n", 30)
+	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+		t.Fatalf("preview View() height = %d, want <= 14", got)
+	}
+}

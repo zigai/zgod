@@ -454,3 +454,40 @@ func TestDetectColorProfileHonorsNoColorEnv(t *testing.T) {
 		t.Fatalf("--color with NO_COLOR=1 profile = %v, want TrueColor", got)
 	}
 }
+
+func TestParseCursorPositionReport(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		wantRow int
+		wantOK  bool
+	}{
+		{name: "top left", input: "\x1b[1;1R", wantRow: 0, wantOK: true},
+		{name: "mid screen", input: "\x1b[12;34R", wantRow: 11, wantOK: true},
+		{name: "prefixed noise", input: "abc\x1b[5;2R", wantRow: 4, wantOK: true},
+		{name: "zero row invalid", input: "\x1b[0;1R", wantRow: 0, wantOK: false},
+		{name: "zero col invalid", input: "\x1b[2;0R", wantRow: 0, wantOK: false},
+		{name: "truncated", input: "\x1b[5;2", wantRow: 0, wantOK: false},
+		{name: "non-cpr csi", input: "\x1b[5;2H", wantRow: 0, wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotRow, gotOK := parseCursorPositionReport([]byte(tc.input))
+			if gotRow != tc.wantRow || gotOK != tc.wantOK {
+				t.Fatalf(
+					"parseCursorPositionReport(%q) = (%d, %t), want (%d, %t)",
+					tc.input,
+					gotRow,
+					gotOK,
+					tc.wantRow,
+					tc.wantOK,
+				)
+			}
+		})
+	}
+}
