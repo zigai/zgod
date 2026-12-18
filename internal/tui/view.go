@@ -32,10 +32,10 @@ const (
 	minCommandColumnWidth  = 10
 	previewPaneHeight      = 4
 	defaultSelectionChar   = "▌ "
-	searchModeIndicatorFg  = "81"
-	toggleIndicatorFg      = "255"
-	failExcludeIndicatorFg = "215"
-	failOnlyIndicatorFg    = "203"
+	searchModeIndicatorFg  = "6"
+	toggleIndicatorFg      = ""
+	failExcludeIndicatorFg = "3"
+	failOnlyIndicatorFg    = "1"
 )
 
 type indicatorPill struct {
@@ -367,7 +367,12 @@ func indicatorPillWidth(pill indicatorPill) int {
 
 func (m *Model) renderIndicatorPill(pill indicatorPill) string {
 	if pill.active {
-		return m.styles.IndicatorActive.Foreground(lipgloss.Color(pill.fg)).Render(pill.label)
+		style := m.styles.IndicatorActive
+		if pill.fg != "" {
+			style = style.Foreground(lipgloss.Color(pill.fg))
+		}
+
+		return style.Render(pill.label)
 	}
 
 	return m.styles.IndicatorInactive.Render(pill.label)
@@ -1294,7 +1299,7 @@ func (m *Model) renderOverlayBox(cfg overlayBoxConfig) string {
 
 	return lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("240")).
+		BorderForeground(lipgloss.Color("8")).
 		Padding(cfg.padY, cfg.padX).
 		Width(cfg.boxWidth).
 		Render(boxContent)

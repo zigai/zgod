@@ -27,9 +27,9 @@ func DefaultTheme() ThemeConfig {
 		Prompt:      "> ",
 		PromptColor: "cyan",
 		MatchColor:  "yellow",
-		SelectedBg:  "236",
+		SelectedBg:  "",
 		SelectedFg:  "",
-		ModeColor:   "240",
+		ModeColor:   "gray",
 		BorderColor: "",
 
 		MatchBold:      &matchBold,

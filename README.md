@@ -161,13 +161,13 @@ match_color = "yellow"
 match_bold = true
 match_underline = true
 match_bg = ""
-selected_bg = "236"
+selected_bg = ""
 selected_fg = ""
 selection_bar_show = true
 selection_bar_char = "▌ "
 selection_bar_color = "14"
 selection_full_line = true
-mode_color = "240"
+mode_color = "gray"
 border_color = ""
 
 [display]

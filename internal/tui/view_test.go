@@ -1077,6 +1077,47 @@ func TestHelpTitleShowsScopeFilterAndUnboundMode(t *testing.T) {
 	}
 }
 
+func TestDefaultThemeRendersBase16ANSIOnly(t *testing.T) {
+	cfg := config.Default()
+	m := NewModel(
+		cfg,
+		nil,
+		ModelOptions{CWD: "/tmp", HomeDir: "/home/tester", Height: 10},
+	)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.loadingHistory = false
+	m.input.SetValue("git")
+	m.displayEntries = []history.ScoredEntry{{
+		Entry: db.HistoryEntry{Command: "git status", TimestampMS: 1000, ExitCode: 0},
+		Match: match.Match{MatchedRanges: []match.Range{{Start: 0, End: 3}}},
+	}}
+
+	previous := lipgloss.DefaultRenderer()
+	renderer := lipgloss.NewRenderer(io.Discard, termenv.WithProfile(termenv.ANSI))
+	lipgloss.SetDefaultRenderer(renderer)
+
+	t.Cleanup(func() { lipgloss.SetDefaultRenderer(previous) })
+
+	m.styles = NewStyles(cfg.Theme)
+
+	views := make([]string, 0, 3)
+	views = append(views, m.View())
+	m.showHelp = true
+	views = append(views, m.View())
+	m.showHelp = false
+	m.showPreview = true
+	m.previewCommand = "echo preview"
+	views = append(views, m.View())
+
+	rendered := strings.Join(views, "\n")
+
+	for _, sequence := range []string{"38;5;", "48;5;", "38;2;", "48;2;"} {
+		if strings.Contains(rendered, sequence) {
+			t.Fatalf("rendered TUI contains extended color SGR %q:\n%s", sequence, rendered)
+		}
+	}
+}
+
 func TestReservedTopRowsKeepsPanelAndOverlaysBelowPrompt(t *testing.T) {
 	t.Parallel()
 
