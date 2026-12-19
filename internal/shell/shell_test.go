@@ -29,7 +29,10 @@ import (
 	"pgregory.net/rapid"
 )
 
-var errPowerShellNotAvailable = errors.New("powershell not available")
+var (
+	errBashNotAvailable       = errors.New("bash not available")
+	errPowerShellNotAvailable = errors.New("powershell not available")
+)
 
 func captureShellArguments(arguments []string) {
 	file, err := os.OpenFile(
@@ -152,7 +155,12 @@ func shellBoundaryCommand(
 		check.Fatal(err)
 	}
 
-	command := exec.CommandContext(t.Context(), shell.String())
+	shellBin, err := findShellBinary(shell)
+	if err != nil {
+		check.Fatal(err)
+	}
+
+	command := exec.CommandContext(t.Context(), shellBin)
 	command.Stdin = strings.NewReader(
 		strings.ReplaceAll(script, "</dev/tty", "</dev/null") + "\n" + string(body),
 	)
@@ -206,7 +214,7 @@ func shellTextRunes(check *rapid.T) []rune {
 func TestShellPathsRoundTripProperty(t *testing.T) {
 	for _, shell := range []Shell{ShellBash, ShellZsh, ShellFish} {
 		t.Run(shell.String(), func(t *testing.T) {
-			if _, err := exec.LookPath(shell.String()); err != nil {
+			if _, err := findShellBinary(shell); err != nil {
 				t.Skipf("%s not available", shell)
 			}
 
@@ -313,7 +321,7 @@ func assertShellSearchOutcome(
 func TestShellSearchTransportProperty(t *testing.T) {
 	for _, shell := range []Shell{ShellBash, ShellZsh, ShellFish} {
 		t.Run(shell.String(), func(t *testing.T) {
-			if _, err := exec.LookPath(shell.String()); err != nil {
+			if _, err := findShellBinary(shell); err != nil {
 				t.Skipf("%s not available", shell)
 			}
 
@@ -537,6 +545,59 @@ func TestInitScript(t *testing.T) {
 			t.Errorf("InitScript(%v) output doesn't contain 'zgod'", s)
 		}
 	}
+}
+
+func findShellBinary(shell Shell) (string, error) {
+	if shell == ShellBash {
+		return findBash()
+	}
+
+	return exec.LookPath(shell.String())
+}
+
+func findBash() (string, error) {
+	if runtime.GOOS != "windows" {
+		return exec.LookPath("bash")
+	}
+
+	if path, err := exec.LookPath("bash"); err == nil && !isWSLBash(path) {
+		return path, nil
+	}
+
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+
+		candidate := filepath.Join(dir, "bash.exe")
+		if isWSLBash(candidate) {
+			continue
+		}
+
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+
+	return "", errBashNotAvailable
+}
+
+// isWSLBash reports whether path is a Windows WSL bash launcher shim, which
+// executes Linux bash inside a VM and cannot use Windows paths or env vars.
+func isWSLBash(path string) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+
+	cleaned := strings.ToLower(filepath.Clean(path))
+	if strings.HasSuffix(cleaned, `\microsoft\windowsapps\bash.exe`) {
+		return true
+	}
+
+	systemRoot := cmp.Or(os.Getenv("SystemRoot"), os.Getenv("WINDIR"), `C:\Windows`)
+	wslSystemBash := filepath.Join(systemRoot, "System32", "bash.exe")
+
+	return cleaned == strings.ToLower(filepath.Clean(wslSystemBash))
 }
 
 func findPowerShell() (string, error) {
@@ -773,7 +834,8 @@ func TestInitScriptCommandGuardsPreventLaunchWhenExecutableMissing(t *testing.T)
 }
 
 func testInitScriptGuardsBash(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	bashBin, err := findBash()
+	if err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -793,7 +855,7 @@ func testInitScriptGuardsBash(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--rcfile", rcPath, "-i")
+	cmd := exec.CommandContext(ctx, bashBin, "--noprofile", "--rcfile", rcPath, "-i")
 	cmd.Dir = tempDir
 	cmd.Env = []string{
 		"HOME=" + tempDir,
@@ -3299,7 +3361,7 @@ func TestInstantExecutePathsRecordSelectedCommand(t *testing.T) {
 }
 
 func testInstantExecutePathsBash(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3706,7 +3768,7 @@ func mustReadFile(t *testing.T, path string) []byte {
 }
 
 func TestBashInitScriptRecordsFullCommandLine(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3740,7 +3802,7 @@ func TestBashInitScriptRecordsFullCommandLine(t *testing.T) {
 }
 
 func TestBashInitScriptIgnoresExistingPromptCommand(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3757,7 +3819,7 @@ func TestBashInitScriptIgnoresExistingPromptCommand(t *testing.T) {
 }
 
 func TestBashInitScriptPreservesLeadingSpaceCommand(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3770,7 +3832,7 @@ func TestBashInitScriptPreservesLeadingSpaceCommand(t *testing.T) {
 }
 
 func TestBashInitScriptDoesNotRecordStaleHistoryLine(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3786,7 +3848,7 @@ func TestBashInitScriptDoesNotRecordStaleHistoryLine(t *testing.T) {
 }
 
 func TestBashInitScriptRecordsStartingDirectory(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3806,7 +3868,7 @@ func TestBashInitScriptRecordsStartingDirectory(t *testing.T) {
 }
 
 func TestBashInitScriptPreservesOriginalPromptCommand(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3828,7 +3890,7 @@ func TestBashInitScriptPreservesOriginalPromptCommand(t *testing.T) {
 }
 
 func TestBashInitScriptPreservesArrayPromptCommand(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3861,7 +3923,7 @@ func TestBashInitScriptPreservesArrayPromptCommand(t *testing.T) {
 }
 
 func TestBashInitScriptPreservesOriginalDebugTrap(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3883,7 +3945,7 @@ func TestBashInitScriptPreservesOriginalDebugTrap(t *testing.T) {
 }
 
 func TestBashInitScriptDoesNotSkipUnderscoreCommands(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3899,7 +3961,7 @@ func TestBashInitScriptDoesNotSkipUnderscoreCommands(t *testing.T) {
 }
 
 func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -3974,9 +4036,14 @@ func TestBashInitScriptRecordsMillisecondTimestamps(t *testing.T) {
 	t.Run("comma decimal locale", func(t *testing.T) {
 		const locale = "sl_SI.UTF-8"
 
+		bashBin, err := findBash()
+		if err != nil {
+			t.Skip("bash not available")
+		}
+
 		probe := exec.CommandContext(
 			t.Context(),
-			"bash",
+			bashBin,
 			"--noprofile",
 			"--norc",
 			"-c",
@@ -4021,7 +4088,7 @@ func assertBashRecordNearNow(t *testing.T, record bashRecord) {
 }
 
 func TestBashInitScriptRecordsDurationAndExitCode(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4047,7 +4114,7 @@ func TestBashInitScriptRecordsDurationAndExitCode(t *testing.T) {
 }
 
 func TestBashInitScriptPassesCommandsThroughStdin(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4076,7 +4143,7 @@ func TestBashInitScriptPassesCommandsThroughStdin(t *testing.T) {
 }
 
 func TestBashInitScriptRecordsZgodCommands(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4091,7 +4158,7 @@ func TestBashInitScriptRecordsZgodCommands(t *testing.T) {
 }
 
 func TestBashInitScriptWithNounset(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4110,7 +4177,7 @@ func TestBashInitScriptWithNounset(t *testing.T) {
 }
 
 func TestBashInitScriptHistoryControl(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4178,7 +4245,7 @@ func TestBashInitScriptHistoryControl(t *testing.T) {
 }
 
 func TestBashInitScriptRecordsExecutedCommandWhenHistoryChanges(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4228,7 +4295,8 @@ func TestBashInitScriptRecordsExecutedCommandWhenHistoryChanges(t *testing.T) {
 }
 
 func TestBashInitScriptExtractsModifiedHistoryLine(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	bashBin, err := findBash()
+	if err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4250,7 +4318,7 @@ func TestBashInitScriptExtractsModifiedHistoryLine(t *testing.T) {
 	for _, tt := range tests {
 		cmd := exec.CommandContext(
 			t.Context(),
-			"bash", "--noprofile", "--norc", "-c",
+			bashBin, "--noprofile", "--norc", "-c",
 			`eval "$1" 2>/dev/null; __zgod_extract_history_command "$2"`,
 			"bash", initScript, tt.line,
 		)
@@ -4267,7 +4335,7 @@ func TestBashInitScriptExtractsModifiedHistoryLine(t *testing.T) {
 }
 
 func TestBashInitScriptIgnoresStartupCommandsAfterInit(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4283,7 +4351,7 @@ func TestBashInitScriptIgnoresStartupCommandsAfterInit(t *testing.T) {
 }
 
 func TestBashInitScriptSurvivesResourcing(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4323,7 +4391,7 @@ func TestBashInitScriptSurvivesResourcing(t *testing.T) {
 }
 
 func TestBashInitScriptPreservesDebugTrapWithSingleQuotes(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4343,7 +4411,7 @@ func TestBashInitScriptPreservesDebugTrapWithSingleQuotes(t *testing.T) {
 }
 
 func TestBashInitScriptReplacesArrayPromptCommand(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := findBash(); err != nil {
 		t.Skip("bash not available")
 	}
 
@@ -4503,7 +4571,12 @@ func runBashInitScript(t *testing.T, opts bashCaptureOptions) bashRunResult {
 		args = append(args, "--noediting")
 	}
 
-	cmd := exec.CommandContext(ctx, "bash", append(args, "--rcfile", rcPath, "-i")...)
+	bashBin, err := findBash()
+	if err != nil {
+		t.Fatalf("findBash() error: %v", err)
+	}
+
+	cmd := exec.CommandContext(ctx, bashBin, append(args, "--rcfile", rcPath, "-i")...)
 	cmd.Dir = tempDir
 	cmd.Env = append(
 		os.Environ(),
@@ -4633,7 +4706,12 @@ func bashWorkingDir(t *testing.T, dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", "pwd")
+	bashBin, err := findBash()
+	if err != nil {
+		t.Fatalf("findBash() error: %v", err)
+	}
+
+	cmd := exec.CommandContext(ctx, bashBin, "--noprofile", "--norc", "-c", "pwd")
 	cmd.Dir = dir
 
 	output, err := cmd.Output()
