@@ -12,7 +12,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/muesli/termenv v0.16.0
 	github.com/spf13/cobra v1.10.2
-	github.com/zigai/strata v0.8.0
+	github.com/zigai/strata v0.9.0
 	golang.org/x/sys v0.48.0
 	modernc.org/sqlite v1.44.3
 	pgregory.net/rapid v1.3.0
