@@ -540,8 +540,7 @@ func isShellSetupLine(line string, s Shell) bool {
 		return false
 	}
 
-	initToken := " init " + s.String()
-	if !strings.Contains(trimmed, initToken) {
+	if !invokesZgodInit(trimmed, s) {
 		return false
 	}
 
@@ -556,6 +555,93 @@ func isShellSetupLine(line string, s Shell) bool {
 	}
 
 	return false
+}
+
+// Other tools share the `init <shell>` syntax, so the command itself must be zgod.
+func invokesZgodInit(line string, s Shell) bool {
+	initArgs := " init " + s.String()
+
+	for start := range line {
+		if !startsCommand(line[:start]) {
+			continue
+		}
+
+		command, rest := cutShellWord(line[start:], s)
+		if strings.HasPrefix(rest, initArgs) && isZgodCommand(command) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func startsCommand(before string) bool {
+	return before == "" ||
+		strings.HasSuffix(before, "(") ||
+		strings.HasSuffix(before, "; ") ||
+		strings.HasSuffix(before, "; and ") ||
+		strings.HasSuffix(before, "& ")
+}
+
+func cutShellWord(text string, s Shell) (string, string) {
+	var (
+		word  strings.Builder
+		quote byte
+	)
+
+	for i := 0; i < len(text); i++ {
+		char := text[i]
+
+		var next byte
+		if i+1 < len(text) {
+			next = text[i+1]
+		}
+
+		switch {
+		case escapesNext(s, quote, char, next):
+			word.WriteByte(next)
+
+			i++
+		case quote != 0 && char == quote:
+			quote = 0
+		case quote == 0 && (char == '\'' || char == '"'):
+			quote = char
+		case quote == 0 && strings.IndexByte(" \t;|&()", char) >= 0:
+			return word.String(), text[i:]
+		default:
+			word.WriteByte(char)
+		}
+	}
+
+	return word.String(), ""
+}
+
+func escapesNext(s Shell, quote byte, char byte, next byte) bool {
+	if s == ShellPowerShell || s == ShellPwsh {
+		return quote == '\'' && char == '\'' && next == '\''
+	}
+
+	if char != '\\' || next == 0 {
+		return false
+	}
+
+	switch quote {
+	case '\'':
+		return s == ShellFish && (next == '\'' || next == '\\')
+	case '"':
+		return next == '"' || next == '\\' || next == '$'
+	}
+
+	return true
+}
+
+func isZgodCommand(command string) bool {
+	name := command[strings.LastIndexAny(command, `/\`)+1:]
+	if strings.Contains(command, `\`) || strings.EqualFold(filepath.Ext(name), ".exe") {
+		return strings.EqualFold(name, "zgod") || strings.EqualFold(name, "zgod.exe")
+	}
+
+	return name == "zgod"
 }
 
 func printRestartHint(w io.Writer, s Shell, configPath string) {

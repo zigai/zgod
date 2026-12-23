@@ -3647,7 +3647,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
 	}
 
-	oldBin := filepath.Join(t.TempDir(), "zgod-old")
+	oldBin := filepath.Join(t.TempDir(), "zgod")
 	t.Setenv("ZGOD_BIN", oldBin)
 
 	if err := Install(io.Discard, ShellBash, "rel/old.toml"); err != nil {
@@ -3673,7 +3673,7 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
 	}
 
-	newBin := filepath.Join(t.TempDir(), "zgod-new")
+	newBin := filepath.Join(t.TempDir(), "zgod")
 	newCfg := filepath.Join(t.TempDir(), "new.toml")
 	t.Setenv("ZGOD_BIN", newBin)
 
@@ -3698,6 +3698,122 @@ func TestInstallReplacesManagedSetupLineOnReinstall(t *testing.T) {
 	if !strings.Contains(content, "# user start\nexport FOO=bar\n") ||
 		!strings.Contains(content, "# user end\n") {
 		t.Fatalf("surrounding rc content not preserved:\n%s", content)
+	}
+}
+
+func TestInstallPreservesOtherToolInitLines(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	const otherTool = `eval "$(zoxide init bash)"` + "\n"
+
+	rcPath := filepath.Join(home, ".bashrc")
+	if err := os.WriteFile(rcPath, []byte(otherTool), 0o644); err != nil {
+		t.Fatalf("WriteFile(%q) error: %v", rcPath, err)
+	}
+
+	for _, bin := range []string{
+		filepath.Join(t.TempDir(), "zgod"),
+		filepath.Join(t.TempDir(), "zgod"),
+	} {
+		t.Setenv("ZGOD_BIN", bin)
+
+		if err := Install(io.Discard, ShellBash, ""); err != nil {
+			t.Fatalf("Install(Bash) error: %v", err)
+		}
+
+		want := otherTool + installBlockHeader + "\n" + setupLine(ShellBash, "", bin) + "\n"
+		if got := string(mustReadFile(t, rcPath)); got != want {
+			t.Fatalf("rc = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestReplaceManagedSetupLineKeepsOtherLines(t *testing.T) {
+	posix := []string{
+		`eval "$(%[1]s init %[2]s)"`,
+		`if command -v %[1]s >/dev/null 2>&1; then eval "$(%[1]s init %[2]s)"; fi`,
+	}
+	powerShell := []string{
+		`Invoke-Expression (& %[1]s init %[2]s)`,
+		`%[1]s init %[2]s | Invoke-Expression`,
+	}
+	formats := map[Shell][]string{
+		ShellBash: posix,
+		ShellZsh:  posix,
+		ShellFish: {
+			`%[1]s init %[2]s | source`,
+			`type -q %[1]s; and %[1]s init %[2]s | source`,
+		},
+		ShellPowerShell: powerShell,
+		ShellPwsh:       powerShell,
+	}
+	tools := []string{
+		"mytool", "zoxide", "starship", "oh-my-posh", "myzgod", "/bin/notzgod", "zgod-extra",
+		"/opt/zgod/mytool",
+	}
+
+	for shell, shellFormats := range formats {
+		lines := []string{
+			"# " + setupLine(shell, "", "zgod"),
+			fmt.Sprintf(`echo "zgod init %s" | source; eval "$x"; Invoke-Expression $x`, shell),
+		}
+
+		for _, format := range shellFormats {
+			for _, tool := range tools {
+				lines = append(lines, fmt.Sprintf(format, tool, shell))
+			}
+		}
+
+		for _, line := range lines {
+			content := installBlockHeader + "\n" + line + "\n"
+			if got, replaced := replaceManagedSetupLine(shell, content, "new", "new"); replaced {
+				t.Errorf("%s: replaced %q: %q", shell, line, got)
+			}
+		}
+	}
+}
+
+func TestReplaceManagedSetupLineReplacesZgodLines(t *testing.T) {
+	bins := []string{
+		"zgod",
+		"/usr/local/bin/zgod",
+		"/tmp/my zgod/bin/zgod",
+		"/tmp/a; b & c (d)/zgod",
+		"/path/o'reilly/zgod",
+		`/tmp/a"b/$dir/zgod`,
+		`C:\Program Files\zgod\zgod.exe`,
+		`C:\Users\o'reilly\ZGod.EXE`,
+	}
+	unquoted := map[Shell][]string{
+		ShellBash:       {`eval "$(/usr/local/bin/zgod init bash)"`},
+		ShellZsh:        {`eval "$(zgod init zsh)"`},
+		ShellFish:       {`zgod init fish | source`, `type -q zgod && zgod init fish | source`},
+		ShellPowerShell: {`Invoke-Expression (& zgod init powershell)`},
+		ShellPwsh: {
+			`zgod init pwsh | Invoke-Expression`,
+			`Invoke-Expression (zgod init pwsh)`,
+		},
+	}
+
+	for shell, lines := range unquoted {
+		for _, config := range []string{"", "/custom/config.toml"} {
+			lines = append(lines, legacySetupLine(shell, config))
+
+			for _, bin := range bins {
+				lines = append(lines, setupLine(shell, config, bin))
+			}
+		}
+
+		for _, line := range lines {
+			content := "before\r\n" + line + "\r\nafter\r\n"
+			want := "before\r\nnew\r\nafter\r\n"
+
+			got, replaced := replaceManagedSetupLine(shell, content, "new", "new")
+			if !replaced || got != want {
+				t.Errorf("%s: line %q: got %q, replaced %t", shell, line, got, replaced)
+			}
+		}
 	}
 }
 
