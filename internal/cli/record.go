@@ -562,7 +562,8 @@ func parseTimestampMS(value string, nowMS int64) (int64, error) {
 			return 0, fmt.Errorf("%w: --ts seconds overflow milliseconds", errUsage)
 		}
 
-		parsed *= recordMillisecondsPerSecond
+		// The unit is explicit, so magnitude must not be re-guessed.
+		return parsed * recordMillisecondsPerSecond, nil
 	}
 
 	return db.NormalizeTimestampMS(parsed), nil

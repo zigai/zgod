@@ -694,6 +694,7 @@ func TestParseTimestampMSRespectsExplicitUnits(t *testing.T) {
 		{raw: "1000000", want: 1_000_000},
 		{raw: "1000s", want: 1_000_000},
 		{raw: "1700000000000", want: 1_700_000_000_000},
+		{raw: "100000000000s", want: 100_000_000_000_000},
 	}
 
 	for _, tt := range tests {
