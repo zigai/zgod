@@ -713,8 +713,16 @@ func rebuildSuggestCachesForImportStageTx(ctx context.Context, tx *sql.Tx) error
 		   COALESCE(lc.ts_ms, MAX(h.ts_ms)),
 		   COALESCE(lc.history_id, MAX(h.id)),
 		   COALESCE(lc.exit_code, 0),
-		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0),
-		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0)
+		   COALESCE((
+		     SELECT s.ts_ms FROM history s
+		     WHERE s.command = h.command AND s.exit_code = 0
+		     ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+		   ), 0),
+		   COALESCE((
+		     SELECT s.id FROM history s
+		     WHERE s.command = h.command AND s.exit_code = 0
+		     ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+		   ), 0)
 		 FROM history h
 		 LEFT JOIN latest_command lc ON lc.command = h.command
 		 WHERE h.command IN (SELECT DISTINCT command FROM import_stage)

@@ -301,6 +301,52 @@ func TestImportHistoryEntriesUpdatesLatestCommandForNewestStagedRow(t *testing.T
 	}
 }
 
+func TestImportHistoryEntriesLastSuccessPairsOneRow(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	entries := []db.HistoryEntry{
+		{TimestampMS: 2000, Command: "repeat"},
+		{TimestampMS: 1000, Command: "repeat"},
+	}
+
+	if _, err = importHistoryEntries(database, entries); err != nil {
+		t.Fatalf("importHistoryEntries() error: %v", err)
+	}
+
+	var (
+		successTimestampMS int64
+		successID          int64
+		wantID             int64
+	)
+
+	row := database.QueryRowContext(
+		context.Background(),
+		`SELECT last_success_ts_ms, last_success_id FROM command_stats WHERE command = ?`,
+		"repeat",
+	)
+	if err = row.Scan(&successTimestampMS, &successID); err != nil {
+		t.Fatalf("reading command_stats: %v", err)
+	}
+
+	row = database.QueryRowContext(
+		context.Background(),
+		`SELECT id FROM history WHERE command = ? AND ts_ms = 2000`,
+		"repeat",
+	)
+	if err = row.Scan(&wantID); err != nil {
+		t.Fatalf("reading newest history row: %v", err)
+	}
+
+	if successTimestampMS != 2000 || successID != wantID {
+		t.Fatalf("last success = (%d, %d), want (2000, %d)", successTimestampMS, successID, wantID)
+	}
+}
+
 func TestImportHistoryEntriesFiltersBeforeStaging(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "history.db")
 

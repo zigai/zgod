@@ -52,7 +52,7 @@ func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
 	ctx := context.Background()
 	entry.TimestampMS = NormalizeTimestampMS(entry.TimestampMS)
 
-	prevCommand, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
+	tail, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
 	if err != nil {
 		return false, err
 	}
@@ -110,7 +110,7 @@ func InsertIfNotExistsTx(tx *sql.Tx, entry HistoryEntry) (bool, error) {
 			return false, err
 		}
 
-		if err := upsertCommandTransitionTx(ctx, tx, prevCommand, entry); err != nil {
+		if err := updateCommandTransitionsTx(ctx, tx, tail, entry); err != nil {
 			return false, err
 		}
 	}
@@ -150,10 +150,25 @@ func (s *HistoryStore) Delete(id int64) error {
 
 	defer func() { _ = tx.Rollback() }()
 
-	var command string
+	var deleted HistoryEntry
 
-	row := tx.QueryRowContext(ctx, `SELECT command FROM history WHERE id = ?`, id)
-	if err = row.Scan(&command); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	row := tx.QueryRowContext(
+		ctx,
+		`SELECT id, ts_ms, exit_code, command, directory, session_id FROM history WHERE id = ?`,
+		id,
+	)
+
+	found := true
+	if err = row.Scan(
+		&deleted.ID,
+		&deleted.TimestampMS,
+		&deleted.ExitCode,
+		&deleted.Command,
+		&deleted.Directory,
+		&deleted.SessionID,
+	); errors.Is(err, sql.ErrNoRows) {
+		found = false
+	} else if err != nil {
 		return fmt.Errorf("reading history entry %d before delete: %w", id, err)
 	}
 
@@ -162,12 +177,18 @@ func (s *HistoryStore) Delete(id int64) error {
 		return fmt.Errorf("deleting history entry %d: %w", id, err)
 	}
 
-	if command != "" {
-		if err := rebuildLatestCommandTx(ctx, tx, command); err != nil {
+	if deleted.Command != "" {
+		if err := rebuildLatestCommandTx(ctx, tx, deleted.Command); err != nil {
 			return err
 		}
 
-		if err := rebuildCommandStatsTx(ctx, tx, command); err != nil {
+		if err := rebuildCommandStatsTx(ctx, tx, deleted.Command); err != nil {
+			return err
+		}
+	}
+
+	if found && deleted.SessionID != "" {
+		if err := deleteCommandTransitionsTx(ctx, tx, deleted); err != nil {
 			return err
 		}
 	}
@@ -369,7 +390,7 @@ func (s *HistoryStore) insert(entry HistoryEntry, pendingName string) (int64, er
 
 	entry.TimestampMS = NormalizeTimestampMS(entry.TimestampMS)
 
-	prevCommand, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
+	tail, err := latestSessionCommandTx(ctx, tx, entry.SessionID)
 	if err != nil {
 		return 0, err
 	}
@@ -399,7 +420,7 @@ func (s *HistoryStore) insert(entry HistoryEntry, pendingName string) (int64, er
 		return 0, err
 	}
 
-	if err := upsertCommandTransitionTx(ctx, tx, prevCommand, entry); err != nil {
+	if err := updateCommandTransitionsTx(ctx, tx, tail, entry); err != nil {
 		return 0, err
 	}
 
@@ -491,31 +512,42 @@ func rebuildLatestCommandTx(ctx context.Context, tx *sql.Tx, command string) err
 	return nil
 }
 
-func latestSessionCommandTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+type sessionTail struct {
+	found   bool
+	id      int64
+	tsMS    int64
+	command string
+}
+
+func latestSessionCommandTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+) (sessionTail, error) {
 	if sessionID == "" {
-		return "", nil
+		return sessionTail{}, nil
 	}
 
-	var command string
+	tail := sessionTail{found: true, id: 0, tsMS: 0, command: ""}
 
 	err := tx.QueryRowContext(
 		ctx,
-		`SELECT command
+		`SELECT id, ts_ms, command
 		 FROM history
 		 WHERE session_id = ?
 		 ORDER BY ts_ms DESC, id DESC
 		 LIMIT 1`,
 		sessionID,
-	).Scan(&command)
+	).Scan(&tail.id, &tail.tsMS, &tail.command)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return sessionTail{}, nil
 	}
 
 	if err != nil {
-		return "", fmt.Errorf("reading latest session command: %w", err)
+		return sessionTail{}, fmt.Errorf("reading latest session command: %w", err)
 	}
 
-	return command, nil
+	return tail, nil
 }
 
 func upsertCommandStatsTx(ctx context.Context, tx *sql.Tx, entry HistoryEntry) error {
@@ -554,7 +586,8 @@ func upsertCommandStatsTx(ctx context.Context, tx *sql.Tx, entry HistoryEntry) e
 		     THEN excluded.last_exit_code ELSE command_stats.last_exit_code END,
 		   last_success_ts_ms = CASE
 		     WHEN excluded.success_count > 0 AND (
-		       excluded.last_success_ts_ms > command_stats.last_success_ts_ms
+		       command_stats.success_count = 0
+		       OR excluded.last_success_ts_ms > command_stats.last_success_ts_ms
 		       OR (
 		         excluded.last_success_ts_ms = command_stats.last_success_ts_ms
 		         AND excluded.last_success_id > command_stats.last_success_id
@@ -563,7 +596,8 @@ func upsertCommandStatsTx(ctx context.Context, tx *sql.Tx, entry HistoryEntry) e
 		     THEN excluded.last_success_ts_ms ELSE command_stats.last_success_ts_ms END,
 		   last_success_id = CASE
 		     WHEN excluded.success_count > 0 AND (
-		       excluded.last_success_ts_ms > command_stats.last_success_ts_ms
+		       command_stats.success_count = 0
+		       OR excluded.last_success_ts_ms > command_stats.last_success_ts_ms
 		       OR (
 		         excluded.last_success_ts_ms = command_stats.last_success_ts_ms
 		         AND excluded.last_success_id > command_stats.last_success_id
@@ -612,8 +646,16 @@ func rebuildCommandStatsTx(ctx context.Context, tx *sql.Tx, command string) erro
 		   COALESCE(lc.ts_ms, MAX(h.ts_ms)),
 		   COALESCE(lc.history_id, MAX(h.id)),
 		   COALESCE(lc.exit_code, 0),
-		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0),
-		   COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0)
+		   COALESCE((
+		     SELECT s.ts_ms FROM history s
+		     WHERE s.command = h.command AND s.exit_code = 0
+		     ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+		   ), 0),
+		   COALESCE((
+		     SELECT s.id FROM history s
+		     WHERE s.command = h.command AND s.exit_code = 0
+		     ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+		   ), 0)
 		 FROM history h
 		 LEFT JOIN latest_command lc ON lc.command = h.command
 		 WHERE h.command = ?
@@ -622,6 +664,243 @@ func rebuildCommandStatsTx(ctx context.Context, tx *sql.Tx, command string) erro
 	)
 	if err != nil {
 		return fmt.Errorf("rebuilding command stats cache for %q: %w", command, err)
+	}
+
+	return nil
+}
+
+func updateCommandTransitionsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	tail sessionTail,
+	entry HistoryEntry,
+) error {
+	if tail.found && (entry.TimestampMS < tail.tsMS ||
+		(entry.TimestampMS == tail.tsMS && entry.ID < tail.id)) {
+		return insertOutOfOrderTransitionsTx(ctx, tx, entry)
+	}
+
+	return upsertCommandTransitionTx(ctx, tx, tail.command, entry)
+}
+
+func insertOutOfOrderTransitionsTx(ctx context.Context, tx *sql.Tx, entry HistoryEntry) error {
+	if entry.SessionID == "" {
+		return nil
+	}
+
+	pred, hasPred, err := sessionNeighborTx(
+		ctx,
+		tx,
+		entry.SessionID,
+		entry.TimestampMS,
+		entry.ID,
+		true,
+	)
+	if err != nil {
+		return err
+	}
+
+	succ, hasSucc, err := sessionNeighborTx(
+		ctx,
+		tx,
+		entry.SessionID,
+		entry.TimestampMS,
+		entry.ID,
+		false,
+	)
+	if err != nil {
+		return err
+	}
+
+	if hasPred && hasSucc {
+		if err := decrementCommandTransitionTx(ctx, tx, pred.Command, succ); err != nil {
+			return err
+		}
+	}
+
+	if hasPred {
+		if err := upsertCommandTransitionTx(ctx, tx, pred.Command, entry); err != nil {
+			return err
+		}
+	}
+
+	if hasSucc {
+		if err := upsertCommandTransitionTx(ctx, tx, entry.Command, succ); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func deleteCommandTransitionsTx(ctx context.Context, tx *sql.Tx, deleted HistoryEntry) error {
+	pred, hasPred, err := sessionNeighborTx(
+		ctx,
+		tx,
+		deleted.SessionID,
+		deleted.TimestampMS,
+		deleted.ID,
+		true,
+	)
+	if err != nil {
+		return err
+	}
+
+	succ, hasSucc, err := sessionNeighborTx(
+		ctx,
+		tx,
+		deleted.SessionID,
+		deleted.TimestampMS,
+		deleted.ID,
+		false,
+	)
+	if err != nil {
+		return err
+	}
+
+	if hasPred {
+		if err := decrementCommandTransitionTx(ctx, tx, pred.Command, deleted); err != nil {
+			return err
+		}
+	}
+
+	if hasSucc {
+		if err := decrementCommandTransitionTx(ctx, tx, deleted.Command, succ); err != nil {
+			return err
+		}
+	}
+
+	if hasPred && hasSucc {
+		if err := upsertCommandTransitionTx(ctx, tx, pred.Command, succ); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func sessionNeighborTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	tsMS int64,
+	id int64,
+	before bool,
+) (HistoryEntry, bool, error) {
+	query := `SELECT id, ts_ms, exit_code, command, directory
+		 FROM history
+		 WHERE session_id = ? AND (ts_ms > ? OR (ts_ms = ? AND id > ?))
+		 ORDER BY ts_ms ASC, id ASC
+		 LIMIT 1`
+	if before {
+		query = `SELECT id, ts_ms, exit_code, command, directory
+		 FROM history
+		 WHERE session_id = ? AND (ts_ms < ? OR (ts_ms = ? AND id < ?))
+		 ORDER BY ts_ms DESC, id DESC
+		 LIMIT 1`
+	}
+
+	var neighbor HistoryEntry
+
+	err := tx.QueryRowContext(ctx, query, sessionID, tsMS, tsMS, id).Scan(
+		&neighbor.ID,
+		&neighbor.TimestampMS,
+		&neighbor.ExitCode,
+		&neighbor.Command,
+		&neighbor.Directory,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return HistoryEntry{}, false, nil
+	}
+
+	if err != nil {
+		return HistoryEntry{}, false, fmt.Errorf("reading session neighbor command: %w", err)
+	}
+
+	return neighbor, true, nil
+}
+
+func decrementCommandTransitionTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	prevCommand string,
+	entry HistoryEntry,
+) error {
+	if prevCommand == "" || prevCommand == entry.Command || entry.ExitCode == commandNotFoundExit {
+		return nil
+	}
+
+	var count, lastTSMS int64
+
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT count, last_ts_ms
+		 FROM command_transition
+		 WHERE prev_command = ? AND directory = ? AND next_command = ?`,
+		prevCommand,
+		entry.Directory,
+		entry.Command,
+	).Scan(&count, &lastTSMS)
+	if errors.Is(err, sql.ErrNoRows) || isMissingTableError(err, "command_transition") {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("reading command transition cache: %w", err)
+	}
+
+	if count <= 1 {
+		if _, err = tx.ExecContext(
+			ctx,
+			`DELETE FROM command_transition
+			 WHERE prev_command = ? AND directory = ? AND next_command = ?`,
+			prevCommand,
+			entry.Directory,
+			entry.Command,
+		); err != nil {
+			return fmt.Errorf("deleting command transition cache row: %w", err)
+		}
+
+		return nil
+	}
+
+	if lastTSMS == entry.TimestampMS {
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(MAX(h.ts_ms), 0)
+			 FROM history h
+			 WHERE h.command = ?
+			   AND h.directory = ?
+			   AND h.exit_code != 127
+			   AND h.session_id != ''
+			   AND (
+			     SELECT p.command
+			     FROM history p
+			     WHERE p.session_id = h.session_id
+			       AND (p.ts_ms < h.ts_ms OR (p.ts_ms = h.ts_ms AND p.id < h.id))
+			     ORDER BY p.ts_ms DESC, p.id DESC
+			     LIMIT 1
+			   ) = ?`,
+			entry.Command,
+			entry.Directory,
+			prevCommand,
+		).Scan(&lastTSMS)
+		if err != nil {
+			return fmt.Errorf("recomputing transition timestamp: %w", err)
+		}
+	}
+
+	if _, err = tx.ExecContext(
+		ctx,
+		`UPDATE command_transition
+		 SET count = count - 1, last_ts_ms = ?
+		 WHERE prev_command = ? AND directory = ? AND next_command = ?`,
+		lastTSMS,
+		prevCommand,
+		entry.Directory,
+		entry.Command,
+	); err != nil {
+		return fmt.Errorf("updating command transition cache: %w", err)
 	}
 
 	return nil

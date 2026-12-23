@@ -145,8 +145,16 @@ SELECT
     COALESCE(lc.ts_ms, MAX(h.ts_ms)) AS last_ts_ms,
     COALESCE(lc.history_id, MAX(h.id)) AS last_id,
     COALESCE(lc.exit_code, 0) AS last_exit_code,
-    COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.ts_ms END), 0) AS last_success_ts_ms,
-    COALESCE(MAX(CASE WHEN h.exit_code = 0 THEN h.id END), 0) AS last_success_id
+    COALESCE((
+        SELECT s.ts_ms FROM history s
+        WHERE s.command = h.command AND s.exit_code = 0
+        ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+    ), 0) AS last_success_ts_ms,
+    COALESCE((
+        SELECT s.id FROM history s
+        WHERE s.command = h.command AND s.exit_code = 0
+        ORDER BY s.ts_ms DESC, s.id DESC LIMIT 1
+    ), 0) AS last_success_id
 FROM history h
 LEFT JOIN latest_command lc ON lc.command = h.command
 GROUP BY h.command;

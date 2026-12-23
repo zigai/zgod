@@ -1237,6 +1237,293 @@ func TestLatestCommandCacheTracksNewestCommand(t *testing.T) {
 	}
 }
 
+func readLastSuccess(t *testing.T, database *sql.DB) (int64, int64) {
+	t.Helper()
+
+	var tsMS, id int64
+
+	row := database.QueryRowContext(
+		t.Context(),
+		`SELECT last_success_ts_ms, last_success_id FROM command_stats WHERE command = ?`,
+		"a",
+	)
+	if err := row.Scan(&tsMS, &id); err != nil {
+		t.Fatalf("reading command_stats for %q: %v", "a", err)
+	}
+
+	return tsMS, id
+}
+
+func TestCommandStatsLastSuccessPairsOneRowAfterRebuild(t *testing.T) {
+	setup := func(t *testing.T) (*sql.DB, string, []int64) {
+		t.Helper()
+
+		dbPath := filepath.Join(t.TempDir(), "test.db")
+
+		database, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open() error: %v", err)
+		}
+
+		repo := NewHistoryStore(database)
+		ids := make([]int64, 0, 3)
+
+		for _, tsMS := range []int64{1, 2, 1} {
+			id, insertErr := repo.Insert(HistoryEntry{TimestampMS: tsMS, Command: "a"})
+			if insertErr != nil {
+				t.Fatalf("Insert(ts=%d) error: %v", tsMS, insertErr)
+			}
+
+			ids = append(ids, id)
+		}
+
+		return database, dbPath, ids
+	}
+
+	t.Run("incremental", func(t *testing.T) {
+		database, _, ids := setup(t)
+
+		defer func() { _ = database.Close() }()
+
+		tsMS, id := readLastSuccess(t, database)
+		if tsMS != 2 || id != ids[1] {
+			t.Fatalf("last success = (%d, %d), want (2, %d)", tsMS, id, ids[1])
+		}
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		database, _, ids := setup(t)
+
+		defer func() { _ = database.Close() }()
+
+		if err := NewHistoryStore(database).Delete(ids[0]); err != nil {
+			t.Fatalf("Delete() error: %v", err)
+		}
+
+		tsMS, id := readLastSuccess(t, database)
+		if tsMS != 2 || id != ids[1] {
+			t.Fatalf("last success after delete = (%d, %d), want (2, %d)", tsMS, id, ids[1])
+		}
+	})
+
+	t.Run("migration", func(t *testing.T) {
+		database, dbPath, ids := setup(t)
+
+		if _, err := database.ExecContext(t.Context(), `PRAGMA user_version = 3`); err != nil {
+			t.Fatalf("rewinding user_version: %v", err)
+		}
+
+		if err := database.Close(); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+
+		database, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open() after rewind error: %v", err)
+		}
+
+		defer func() { _ = database.Close() }()
+
+		tsMS, id := readLastSuccess(t, database)
+		if tsMS != 2 || id != ids[1] {
+			t.Fatalf("last success after migration = (%d, %d), want (2, %d)", tsMS, id, ids[1])
+		}
+	})
+}
+
+type transitionRow struct {
+	prev, next, directory string
+	count, lastTSMS       int64
+}
+
+func readTransitions(t *testing.T, database *sql.DB) []transitionRow {
+	t.Helper()
+
+	rows, err := database.QueryContext(
+		t.Context(),
+		`SELECT prev_command, next_command, directory, count, last_ts_ms
+		 FROM command_transition
+		 ORDER BY prev_command, next_command, directory`,
+	)
+	if err != nil {
+		t.Fatalf("querying command_transition: %v", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var got []transitionRow
+
+	for rows.Next() {
+		var r transitionRow
+		if err := rows.Scan(&r.prev, &r.next, &r.directory, &r.count, &r.lastTSMS); err != nil {
+			t.Fatalf("scanning command_transition: %v", err)
+		}
+
+		got = append(got, r)
+	}
+
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterating command_transition: %v", err)
+	}
+
+	return got
+}
+
+func TestCommandTransitionsFollowSessionOrderForOutOfOrderInserts(t *testing.T) {
+	inserts := map[string]func(*testing.T, *sql.DB, HistoryEntry){
+		"Insert": func(t *testing.T, database *sql.DB, entry HistoryEntry) {
+			t.Helper()
+
+			if _, err := NewHistoryStore(database).Insert(entry); err != nil {
+				t.Fatalf("Insert(%q) error: %v", entry.Command, err)
+			}
+		},
+		"InsertIfNotExistsTx": func(t *testing.T, database *sql.DB, entry HistoryEntry) {
+			t.Helper()
+
+			tx, err := database.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("BeginTx() error: %v", err)
+			}
+
+			defer func() { _ = tx.Rollback() }()
+
+			if _, err := InsertIfNotExistsTx(tx, entry); err != nil {
+				t.Fatalf("InsertIfNotExistsTx(%q) error: %v", entry.Command, err)
+			}
+
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit() error: %v", err)
+			}
+		},
+	}
+
+	for name, insert := range inserts {
+		t.Run(name, func(t *testing.T) {
+			database, err := Open(filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatalf("Open() error: %v", err)
+			}
+
+			defer func() { _ = database.Close() }()
+
+			insert(
+				t,
+				database,
+				HistoryEntry{TimestampMS: 100, Command: "a", SessionID: "s1", Directory: "/d1"},
+			)
+			insert(
+				t,
+				database,
+				HistoryEntry{TimestampMS: 300, Command: "c", SessionID: "s1", Directory: "/d3"},
+			)
+			insert(
+				t,
+				database,
+				HistoryEntry{TimestampMS: 200, Command: "b", SessionID: "s1", Directory: "/d2"},
+			)
+
+			want := []transitionRow{
+				{prev: "a", next: "b", directory: "/d2", count: 1, lastTSMS: 200},
+				{prev: "b", next: "c", directory: "/d3", count: 1, lastTSMS: 300},
+			}
+			if got := readTransitions(t, database); !slices.Equal(got, want) {
+				t.Fatalf("transitions = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestDeleteRebuildsCommandTransitions(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	repo := NewHistoryStore(database)
+	ids := make([]int64, 0, 3)
+
+	for i, command := range []string{"a", "b", "c"} {
+		id, err := repo.Insert(HistoryEntry{
+			TimestampMS: int64(100 * (i + 1)),
+			Command:     command,
+			SessionID:   "s1",
+			Directory:   "/d1",
+		})
+		if err != nil {
+			t.Fatalf("Insert(%q) error: %v", command, err)
+		}
+
+		ids = append(ids, id)
+	}
+
+	if err := repo.Delete(ids[1]); err != nil {
+		t.Fatalf("Delete(b) error: %v", err)
+	}
+
+	want := []transitionRow{{prev: "a", next: "c", directory: "/d1", count: 1, lastTSMS: 300}}
+	if got := readTransitions(t, database); !slices.Equal(got, want) {
+		t.Fatalf("transitions after deleting b = %+v, want %+v", got, want)
+	}
+
+	if err := repo.Delete(ids[0]); err != nil {
+		t.Fatalf("Delete(a) error: %v", err)
+	}
+
+	if got := readTransitions(t, database); len(got) != 0 {
+		t.Fatalf("transitions after deleting a = %+v, want none", got)
+	}
+
+	// Splitting a shared transition across two sessions decrements count and updates last_ts_ms.
+	for _, entry := range []HistoryEntry{
+		{TimestampMS: 100, Command: "x", SessionID: "s2", Directory: "/d"},
+		{TimestampMS: 200, Command: "z", SessionID: "s2", Directory: "/d"},
+		{TimestampMS: 400, Command: "x", SessionID: "s3", Directory: "/d"},
+		{TimestampMS: 600, Command: "z", SessionID: "s3", Directory: "/d"},
+		{TimestampMS: 500, Command: "y", SessionID: "s3", Directory: "/d"},
+	} {
+		if _, err := repo.Insert(entry); err != nil {
+			t.Fatalf("Insert(%q) error: %v", entry.Command, err)
+		}
+	}
+
+	wantShared := []transitionRow{
+		{prev: "x", next: "y", directory: "/d", count: 1, lastTSMS: 500},
+		{prev: "x", next: "z", directory: "/d", count: 1, lastTSMS: 200},
+		{prev: "y", next: "z", directory: "/d", count: 1, lastTSMS: 600},
+	}
+	if got := readTransitions(t, database); !slices.Equal(got, wantShared) {
+		t.Fatalf("shared transitions = %+v, want %+v", got, wantShared)
+	}
+}
+
+func TestCommandStatsRecordsNegativeTimestampSuccessAfterFailure(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	defer func() { _ = database.Close() }()
+
+	repo := NewHistoryStore(database)
+
+	if _, err := repo.Insert(HistoryEntry{TimestampMS: -2, ExitCode: 1, Command: "a"}); err != nil {
+		t.Fatalf("Insert(failure) error: %v", err)
+	}
+
+	successID, err := repo.Insert(HistoryEntry{TimestampMS: -1, Command: "a"})
+	if err != nil {
+		t.Fatalf("Insert(success) error: %v", err)
+	}
+
+	tsMS, id := readLastSuccess(t, database)
+	if tsMS != -1 || id != successID {
+		t.Fatalf("last success = (%d, %d), want (-1, %d)", tsMS, id, successID)
+	}
+}
+
 func TestIsBusyErrorRecognizesSQLiteBusy(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "busy.db")
 	ctx := context.Background()
