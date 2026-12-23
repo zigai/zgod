@@ -732,7 +732,14 @@ func (s *HistoryStore) collectGlobalSuggestions(
 		     THEN last_ts_ms
 		     ELSE last_success_ts_ms
 		   END DESC,
-		   last_id DESC`
+		   CASE
+		     WHEN last_exit_code IN (130, 143) AND (
+		       last_ts_ms > last_success_ts_ms
+		       OR (last_ts_ms = last_success_ts_ms AND last_id > last_success_id)
+		     )
+		     THEN last_id
+		     ELSE last_success_id
+		   END DESC`
 
 	err := s.scanSuggestions(ctx, query, nil, true, collector)
 	if !isMissingTableError(err, "command_stats") {
@@ -806,11 +813,19 @@ func directorySubtreeClause(root string) (string, []any) {
 }
 
 func directorySubtreeClauseColumn(column string, root string) (string, []any) {
+	if root == "" {
+		return "0 = 1", nil
+	}
+
 	base := strings.TrimRight(root, pathSeparators)
 	clauses := make([]string, 0, 1+len(pathSeparators))
-	clauses = append(clauses, column+" = ?")
 	args := make([]any, 0, 1+2*len(pathSeparators))
-	args = append(args, base)
+
+	// The filesystem root trims to "", which as an equality would match unknown directories.
+	if base != "" {
+		clauses = append(clauses, column+" = ?")
+		args = append(args, base)
+	}
 
 	for _, sep := range pathSeparators {
 		clauses = append(clauses, "("+column+" >= ? AND "+column+" < ?)")

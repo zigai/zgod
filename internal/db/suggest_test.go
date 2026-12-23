@@ -1,6 +1,7 @@
 package db
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -628,6 +629,115 @@ func TestHistoryStoreSuggestExcludesRepoCDAndMissingCDTargets(t *testing.T) {
 
 	if len(gotSub) != 0 {
 		t.Fatalf("Suggest(sub cd) = %v, want empty", gotSub)
+	}
+}
+
+func TestHistoryStoreSuggestFilesystemRootRepoExcludesEmptyDirectory(t *testing.T) {
+	repo := openSuggestTestStore(t)
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, Command: "in root", Directory: "/"},
+		{TimestampMS: 200, Command: "in child", Directory: "/a"},
+		{TimestampMS: 300, Command: "no directory", Directory: ""},
+	})
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{RepoRoot: "/", Limit: 3})
+	if err != nil {
+		t.Fatalf("Suggest() error: %v", err)
+	}
+
+	want := []string{"in child", "in root", "no directory"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Suggest() = %v, want %v", got, want)
+	}
+}
+
+func TestHistoryStoreSuggestGlobalTiesUseTheRankedRun(t *testing.T) {
+	tests := []struct {
+		name     string
+		exitCode int
+		tsMS     int64
+		want     []string
+	}{
+		{name: "later failure is ignored", exitCode: 1, tsMS: 500, want: []string{"cmdB", "cmdA"}},
+		{
+			name:     "SIGINT at the same time counts",
+			exitCode: 130,
+			tsMS:     100,
+			want:     []string{"cmdA", "cmdB"},
+		},
+		{name: "later SIGTERM counts", exitCode: 143, tsMS: 500, want: []string{"cmdA", "cmdB"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := openSuggestTestStore(t)
+			insertSuggestFixture(t, repo, []HistoryEntry{
+				{TimestampMS: 100, Command: "cmdA"},
+				{TimestampMS: 100, Command: "cmdB"},
+				{TimestampMS: tc.tsMS, ExitCode: tc.exitCode, Command: "cmdA"},
+			})
+
+			got, err := repo.Suggest(t.Context(), SuggestOptions{Limit: 2})
+			if err != nil {
+				t.Fatalf("Suggest() error: %v", err)
+			}
+
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("Suggest() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHistoryStoreSuggestKeepsNamedUserHomeCDTarget(t *testing.T) {
+	repo := openSuggestTestStore(t)
+	cwd := t.TempDir()
+	insertSuggestFixture(t, repo, []HistoryEntry{
+		{TimestampMS: 100, Command: "cd ~root", Directory: cwd},
+	})
+
+	got, err := repo.Suggest(t.Context(), SuggestOptions{CWD: cwd, Prefix: "cd ", Limit: 5})
+	if err != nil {
+		t.Fatalf("Suggest() error: %v", err)
+	}
+
+	if !slices.Equal(got, []string{"cd ~root"}) {
+		t.Fatalf("Suggest() = %v, want [cd ~root]", got)
+	}
+}
+
+func TestScoreSuggestCandidateSaturatesExtremeAges(t *testing.T) {
+	tests := []struct {
+		name   string
+		counts suggestCandidate
+	}{
+		{name: "cwd", counts: suggestCandidate{cwdRuns: 2}},
+		{name: "repo", counts: suggestCandidate{repoRuns: 2}},
+		{name: "session", counts: suggestCandidate{sessionRuns: 2}},
+		{name: "global", counts: suggestCandidate{globalRuns: 2}},
+		{name: "directory transition", counts: suggestCandidate{transitionDirCount: 2}},
+		{name: "global transition", counts: suggestCandidate{transitionGlobalCount: 2}},
+		{name: "one-off", counts: suggestCandidate{globalRuns: 1, transitionDirCount: 1}},
+	}
+
+	scoreAt := func(c suggestCandidate, tsMS int64) float64 {
+		c.globalLastTSMS, c.globalLastOKTSMS = tsMS, tsMS
+		c.cwdLastTSMS, c.cwdLastOKTSMS = tsMS, tsMS
+		c.repoLastTSMS, c.repoLastOKTSMS = tsMS, tsMS
+		c.sessionLastTSMS = tsMS
+		c.transitionDirLastTSMS, c.transitionGlobalLastTSMS = tsMS, tsMS
+
+		return scoreSuggestCandidate(&c, math.MaxInt64)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The age from 0 is already the largest representable one.
+			got, want := scoreAt(tc.counts, math.MinInt64), scoreAt(tc.counts, 0)
+			if got != want {
+				t.Fatalf("score = %v, want %v", got, want)
+			}
+		})
 	}
 }
 

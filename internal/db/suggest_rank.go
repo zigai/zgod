@@ -211,16 +211,16 @@ func scoreSuggestCandidate(c *suggestCandidate, refMS int64) float64 {
 
 	if c.cwdRuns > 0 {
 		ts := max(c.cwdLastTSMS, c.cwdLastOKTSMS)
-		score += scopeWeightCWD * scopeFrecency(c.cwdRuns, refMS-ts)
+		score += scopeWeightCWD * scopeFrecency(c.cwdRuns, saturatingAgeMS(refMS, ts))
 	}
 
 	if c.repoRuns > 0 {
 		ts := max(c.repoLastTSMS, c.repoLastOKTSMS)
-		score += scopeWeightRepo * scopeFrecency(c.repoRuns, refMS-ts)
+		score += scopeWeightRepo * scopeFrecency(c.repoRuns, saturatingAgeMS(refMS, ts))
 	}
 
 	if c.sessionRuns > 0 {
-		ageMS := max(refMS-c.sessionLastTSMS, 0)
+		ageMS := saturatingAgeMS(refMS, c.sessionLastTSMS)
 		score += scopeWeightSession * (1.0 + math.Log1p(float64(c.sessionRuns))) * recencyDecay(
 			ageMS,
 			halfLifeSessionMS,
@@ -233,23 +233,23 @@ func scoreSuggestCandidate(c *suggestCandidate, refMS int64) float64 {
 			ts = c.globalLastTSMS
 		}
 
-		score += scopeWeightGlobal * scopeFrecency(c.globalRuns, refMS-ts)
+		score += scopeWeightGlobal * scopeFrecency(c.globalRuns, saturatingAgeMS(refMS, ts))
 	}
 
 	if c.transitionDirCount > 0 {
-		ageMS := max(refMS-c.transitionDirLastTSMS, 0)
+		ageMS := saturatingAgeMS(refMS, c.transitionDirLastTSMS)
 		score += scopeWeightTransitionDir * math.Log1p(float64(c.transitionDirCount)) *
 			(transitionDecayFloor + transitionDecaySpan*recencyDecay(ageMS, halfLifeTransitionMS))
 	}
 
 	if c.transitionGlobalCount > 0 {
-		ageMS := max(refMS-c.transitionGlobalLastTSMS, 0)
+		ageMS := saturatingAgeMS(refMS, c.transitionGlobalLastTSMS)
 		score += scopeWeightTransitionGlobal * math.Log1p(float64(c.transitionGlobalCount)) *
 			(transitionDecayFloor + transitionDecaySpan*recencyDecay(ageMS, halfLifeTransitionMS))
 	}
 
 	if c.globalRuns == 1 {
-		ageMS := max(refMS-candidateEffectiveTSMS(c), 0)
+		ageMS := saturatingAgeMS(refMS, candidateEffectiveTSMS(c))
 		if ageMS > oneOffStaleAgeMS {
 			score *= oneOffStaleMultiplier
 		} else if ageMS > oneOffGraceAgeMS {
@@ -266,6 +266,18 @@ func scoreSuggestCandidate(c *suggestCandidate, refMS int64) float64 {
 	}
 
 	return score
+}
+
+func saturatingAgeMS(refMS int64, tsMS int64) int64 {
+	if tsMS >= refMS {
+		return 0
+	}
+
+	if tsMS < 0 && refMS > math.MaxInt64+tsMS {
+		return math.MaxInt64
+	}
+
+	return refMS - tsMS
 }
 
 func scopeFrecency(runs int, ageMS int64) float64 {
@@ -336,6 +348,9 @@ func isMissingCDTarget(command string, cwd string, homeDir string) bool {
 		}
 
 		resolved = filepath.Join(homeDir, target[2:])
+	case strings.HasPrefix(target, "~"):
+		// Only the shell can expand forms such as ~user.
+		return false
 	case !filepath.IsAbs(target):
 		resolved = filepath.Join(cwd, target)
 	}
