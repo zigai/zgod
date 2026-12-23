@@ -701,6 +701,34 @@ func TestApplyLoadedEntriesSearchesCollapsedMultilineCommands(t *testing.T) {
 	}
 }
 
+func TestApplyLoadedEntriesHidesMultilineCommands(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Display.HideMultiline = true
+
+	m := &Model{
+		input: textinput.New(),
+		cfg:   cfg,
+		mode:  match.ModeFuzzy,
+	}
+
+	m.applyLoadedEntries([]db.HistoryEntry{
+		{ID: 1, TimestampMS: 4000, Command: "echo a\necho b"},
+		{ID: 2, TimestampMS: 3000, Command: "echo a\recho b"},
+		{ID: 3, TimestampMS: 2000, Command: "echo a\r\necho b"},
+		{ID: 4, TimestampMS: 1000, Command: "echo single"},
+	}, nil, true)
+
+	if len(m.displayEntries) != 1 {
+		t.Fatalf("len(displayEntries) = %d, want 1", len(m.displayEntries))
+	}
+
+	if got, want := m.displayEntries[0].Entry.Command, "echo single"; got != want {
+		t.Fatalf("displayEntries[0].Command = %q, want %q", got, want)
+	}
+}
+
 func TestAcceptDefersWhenQueryHasNoMatchesAndFullHistoryStillLoading(t *testing.T) {
 	t.Parallel()
 

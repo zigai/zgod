@@ -560,7 +560,7 @@ func (m *Model) prepareEntries(entries []db.HistoryEntry) []db.HistoryEntry {
 	if m.cfg.Display.HideMultiline {
 		filtered := entries[:0:0]
 		for _, e := range entries {
-			if !strings.Contains(e.Command, "\n") {
+			if !strings.ContainsAny(e.Command, "\r\n") {
 				filtered = append(filtered, e)
 			}
 		}
