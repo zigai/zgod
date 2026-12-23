@@ -190,7 +190,7 @@ type commandTokenizer struct {
 	inComment              bool
 	escaped                bool
 	hasToken               bool
-	substitutionDepth      int
+	parenDepth             int
 	heredocs               []heredoc
 	expectHeredocDelimiter bool
 	heredocStripTabs       bool
@@ -1801,23 +1801,8 @@ func tokenizeShellCommand(command string) ([]commandToken, error) {
 
 func tokenizeCommand(command string, shellSyntax bool) ([]commandToken, error) {
 	runes := []rune(command)
-	tokenizer := commandTokenizer{
-		runes:                  runes,
-		tokens:                 make([]commandToken, 0, len(runes)),
-		current:                strings.Builder{},
-		token:                  zeroCommandToken(),
-		shellSyntax:            shellSyntax,
-		inSingleQuote:          false,
-		inDoubleQuote:          false,
-		inBacktick:             false,
-		inComment:              false,
-		escaped:                false,
-		hasToken:               false,
-		substitutionDepth:      0,
-		heredocs:               nil,
-		expectHeredocDelimiter: false,
-		heredocStripTabs:       false,
-	}
+	tokenizer := newCommandTokenizer(runes, shellSyntax)
+	tokenizer.tokens = make([]commandToken, 0, len(runes))
 
 	for index := 0; index < len(runes); {
 		index += tokenizer.consumeRune(index)
@@ -1838,6 +1823,26 @@ func tokenizeCommand(command string, shellSyntax bool) ([]commandToken, error) {
 	}
 
 	return tokenizer.tokens, nil
+}
+
+func newCommandTokenizer(runes []rune, shellSyntax bool) commandTokenizer {
+	return commandTokenizer{
+		runes:                  runes,
+		tokens:                 nil,
+		current:                strings.Builder{},
+		token:                  zeroCommandToken(),
+		shellSyntax:            shellSyntax,
+		inSingleQuote:          false,
+		inDoubleQuote:          false,
+		inBacktick:             false,
+		inComment:              false,
+		escaped:                false,
+		hasToken:               false,
+		parenDepth:             0,
+		heredocs:               nil,
+		expectHeredocDelimiter: false,
+		heredocStripTabs:       false,
+	}
 }
 
 func commandTokenTexts(tokens []commandToken) []string {
@@ -1863,13 +1868,10 @@ func (t *commandTokenizer) consumeRune(index int) int {
 		t.consumeEscapedRune(char)
 	case t.inSingleQuote:
 		t.consumeSingleQuotedRune(char)
-	case t.inDoubleQuote:
-		t.consumeDoubleQuotedRune(index)
 	case t.inBacktick:
-		t.write(char)
-		t.inBacktick = char != '`'
-	case t.substitutionDepth > 0:
-		t.consumeSubstitutionRune(char)
+		return t.consumeBacktickRune(index)
+	case t.inDoubleQuote:
+		return t.consumeDoubleQuotedRune(index)
 	default:
 		return t.consumeUnquotedRune(index)
 	}
@@ -1917,7 +1919,22 @@ func (t *commandTokenizer) consumeSingleQuotedRune(char rune) {
 	t.write(char)
 }
 
-func (t *commandTokenizer) consumeDoubleQuotedRune(index int) {
+func (t *commandTokenizer) consumeBacktickRune(index int) int {
+	char := t.runes[index]
+	t.write(char)
+
+	if char == '\\' && index+1 < len(t.runes) {
+		t.write(t.runes[index+1])
+
+		return twoRuneOperatorLength
+	}
+
+	t.inBacktick = char != '`'
+
+	return 1
+}
+
+func (t *commandTokenizer) consumeDoubleQuotedRune(index int) int {
 	char := t.runes[index]
 
 	switch char {
@@ -1928,18 +1945,38 @@ func (t *commandTokenizer) consumeDoubleQuotedRune(index int) {
 	default:
 		t.markDollar(index)
 		t.write(char)
+
+		if !t.shellSyntax {
+			return 1
+		}
+
+		// Quotes inside a substitution do not pair with the enclosing quote.
+		if char == '$' && t.peek(index) == '(' {
+			t.write('(')
+
+			return twoRuneOperatorLength + t.consumeSubstitution(index+twoRuneOperatorLength)
+		}
+
+		t.inBacktick = char == '`'
 	}
+
+	return 1
 }
 
-func (t *commandTokenizer) consumeSubstitutionRune(char rune) {
-	t.write(char)
+// consumeSubstitution copies an open substitution through its closing parenthesis. A nested
+// tokenizer finds that parenthesis so quotes, comments, and heredocs cannot misplace it.
+func (t *commandTokenizer) consumeSubstitution(start int) int {
+	body := newCommandTokenizer(t.runes, true)
 
-	switch char {
-	case '(':
-		t.substitutionDepth++
-	case ')':
-		t.substitutionDepth--
+	end := start
+	for end < len(t.runes) && body.parenDepth >= 0 {
+		end += body.consumeRune(end)
 	}
+
+	t.current.WriteString(string(t.runes[start:end]))
+	t.token.dynamic = true
+
+	return end - start
 }
 
 func (t *commandTokenizer) consumeUnquotedRune(index int) int {
@@ -2037,19 +2074,21 @@ func (t *commandTokenizer) consumeGroupingRune(index int) int {
 	case char == '$' && t.peek(index) == '(':
 		t.write('$')
 		t.write('(')
-		t.substitutionDepth = 1
-		t.token.dynamic = true
 
-		return twoRuneOperatorLength
+		return twoRuneOperatorLength + t.consumeSubstitution(index+twoRuneOperatorLength)
 	case char == '(' && t.hasToken && !t.token.quoted &&
 		(t.current.String() == "<" || t.current.String() == ">"):
 		t.write(char)
-		t.substitutionDepth = 1
-		t.token.dynamic = true
+
+		return 1 + t.consumeSubstitution(index+1)
+	case char == '(':
+		t.parenDepth++
+		t.emitOperator("(")
 
 		return 1
-	case char == '(' || char == ')':
-		t.emitOperator(string(char))
+	case char == ')':
+		t.parenDepth--
+		t.emitOperator(")")
 
 		return 1
 	default:

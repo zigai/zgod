@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -650,4 +651,43 @@ func TestCommandReferencesExistingPathsQuoteAwareVariables(t *testing.T) {
 		"cd $IMPORT_TEST_UNSET_DIR && cat /missing/x": false,
 		"cd $IMPORT_TEST_DIR/src && cat inner.txt":    true,
 	})
+}
+
+func TestCommandReferencesExistingPathsAfterSubstitutions(t *testing.T) {
+	baseDir := newPathFixtureDirectory(t)
+
+	assertCommandPathResults(t, baseDir, map[string]bool{
+		`echo $(echo ")") && cat existing.txt`:                                true,
+		`echo $(echo ")") && cat /definitely/missing`:                         false,
+		`echo $(echo ')') && cat missing.txt`:                                 false,
+		`echo $(echo \)) && cat missing.txt`:                                  false,
+		`echo $(echo \() && cat missing.txt`:                                  false,
+		`echo $(echo \") && cat missing.txt`:                                  false,
+		`echo $(echo "a\")b") && cat missing.txt`:                             false,
+		`echo $(echo '\') && cat missing.txt`:                                 false,
+		`echo $(echo "$(echo ')')") && cat missing.txt`:                       false,
+		"echo $(echo `echo ')'`) && cat missing.txt":                          false,
+		`echo "$(echo '"')" && cat missing.txt`:                               false,
+		"echo \"`echo '\"'`\" && cat missing.txt":                             false,
+		"diff <(echo \")\") x && cat missing.txt":                             false,
+		"echo $((1+(2))) && cat missing.txt":                                  false,
+		"echo $(echo hi # isn't )\n) && cat missing.txt":                      false,
+		"echo $(cat <<EOF\nisn't )\nEOF\n) && cat missing.txt":                false,
+		"git commit -m \"$(cat <<'EOF'\nisn't )\nEOF\n)\" && cat missing.txt": false,
+		`echo $(echo ")`: true,
+	})
+}
+
+func TestTokenizeShellCommandKeepsSubstitutionInOneToken(t *testing.T) {
+	tokens, err := tokenizeShellCommand(`echo $(echo ")" "$(echo ')')") done`)
+	if err != nil {
+		t.Fatalf("tokenizeShellCommand() error: %v", err)
+	}
+
+	got := commandTokenTexts(tokens)
+	want := []string{"echo", `$(echo ")" "$(echo ')')")`, "done"}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("tokenizeShellCommand() = %q, want %q", got, want)
+	}
 }
