@@ -13,7 +13,7 @@ require (
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/creack/pty v1.1.24
 	github.com/spf13/cobra v1.10.2
-	github.com/zigai/naja v0.2.2
+	github.com/zigai/naja v0.3.0
 	github.com/zigai/strata v0.10.0
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.44.3
