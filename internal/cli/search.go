@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/term"
-	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
+	"github.com/zigai/naja"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -53,7 +53,8 @@ func registerSearchCommand(root *cobra.Command) {
 	}
 	searchCmd.Flags().Bool("cwd", false, "Filter by current directory")
 	searchCmd.Flags().
-		IntP("height", "h", 0, "Visible result lines in `1-1000` (default 15)")
+		IntP("height", "h", 0, "Visible result lines in `1-1000`")
+	naja.SetDefaultText(searchCmd.Flags().Lookup("height"), strconv.Itoa(searchDefaultHeight))
 	searchCmd.Flags().StringP("query", "q", "", "Initial search `text`")
 	searchCmd.Flags().
 		Bool("json", false, "Print matching history records as JSON without opening the UI")
@@ -65,7 +66,8 @@ func registerSearchCommand(root *cobra.Command) {
 			"Match mode `fuzzy|regex|glob`: fuzzy (approximate), regex (regular expression), glob (wildcards)",
 		)
 	searchCmd.Flags().
-		IntP("limit", "l", 0, "Maximum matching records to print in `1-100000` (default 1000)")
+		IntP("limit", "l", 0, "Maximum matching records to print in `1-100000`")
+	naja.SetDefaultText(searchCmd.Flags().Lookup("limit"), strconv.Itoa(defaultSearchLimit))
 	searchCmd.Flags().
 		Bool("shell", false, "Return select/execute on the first line and the selected command below; success exits 0")
 	_ = searchCmd.RegisterFlagCompletionFunc(
@@ -177,7 +179,7 @@ func doSearch(cmd *cobra.Command, cfg config.Config) (int, error) {
 		tea.WithoutSignalHandler(),
 		tea.WithInput(session.ttyIn),
 		tea.WithOutput(session.ttyOut),
-		tea.WithMouseCellMotion(),
+		tea.WithColorProfile(detectColorProfile()),
 	)
 
 	finalModel, err := p.Run()
@@ -246,19 +248,6 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 		}
 	}()
 
-	// A preset profile stops NewOutput from probing the terminal before detectColorProfile does.
-	output := termenv.NewOutput(ttyOut, termenv.WithProfile(termenv.Ascii))
-	output.Profile = detectColorProfile(output)
-	profile := output.Profile
-
-	termenv.SetDefaultOutput(output)
-
-	lipgloss.SetColorProfile(profile)
-
-	renderer := lipgloss.NewRenderer(ttyOut, termenv.WithProfile(profile))
-	renderer.SetColorProfile(profile)
-	lipgloss.SetDefaultRenderer(renderer)
-
 	cwd := currentWorkingDir(cmd.ErrOrStderr())
 
 	homeDir, err := os.UserHomeDir()
@@ -298,25 +287,28 @@ func prepareSearchSession(cmd *cobra.Command, cfg config.Config) (searchSession,
 	}, nil
 }
 
-func detectColorProfile(out *termenv.Output) termenv.Profile {
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" || out.EnvNoColor() {
-		return termenv.Ascii
+func detectColorProfile() colorprofile.Profile {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" ||
+		(os.Getenv("CLICOLOR") == "0" && os.Getenv("CLICOLOR_FORCE") == "") {
+		return colorprofile.ASCII
 	}
 
-	if out.EnvColorProfile() != termenv.Ascii {
-		return termenv.ANSI
+	envProfile := colorprofile.Env(os.Environ())
+	if envProfile != colorprofile.Unknown && envProfile != colorprofile.NoTTY &&
+		envProfile != colorprofile.ASCII {
+		return colorprofile.ANSI
 	}
 
-	// termenv doesn't recognize every modern terminal in its static tables.
+	// colorprofile doesn't recognize every modern terminal in its static tables.
 	colorterm := os.Getenv("COLORTERM")
 
 	termEnv := os.Getenv("TERM")
 	if colorterm == "truecolor" || colorterm == "24bit" || strings.Contains(termEnv, "ghostty") ||
 		strings.Contains(termEnv, "256color") || strings.Contains(termEnv, "xterm") {
-		return termenv.ANSI
+		return colorprofile.ANSI
 	}
 
-	return termenv.Ascii
+	return colorprofile.ASCII
 }
 
 func drainPendingRecordsForSearch(dbPath string) error {

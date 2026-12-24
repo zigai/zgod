@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/colorprofile"
 	"github.com/creack/pty"
-	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 
 	"github.com/zigai/zgod/internal/config"
@@ -457,47 +457,33 @@ func TestSearchShortFlagsAndModeCompletion(t *testing.T) {
 }
 
 func TestDetectColorProfileHonorsNoColorEnv(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("pty tests need a Unix terminal")
-	}
-
-	master, slave, err := pty.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = master.Close()
-		_ = slave.Close()
-	}()
-
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR", "")
 
-	out := termenv.NewOutput(slave)
-	if got := detectColorProfile(out); got != termenv.ANSI {
+	if got := detectColorProfile(); got != colorprofile.ANSI {
 		t.Fatalf("default profile = %v, want ANSI", got)
 	}
 
 	t.Setenv("NO_COLOR", "1")
 
-	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
-		t.Fatalf("NO_COLOR=1 profile = %v, want Ascii", got)
+	if got := detectColorProfile(); got != colorprofile.ASCII {
+		t.Fatalf("NO_COLOR=1 profile = %v, want ASCII", got)
 	}
 
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("CLICOLOR", "0")
 
-	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
-		t.Fatalf("CLICOLOR=0 profile = %v, want Ascii", got)
+	if got := detectColorProfile(); got != colorprofile.ASCII {
+		t.Fatalf("CLICOLOR=0 profile = %v, want ASCII", got)
 	}
 
 	t.Setenv("CLICOLOR", "")
 	t.Setenv("TERM", "dumb")
 
-	if got := detectColorProfile(termenv.NewOutput(slave)); got != termenv.Ascii {
-		t.Fatalf("TERM=dumb profile = %v, want Ascii", got)
+	if got := detectColorProfile(); got != colorprofile.ASCII {
+		t.Fatalf("TERM=dumb profile = %v, want ASCII", got)
 	}
 }
 

@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -248,7 +248,7 @@ func NewModel(cfg config.Config, store *db.HistoryStore, opts ModelOptions) *Mod
 	ti := textinput.New()
 	ti.Focus()
 	ti.CharLimit = 256
-	ti.Width = width - 4
+	ti.SetWidth(width - 4)
 	ti.Prompt = ""
 	ti.KeyMap = textinput.KeyMap{} //nolint:exhaustruct_v5 // disable textinput internal keybindings
 	ti.SetValue(opts.InitialQuery)
@@ -347,15 +347,24 @@ func (m *Model) Execute() bool {
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
 		textinput.Blink,
-		tea.EnableMouseAllMotion,
 		m.loadEntriesCmd(m.startupLimit(), false, m.historyLoadGen),
 	)
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
+	case tea.PasteMsg:
+		m.statusMsg = ""
+		m.ensureKeymap()
+		m.resolver.Reset()
+
+		if !m.showHelp && !m.showPreview {
+			m.insertQueryRunes([]rune(msg.Content))
+		}
+
+		return m, nil
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 	case tea.WindowSizeMsg:
@@ -376,7 +385,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.height = available
-		m.input.Width = max(m.width-4, 1)
+		m.input.SetWidth(max(m.width-4, 1))
 		m.clampOriginY(m.panelLayout().panelHeight)
 
 		return m, nil
@@ -775,19 +784,9 @@ func (m *Model) activeScopes() []keymap.Scope {
 	}
 }
 
-func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	m.statusMsg = ""
 	m.ensureKeymap()
-
-	if msg.Paste {
-		m.resolver.Reset()
-
-		if !m.showHelp && !m.showPreview {
-			m.insertQueryRunes(queryRunesFromKey(msg))
-		}
-
-		return m, nil
-	}
 
 	res := m.resolver.Step(m.activeScopes(), msg)
 	if len(res.Flushed) > 0 && !m.showHelp && !m.showPreview {
@@ -816,12 +815,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
-func queryRunesFromKey(msg tea.KeyMsg) []rune {
-	if msg.Type == tea.KeySpace {
+func queryRunesFromKey(msg tea.KeyPressMsg) []rune {
+	if msg.Code == tea.KeySpace && msg.Text == "" {
 		return []rune{' '}
 	}
 
-	return msg.Runes
+	return []rune(msg.Text)
 }
 
 func compileKeymap(keys config.KeysConfig) *keymap.Keymap {

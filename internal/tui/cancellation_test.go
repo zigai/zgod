@@ -4,9 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
-
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/zigai/zgod/internal/config"
 )
@@ -18,8 +17,8 @@ func TestInterruptBypassesTransientViews(t *testing.T) {
 			m.showHelp = overlay == "help"
 			m.showPreview = overlay == "preview"
 
-			_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
-			if command == nil || !m.Interrupted() || !m.Canceled() || m.View() != "" {
+			_, command := m.handleKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+			if command == nil || !m.Interrupted() || !m.Canceled() || m.View().Content != "" {
 				t.Fatalf("Ctrl-C did not terminate %s: %+v", overlay, m)
 			}
 
@@ -36,20 +35,20 @@ func TestRebindingGlobalInterruptChangesInterruptKey(t *testing.T) {
 
 	m := NewModel(cfg, nil, ModelOptions{Height: 10})
 
-	_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	_, command := m.handleKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	if command != nil || m.quitting || m.Interrupted() || m.Canceled() {
 		t.Fatal("old interrupt key must no longer interrupt")
 	}
 
 	m.showHelp = true
 
-	_, command = m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	_, command = m.handleKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	if command != nil || !m.showHelp || m.Interrupted() {
 		t.Fatal("old interrupt key must not affect help overlay")
 	}
 
-	_, command = m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
-	if command == nil || !m.Interrupted() || !m.Canceled() || m.View() != "" {
+	_, command = m.handleKey(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
+	if command == nil || !m.Interrupted() || !m.Canceled() || m.View().Content != "" {
 		t.Fatal("rebound interrupt key did not interrupt")
 	}
 
@@ -62,13 +61,13 @@ func TestNarrowTerminalShowsResizeNotice(t *testing.T) {
 	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 30, Height: 22})
 
-	view := m.View()
+	view := m.View().Content
 	if !strings.Contains(view, "Widen terminal") || lipgloss.Width(view) > 30 {
 		t.Fatalf("narrow viewport=%q", view)
 	}
 
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	if strings.Contains(m.View(), "Widen terminal") {
+	if strings.Contains(m.View().Content, "Widen terminal") {
 		t.Fatal("resize notice remained after widening")
 	}
 }
@@ -76,19 +75,19 @@ func TestNarrowTerminalShowsResizeNotice(t *testing.T) {
 func TestEOFAndViewerQuitPreserveSearchTyping(t *testing.T) {
 	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 
-	_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
+	_, command := m.handleKey(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	if command == nil || !m.Canceled() || m.Interrupted() {
 		t.Fatal("empty Ctrl-D must cancel without SIGINT")
 	}
 
 	m = NewModel(config.Default(), nil, ModelOptions{Height: 10})
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	if m.quitting || m.input.Value() != "q" {
 		t.Fatal("q must remain searchable text")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: '?', Text: "?"})
 	if m.showHelp || m.input.Value() != "q?" {
 		t.Fatalf(
 			"question mark must remain searchable text: showHelp=%v value=%q",
@@ -97,17 +96,17 @@ func TestEOFAndViewerQuitPreserveSearchTyping(t *testing.T) {
 		)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyF1})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyF1})
 	if !m.showHelp {
 		t.Fatal("f1 must open help overlay")
 	}
 }
 
 func TestHelpOverlayDismissalKeys(t *testing.T) {
-	keys := []tea.KeyMsg{
-		{Type: tea.KeyEsc},
-		{Type: tea.KeyRunes, Runes: []rune{'q'}},
-		{Type: tea.KeyF1},
+	keys := []tea.KeyPressMsg{
+		{Code: tea.KeyEsc},
+		{Code: 'q', Text: "q"},
+		{Code: tea.KeyF1},
 	}
 
 	for _, key := range keys {
@@ -125,17 +124,17 @@ func TestHelpOverlayIgnoresUnboundKey(t *testing.T) {
 	m := NewModel(config.Default(), nil, ModelOptions{Height: 10})
 	m.showHelp = true
 
-	_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	_, command := m.handleKey(tea.KeyPressMsg{Code: 'z', Text: "z"})
 	if command != nil || m.quitting || m.Canceled() || !m.showHelp {
 		t.Fatal("unbound key must not dismiss help overlay")
 	}
 }
 
 func TestPreviewOverlayDismissalKeys(t *testing.T) {
-	keys := []tea.KeyMsg{
-		{Type: tea.KeyEsc},
-		{Type: tea.KeyRunes, Runes: []rune{'q'}},
-		{Type: tea.KeyRunes, Runes: []rune{'p'}, Alt: true},
+	keys := []tea.KeyPressMsg{
+		{Code: tea.KeyEsc},
+		{Code: 'q', Text: "q"},
+		{Code: 'p', Mod: tea.ModAlt},
 	}
 
 	for _, key := range keys {
@@ -159,7 +158,7 @@ func TestPreviewOverlayIgnoresUnboundKey(t *testing.T) {
 	m.showPreview = true
 	m.previewCommand = "echo a\necho b"
 
-	_, command := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	_, command := m.handleKey(tea.KeyPressMsg{Code: 'z', Text: "z"})
 	if command != nil || m.quitting || m.Canceled() || !m.showPreview {
 		t.Fatal("unbound key must not dismiss preview overlay")
 	}

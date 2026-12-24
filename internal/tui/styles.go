@@ -1,7 +1,9 @@
 package tui
 
 import (
-	"github.com/charmbracelet/lipgloss"
+	"image/color"
+
+	"charm.land/lipgloss/v2"
 
 	"github.com/zigai/zgod/internal/config"
 )
@@ -149,7 +151,7 @@ func fullLineStyle(style lipgloss.Style, selectedBg string) lipgloss.Style {
 	return style.Background(parseColor(selectedBg))
 }
 
-func borderColor(theme config.ThemeConfig) lipgloss.TerminalColor {
+func borderColor(theme config.ThemeConfig) color.Color {
 	switch {
 	case theme.BorderColor != "":
 		return parseColor(theme.BorderColor)
@@ -188,7 +190,7 @@ func newSelectionBarStyle(theme config.ThemeConfig) lipgloss.Style {
 		Bold(true)
 }
 
-func parseColor(s string) lipgloss.TerminalColor {
+func parseColor(s string) color.Color {
 	switch s {
 	case "":
 		return lipgloss.NoColor{}

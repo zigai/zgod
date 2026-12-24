@@ -12,7 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -184,11 +185,18 @@ func (m *Model) clampOriginY(renderedHeight int) {
 	}
 }
 
-func (m *Model) View() string {
+func (m *Model) View() tea.View {
 	if m.quitting {
-		return ""
+		return tea.NewView("")
 	}
 
+	view := tea.NewView(m.renderView())
+	view.MouseMode = tea.MouseModeAllMotion
+
+	return view
+}
+
+func (m *Model) renderView() string {
 	m.ensureKeymap()
 
 	if m.resultLayout().cmdWidth < minCommandColumnWidth {
@@ -226,7 +234,7 @@ func (m *Model) View() string {
 	body := strings.Join(sections, "\n")
 
 	panel := m.styles.Border.
-		Width(m.width+panelPaddingX*2).
+		Width(m.width+panelPaddingX*2+panelBorderW).
 		Padding(panelPaddingY, panelPaddingX).
 		Render(body)
 
@@ -433,11 +441,11 @@ func (m *Model) renderInputBar() string {
 	}
 
 	// Temporarily narrow the input so its View() doesn't pad to full width
-	origWidth := m.input.Width
+	origWidth := m.input.Width()
 	inputWidth := remaining
-	m.input.Width = inputWidth
+	m.input.SetWidth(inputWidth)
 	input := m.input.View()
-	m.input.Width = origWidth
+	m.input.SetWidth(origWidth)
 
 	leftContent := prompt + input
 	leftWidth := lipgloss.Width(leftContent)
@@ -1301,7 +1309,7 @@ func (m *Model) renderOverlayBox(cfg overlayBoxConfig) string {
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("8")).
 		Padding(cfg.padY, cfg.padX).
-		Width(cfg.boxWidth).
+		Width(cfg.boxWidth + panelBorderW).
 		Render(boxContent)
 }
 

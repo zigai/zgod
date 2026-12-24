@@ -3,7 +3,7 @@ package tui
 import (
 	"slices"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/zigai/zgod/internal/db"
 	"github.com/zigai/zgod/internal/keymap"

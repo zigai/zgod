@@ -95,7 +95,7 @@ func BenchmarkInitialHistoryLoadAndRender(b *testing.B) {
 		msg := cmd()
 		_, _ = m.Update(msg)
 
-		view := m.View()
+		view := m.View().Content
 		if len(view) == 0 {
 			b.Fatal("m.View() returned empty")
 		}
@@ -120,7 +120,7 @@ func BenchmarkModelView(b *testing.B) {
 				m.indicatorCache = indicatorCache{}
 				m.footerCache = footerCache{}
 
-				if len(m.View()) == 0 {
+				if len(m.View().Content) == 0 {
 					b.Fatal("View() returned empty")
 				}
 			}
@@ -142,7 +142,7 @@ func BenchmarkModelView(b *testing.B) {
 
 			m.moveCursor(delta)
 
-			if len(m.View()) == 0 {
+			if len(m.View().Content) == 0 {
 				b.Fatal("View() returned empty")
 			}
 		}

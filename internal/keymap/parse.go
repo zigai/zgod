@@ -8,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 const maxFunctionKey = 20
@@ -82,41 +82,83 @@ func ParseKeyStroke(token string) (KeyStroke, error) {
 	return parseNamedKey(token, mods, lower)
 }
 
-func FromBubbleTeaKey(msg tea.KeyMsg) (KeyStroke, bool) {
-	if msg.Paste {
+func FromBubbleTeaKey(msg tea.KeyPressMsg) (KeyStroke, bool) {
+	if msg.Code == 0 && msg.Text == "" {
 		return "", false
 	}
 
-	if msg.Type == tea.KeySpace {
-		if msg.Alt {
-			return "alt+space", true
-		}
-
-		return "space", true
+	if msg.Mod&(tea.ModMeta|tea.ModHyper|tea.ModSuper) != 0 {
+		return "", false
 	}
 
-	if msg.Type == tea.KeyRunes {
-		if len(msg.Runes) != 1 {
+	if msg.Text != "" {
+		if utf8.RuneCountInString(msg.Text) != 1 {
 			return "", false
 		}
 
-		if msg.Alt {
-			return KeyStroke("alt+" + string(msg.Runes)), true
+		if msg.Mod&tea.ModCtrl == 0 {
+			return textKeyStroke(msg.Text, msg.Mod)
 		}
-
-		return KeyStroke(string(msg.Runes)), true
 	}
 
-	text := msg.String()
-	if text == "" {
+	if msg.Code == tea.KeySpace {
+		return spaceKeyStroke(msg.Mod)
+	}
+
+	stroke := msg.Keystroke()
+	if stroke == "" {
 		return "", false
 	}
 
-	return KeyStroke(text), true
+	if msg.Mod&tea.ModCtrl != 0 && msg.Mod&tea.ModAlt != 0 {
+		// Bubble Tea v2 orders ctrl before alt; zgod's canonical form orders alt before ctrl.
+		stroke = strings.Replace(stroke, "ctrl+alt+", "alt+ctrl+", 1)
+	}
+
+	parsed, err := ParseKeyStroke(stroke)
+	if err != nil {
+		return "", false
+	}
+
+	return parsed, true
 }
 
-func IsPrintableText(msg tea.KeyMsg) bool {
-	return !msg.Alt && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace)
+func textKeyStroke(text string, mod tea.KeyMod) (KeyStroke, bool) {
+	if text == " " {
+		return spaceKeyStroke(mod)
+	}
+
+	stroke := text
+	if mod&tea.ModAlt != 0 {
+		stroke = "alt+" + stroke
+	}
+
+	parsed, err := ParseKeyStroke(stroke)
+	if err != nil {
+		return "", false
+	}
+
+	return parsed, true
+}
+
+func spaceKeyStroke(mod tea.KeyMod) (KeyStroke, bool) {
+	if mod == 0 {
+		return "space", true
+	}
+
+	if mod == tea.ModAlt {
+		return "alt+space", true
+	}
+
+	return "", false
+}
+
+func IsPrintableText(msg tea.KeyPressMsg) bool {
+	if msg.Mod&(tea.ModAlt|tea.ModCtrl|tea.ModMeta|tea.ModHyper|tea.ModSuper) != 0 {
+		return false
+	}
+
+	return msg.Text != "" || msg.Code == tea.KeySpace
 }
 
 type modifier uint8

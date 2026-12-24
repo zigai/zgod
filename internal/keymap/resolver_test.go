@@ -4,10 +4,10 @@ import (
 	"slices"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
-func flushedStrings(msgs []tea.KeyMsg) []string {
+func flushedStrings(msgs []tea.KeyPressMsg) []string {
 	out := make([]string, len(msgs))
 	for i, msg := range msgs {
 		out[i] = msg.String()
@@ -24,20 +24,32 @@ func TestResolverSingleKeysAndScopeFallback(t *testing.T) {
 
 	tests := []struct {
 		name string
-		msg  tea.KeyMsg
+		msg  tea.KeyPressMsg
 		want Action
 	}{
-		{name: "global interrupt", msg: specialKey(tea.KeyCtrlC), want: ActionGlobalInterrupt},
+		{
+			name: "global interrupt",
+			msg:  modSpecialKey('c', tea.ModCtrl),
+			want: ActionGlobalInterrupt,
+		},
 		{name: "move up", msg: specialKey(tea.KeyUp), want: ActionSearchMoveUp},
-		{name: "move up ctrl p", msg: specialKey(tea.KeyCtrlP), want: ActionSearchMoveUp},
+		{name: "move up ctrl p", msg: modSpecialKey('p', tea.ModCtrl), want: ActionSearchMoveUp},
 		{name: "move down", msg: specialKey(tea.KeyDown), want: ActionSearchMoveDown},
-		{name: "move down ctrl n", msg: specialKey(tea.KeyCtrlN), want: ActionSearchMoveDown},
-		{name: "move down ctrl r", msg: specialKey(tea.KeyCtrlR), want: ActionSearchMoveDown},
+		{
+			name: "move down ctrl n",
+			msg:  modSpecialKey('n', tea.ModCtrl),
+			want: ActionSearchMoveDown,
+		},
+		{
+			name: "move down ctrl r",
+			msg:  modSpecialKey('r', tea.ModCtrl),
+			want: ActionSearchMoveDown,
+		},
 		{name: "accept", msg: specialKey(tea.KeyEnter), want: ActionSearchAccept},
 		{name: "cancel", msg: specialKey(tea.KeyEsc), want: ActionSearchCancel},
 		{
 			name: "delete char or cancel",
-			msg:  specialKey(tea.KeyCtrlD),
+			msg:  modSpecialKey('d', tea.ModCtrl),
 			want: ActionSearchDeleteCharOrCancel,
 		},
 		{name: "select 1", msg: altRuneKey('1'), want: ActionSearchSelect1},
@@ -48,7 +60,7 @@ func TestResolverSingleKeysAndScopeFallback(t *testing.T) {
 		{name: "input word left", msg: altSpecialKey(tea.KeyLeft), want: ActionSearchInputWordLeft},
 		{
 			name: "input ctrl left",
-			msg:  specialKey(tea.KeyCtrlLeft),
+			msg:  modSpecialKey(tea.KeyLeft, tea.ModCtrl),
 			want: ActionSearchInputWordLeft,
 		},
 		{
@@ -74,18 +86,17 @@ func TestResolverSingleKeysAndScopeFallback(t *testing.T) {
 		t.Errorf("unhandled z = %+v, want none", got)
 	}
 
-	if got := r.Step(scopes, multiRuneKey(tea.KeyRunes, 'a', 'b')); got.Status != MatchNone ||
+	if got := r.Step(scopes, tea.KeyPressMsg{Code: 'a', Text: "ab"}); got.Status != MatchNone ||
 		len(got.Flushed) != 0 {
 		t.Errorf("multi-rune ime = %+v, want none", got)
 	}
 
-	if got := r.Step([]Scope{ScopeSearch}, specialKey(tea.KeyCtrlC)); got.Status != MatchNone {
+	if got := r.Step(
+		[]Scope{ScopeSearch},
+		modSpecialKey('c', tea.ModCtrl),
+	); got.Status != MatchNone {
 		t.Errorf("ctrl+c without global scope = %+v, want none", got)
 	}
-}
-
-func multiRuneKey(keyType tea.KeyType, runes ...rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: keyType, Runes: runes, Alt: false, Paste: false}
 }
 
 func TestResolverChordsAndPendingDisplay(t *testing.T) {
@@ -209,7 +220,7 @@ func TestResolverMultiStepChord(t *testing.T) {
 	r := NewResolver(km)
 	helpScopes := []Scope{ScopeHelp, ScopeGlobal}
 
-	if got := r.Step(helpScopes, specialKey(tea.KeyCtrlX)); got.Status != MatchPending {
+	if got := r.Step(helpScopes, modSpecialKey('x', tea.ModCtrl)); got.Status != MatchPending {
 		t.Fatalf("ctrl+x = %+v, want pending", got)
 	}
 
@@ -217,7 +228,7 @@ func TestResolverMultiStepChord(t *testing.T) {
 		t.Errorf("Pending() = %q, want ctrl+x", r.Pending())
 	}
 
-	if got := r.Step(helpScopes, specialKey(tea.KeyCtrlY)); got.Status != MatchPending {
+	if got := r.Step(helpScopes, modSpecialKey('y', tea.ModCtrl)); got.Status != MatchPending {
 		t.Fatalf("ctrl+y = %+v, want pending", got)
 	}
 
@@ -225,7 +236,7 @@ func TestResolverMultiStepChord(t *testing.T) {
 		t.Errorf("Pending() = %q, want ctrl+x ctrl+y", r.Pending())
 	}
 
-	got := r.Step(helpScopes, specialKey(tea.KeyCtrlZ))
+	got := r.Step(helpScopes, modSpecialKey('z', tea.ModCtrl))
 	if got.Status != MatchExact || got.Action != ActionGlobalQuit || len(got.Flushed) != 0 {
 		t.Errorf("ctrl+z = %+v, want global quit", got)
 	}
@@ -234,8 +245,8 @@ func TestResolverMultiStepChord(t *testing.T) {
 		t.Errorf("Pending() after chord = %q, want empty", r.Pending())
 	}
 
-	r.Step(helpScopes, specialKey(tea.KeyCtrlX))
-	r.Step(helpScopes, specialKey(tea.KeyCtrlY))
+	r.Step(helpScopes, modSpecialKey('x', tea.ModCtrl))
+	r.Step(helpScopes, modSpecialKey('y', tea.ModCtrl))
 
 	got = r.Step(helpScopes, specialKey(tea.KeyEsc))
 	if got.Status != MatchExact || got.Action != ActionHelpClose {
@@ -321,7 +332,7 @@ func TestResolverShadowingPriority(t *testing.T) {
 		for _, tt := range tests {
 			r := NewResolver(km)
 
-			got := r.Step(tt.scopes, specialKey(tea.KeyCtrlP))
+			got := r.Step(tt.scopes, modSpecialKey('p', tea.ModCtrl))
 			if got.Status != MatchExact || got.Action != tt.want {
 				t.Errorf("%s: ctrl+p = %+v, want %v", tt.name, got, tt.want)
 			}
@@ -379,19 +390,23 @@ func TestResolverUnrepresentableInputFlushesPending(t *testing.T) {
 	r := NewResolver(MustCompileDefault())
 	helpScopes := []Scope{ScopeHelp, ScopeGlobal}
 
-	paste := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}, Alt: false, Paste: true}
-	if got := r.Step(helpScopes, paste); got.Status != MatchNone || got.Action != ActionNone ||
+	unsupported := modSpecialKey('a', tea.ModMeta)
+	if got := r.Step(
+		helpScopes,
+		unsupported,
+	); got.Status != MatchNone ||
+		got.Action != ActionNone ||
 		len(got.Flushed) != 0 {
-		t.Errorf("paste alone = %+v, want none", got)
+		t.Errorf("unsupported key alone = %+v, want none", got)
 	}
 
 	if got := r.Step(helpScopes, runeKey('g')); got.Status != MatchPending {
 		t.Fatalf("g = %+v, want pending", got)
 	}
 
-	got := r.Step(helpScopes, paste)
+	got := r.Step(helpScopes, unsupported)
 	if got.Status != MatchNone || got.Action != ActionNone {
-		t.Errorf("paste after g = %+v, want none", got)
+		t.Errorf("unsupported key after g = %+v, want none", got)
 	}
 
 	if want := []string{"g"}; !slices.Equal(flushedStrings(got.Flushed), want) {
@@ -399,14 +414,14 @@ func TestResolverUnrepresentableInputFlushesPending(t *testing.T) {
 	}
 
 	if r.Pending() != "" {
-		t.Errorf("Pending() after paste = %q, want empty", r.Pending())
+		t.Errorf("Pending() after unsupported key = %q, want empty", r.Pending())
 	}
 
 	if got = r.Step(helpScopes, runeKey('g')); got.Status != MatchPending {
 		t.Fatalf("g before ime = %+v, want pending", got)
 	}
 
-	got = r.Step(helpScopes, multiRuneKey(tea.KeyRunes, 'a', 'b'))
+	got = r.Step(helpScopes, tea.KeyPressMsg{Code: 'a', Text: "ab"})
 	if got.Status != MatchNone || len(got.Flushed) != 1 {
 		t.Errorf("ime after g = %+v, want none with one flushed", got)
 	}

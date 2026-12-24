@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -22,22 +22,20 @@ func TestHandleMouseWheelMovesCursor(t *testing.T) {
 	m.cursor = 1
 	x, y := testMouseBodyCell(m, 2, testMouseFirstResultBodyY(m))
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseWheelMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonWheelUp,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseWheelUp,
 	})
 
 	if got, want := m.cursor, 0; got != want {
 		t.Fatalf("cursor after wheel up = %d, want %d", got, want)
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseWheelMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonWheelDown,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseWheelDown,
 	})
 
 	if got, want := m.cursor, 1; got != want {
@@ -51,11 +49,10 @@ func TestHandleMouseClickResultSelectsAndQuits(t *testing.T) {
 	m := testMouseModel(4, 5)
 	x, y := testMouseBodyCell(m, 2, testMouseFirstResultBodyY(m)+1)
 
-	_, cmd := m.handleMouse(tea.MouseMsg{
+	_, cmd := m.handleMouse(tea.MouseClickMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if got, want := m.cursor, 1; got != want {
@@ -86,11 +83,10 @@ func TestHandleMouseHoverSelectsResult(t *testing.T) {
 	m := testMouseModel(5, 6)
 	x, y := testMouseBodyCell(m, 2, testMouseFirstResultBodyY(m)+2)
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseMotionMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonNone,
-		Action: tea.MouseActionMotion,
+		Button: tea.MouseNone,
 	})
 
 	if got, want := m.cursor, 2; got != want {
@@ -107,7 +103,7 @@ func TestHandleMouseFooterShortcutCyclesMode(t *testing.T) {
 
 	m := testMouseModel(2, 4)
 	m.width = 200
-	m.input.Width = max(m.width-4, 1)
+	m.input.SetWidth(max(m.width-4, 1))
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
@@ -115,11 +111,10 @@ func TestHandleMouseFooterShortcutCyclesMode(t *testing.T) {
 		m.footerBodyY(),
 	)
 
-	_, cmd := m.handleMouse(tea.MouseMsg{
+	_, cmd := m.handleMouse(tea.MouseClickMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if cmd != nil {
@@ -144,11 +139,10 @@ func TestHandleMouseInputClickMovesCursor(t *testing.T) {
 	}
 
 	x, y := testMouseBodyCell(m, bounds.x+3, bounds.y)
-	_, cmd := m.handleMouse(tea.MouseMsg{
+	_, cmd := m.handleMouse(tea.MouseClickMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if cmd != nil {
@@ -165,7 +159,7 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 
 	m := testMouseModel(2, 4)
 	m.width = 200
-	m.input.Width = max(m.width-4, 1)
+	m.input.SetWidth(max(m.width-4, 1))
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(
 		m,
@@ -173,11 +167,10 @@ func TestHandleMouseHoverHighlightsFooterShortcut(t *testing.T) {
 		m.footerBodyY(),
 	)
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseMotionMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonNone,
-		Action: tea.MouseActionMotion,
+		Button: tea.MouseNone,
 	})
 
 	if got, want := m.hoveredFooterAction, keymap.ActionSearchModeNext; got != want {
@@ -195,15 +188,14 @@ func TestHandleMouseClickIndicatorSetsMode(t *testing.T) {
 
 	m := testMouseModel(2, 4)
 	m.width = 200
-	m.input.Width = max(m.width-4, 1)
+	m.input.SetWidth(max(m.width-4, 1))
 	m.terminalHeight = 24
 	x, y := testMouseBodyCell(m, testMouseIndicatorBodyX(t, m, keymap.ActionSearchModeGlob), 0)
 
-	_, cmd := m.handleMouse(tea.MouseMsg{
+	_, cmd := m.handleMouse(tea.MouseClickMsg{
 		X:      x,
 		Y:      y,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if cmd != nil {
@@ -303,7 +295,7 @@ func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 			t.Fatalf("originY = %d, want 3", layout.originY)
 		}
 
-		lines := strings.Split(m.View(), "\n")
+		lines := strings.Split(m.View().Content, "\n")
 		if got := len(lines); got != layout.panelHeight {
 			t.Fatalf("View() line count = %d, want %d", got, layout.panelHeight)
 		}
@@ -318,14 +310,13 @@ func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 		}
 
 		if viewRow < 0 {
-			t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
+			t.Fatalf("could not find rendered row for command 1:\n%s", m.View().Content)
 		}
 
-		_, cmd := m.handleMouse(tea.MouseMsg{
+		_, cmd := m.handleMouse(tea.MouseClickMsg{
 			X:      layout.bodyOriginX + 2,
 			Y:      layout.originY + viewRow,
-			Button: tea.MouseButtonLeft,
-			Action: tea.MouseActionPress,
+			Button: tea.MouseLeft,
 		})
 
 		if cmd == nil {
@@ -352,7 +343,7 @@ func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 		}
 
 		m.showHelp = true
-		helpLines := len(strings.Split(m.View(), "\n"))
+		helpLines := len(strings.Split(m.View().Content, "\n"))
 		m.showHelp = false
 
 		wantAfterHelp := min(wantOrigin, max(24-helpLines, 0))
@@ -362,7 +353,7 @@ func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 			t.Fatalf("originY after help overlay = %d, want %d", layout.originY, wantAfterHelp)
 		}
 
-		lines := strings.Split(m.View(), "\n")
+		lines := strings.Split(m.View().Content, "\n")
 		viewRow := -1
 
 		for i, line := range lines {
@@ -373,14 +364,13 @@ func TestHandleMouseRenderedViewInlineOriginAndScrollClamp(t *testing.T) {
 		}
 
 		if viewRow < 0 {
-			t.Fatalf("could not find rendered row for command 1:\n%s", m.View())
+			t.Fatalf("could not find rendered row for command 1:\n%s", m.View().Content)
 		}
 
-		_, cmd := m.handleMouse(tea.MouseMsg{
+		_, cmd := m.handleMouse(tea.MouseClickMsg{
 			X:      layout.bodyOriginX + 2,
 			Y:      layout.originY + viewRow,
-			Button: tea.MouseButtonLeft,
-			Action: tea.MouseActionPress,
+			Button: tea.MouseLeft,
 		})
 
 		if cmd == nil || m.Selected() != "command 1" {
@@ -404,7 +394,7 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 
 	layout := m.panelLayout()
 
-	lines := strings.Split(m.View(), "\n")
+	lines := strings.Split(m.View().Content, "\n")
 	if got := len(lines); got != layout.panelHeight {
 		t.Fatalf("empty View() line count = %d, want %d", got, layout.panelHeight)
 	}
@@ -419,18 +409,17 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 	}
 
 	if footerViewRow < 0 {
-		t.Fatalf("could not find rendered footer row:\n%s", m.View())
+		t.Fatalf("could not find rendered footer row:\n%s", m.View().Content)
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseClickMsg{
 		X: layout.bodyOriginX + testMouseFooterShortcutBodyX(
 			t,
 			m,
 			keymap.ActionSearchModeNext,
 		),
 		Y:      layout.originY + footerViewRow,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if m.mode != match.ModeGlob {
@@ -442,11 +431,10 @@ func TestHandleMouseEmptyResultsAlignsWithRenderedFooterAndInput(t *testing.T) {
 		t.Fatal("mouseInputBounds() = false, want true")
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseClickMsg{
 		X:      layout.bodyOriginX + bounds.x + 3,
 		Y:      layout.originY + layout.bodyOriginY + bounds.y,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 
 	if got := m.input.Position(); got != 3 {
@@ -462,31 +450,28 @@ func TestHandleMouseWheelScrollsOverlaysAndLeftPressCloses(t *testing.T) {
 
 	m.showHelp = true
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseWheelMsg{
 		X:      0,
 		Y:      0,
-		Button: tea.MouseButtonWheelDown,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseWheelDown,
 	})
 	if got, want := m.helpScroll, 1; got != want {
 		t.Fatalf("helpScroll after wheel down = %d, want %d", got, want)
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseWheelMsg{
 		X:      0,
 		Y:      0,
-		Button: tea.MouseButtonWheelUp,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseWheelUp,
 	})
 	if m.helpScroll != 0 {
 		t.Fatalf("helpScroll after wheel up = %d, want 0", m.helpScroll)
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseClickMsg{
 		X:      0,
 		Y:      0,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 	if m.showHelp {
 		t.Fatal("left press did not close help overlay")
@@ -496,11 +481,10 @@ func TestHandleMouseWheelScrollsOverlaysAndLeftPressCloses(t *testing.T) {
 	m.previewCommand = strings.Repeat("echo line\n", 40)
 	m.previewScroll = 0
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseWheelMsg{
 		X:      0,
 		Y:      0,
-		Button: tea.MouseButtonWheelDown,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseWheelDown,
 	})
 	if got, want := m.previewScroll, 1; got != want {
 		t.Fatalf("previewScroll after wheel down = %d, want %d", got, want)
@@ -510,11 +494,10 @@ func TestHandleMouseWheelScrollsOverlaysAndLeftPressCloses(t *testing.T) {
 		t.Fatal("wheel scrolling must not close preview overlay")
 	}
 
-	_, _ = m.handleMouse(tea.MouseMsg{
+	_, _ = m.handleMouse(tea.MouseClickMsg{
 		X:      0,
 		Y:      0,
-		Button: tea.MouseButtonLeft,
-		Action: tea.MouseActionPress,
+		Button: tea.MouseLeft,
 	})
 	if m.showPreview {
 		t.Fatal("left press did not close preview overlay")

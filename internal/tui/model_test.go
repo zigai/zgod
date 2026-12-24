@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -32,7 +33,7 @@ func TestHandleKeyAcceptUsesSelectedEntryWhenAvailable(t *testing.T) {
 		},
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 
 	if got, want := m.Selected(), "selected from history"; got != want {
 		t.Fatalf("Selected() = %q, want %q", got, want)
@@ -56,7 +57,7 @@ func TestHandleKeyAcceptFallsBackToTypedCommandWhenNoMatches(t *testing.T) {
 		historyComplete: true,
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 
 	if got, want := m.Selected(), "typed command"; got != want {
 		t.Fatalf("Selected() = %q, want %q", got, want)
@@ -72,7 +73,7 @@ func TestHandleNavigationPageDownMovesByVisiblePage(t *testing.T) {
 
 	m := testNavModel(30, 8)
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgDown})
 
 	if got, want := m.cursor, 7; got != want {
 		t.Fatalf("cursor after pgdown = %d, want %d", got, want)
@@ -85,7 +86,7 @@ func TestHandleNavigationPageUpMovesByVisiblePage(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 14
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgUp})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgUp})
 
 	if got, want := m.cursor, 7; got != want {
 		t.Fatalf("cursor after pgup = %d, want %d", got, want)
@@ -98,7 +99,7 @@ func TestHandleNavigationPageDownClampsAtBottom(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 27
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgDown})
 
 	if got, want := m.cursor, 29; got != want {
 		t.Fatalf("cursor after pgdown clamp = %d, want %d", got, want)
@@ -111,7 +112,7 @@ func TestHandleNavigationPageUpClampsAtTop(t *testing.T) {
 	m := testNavModel(30, 8)
 	m.cursor = 3
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgUp})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgUp})
 
 	if got, want := m.cursor, 0; got != want {
 		t.Fatalf("cursor after pgup clamp = %d, want %d", got, want)
@@ -124,7 +125,7 @@ func TestHandleNavigationPageDownUsesSingleStepAtMinimumHeight(t *testing.T) {
 	m := testNavModel(10, 1)
 	m.cursor = 2
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgDown})
 
 	if got, want := m.cursor, 3; got != want {
 		t.Fatalf("cursor after pgdown at height=1 = %d, want %d", got, want)
@@ -136,7 +137,7 @@ func TestHandleNavigationCtrlRMovesToNextEntry(t *testing.T) {
 
 	m := testNavModel(10, 8)
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlR})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 
 	if got, want := m.cursor, 1; got != want {
 		t.Fatalf("cursor after ctrl+r = %d, want %d", got, want)
@@ -150,7 +151,7 @@ func TestHandleVisibleResultShortcutAcceptsVisibleSlot(t *testing.T) {
 	m.cfg.Keys.Search["select_2"] = []string{"x"}
 	m.cursor = 7
 
-	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	_, cmd := m.handleKey(tea.KeyPressMsg{Code: 'x', Text: "x"})
 
 	if cmd == nil {
 		t.Fatal("visible result shortcut returned nil command, want tea.Quit")
@@ -180,7 +181,7 @@ func TestHandleVisibleResultShortcutZeroAcceptsTenthVisibleSlot(t *testing.T) {
 	m := testNavModel(20, 12)
 	m.cfg.Keys.Search["select_0"] = []string{"x"}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'x', Text: "x"})
 
 	if got, want := m.cursor, 9; got != want {
 		t.Fatalf("cursor after select_0 shortcut = %d, want %d", got, want)
@@ -197,7 +198,7 @@ func TestHandleVisibleResultShortcutNoopsWhenSlotMissing(t *testing.T) {
 	m := testNavModel(3, 4)
 	m.cfg.Keys.Search["select_9"] = []string{"x"}
 
-	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	_, cmd := m.handleKey(tea.KeyPressMsg{Code: 'x', Text: "x"})
 
 	if cmd != nil {
 		t.Fatalf("missing visible slot command = %T, want nil", cmd)
@@ -260,7 +261,7 @@ func TestHandleToggleFailsCyclesFailFilterModesAndReloadsEntries(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlF})
+		_, cmd := m.handleKey(tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl})
 
 		runHistoryLoadCmd(t, m, cmd)
 
@@ -312,7 +313,7 @@ func TestHandleToggleSortHistoryCyclesCurrentMatchesByDate(t *testing.T) {
 		{name: "oldest", wantMode: historySortOldest, want: []string{"cmd a", "cmd b", "cmd c"}},
 		{name: "off", wantMode: historySortOff, want: []string{"cmd b", "cmd c", "cmd a"}},
 	} {
-		_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		_, _ = m.handleKey(tea.KeyPressMsg{Code: 'x', Text: "x"})
 
 		if got := m.historySort; got != tc.wantMode {
 			t.Fatalf("historySort after %s = %v, want %v", tc.name, got, tc.wantMode)
@@ -611,7 +612,7 @@ func TestInitialQueryDefersFallbackUntilFullHistoryLoads(t *testing.T) {
 		)
 	}
 
-	_, acceptCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	_, acceptCmd := m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 
 	if acceptCmd != nil || m.quitting || m.Selected() != "" {
 		t.Fatalf(
@@ -742,7 +743,7 @@ func TestAcceptDefersWhenQueryHasNoMatchesAndFullHistoryStillLoading(t *testing.
 		historyComplete: false,
 	}
 
-	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	_, cmd := m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 
 	if cmd != nil {
 		t.Fatalf("handleKey(enter) returned command while load pending: %v", cmd)
@@ -950,7 +951,7 @@ func TestUnboundActionIsIgnoredAndOmittedFromFooter(t *testing.T) {
 	m.width = 200
 	m.styles = NewStyles(m.cfg.Theme)
 
-	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	_, cmd := m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if cmd != nil || m.quitting {
 		t.Fatal("unbound accept action must not quit")
 	}
@@ -975,7 +976,7 @@ func TestMultiKeyChordResolvesAndFlushesOnMismatch(t *testing.T) {
 
 	m := NewModel(cfg, nil, ModelOptions{Height: 10})
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
 	if m.showHelp || m.input.Value() != "" {
 		t.Fatalf("pending chord changed state: showHelp=%v value=%q", m.showHelp, m.input.Value())
 	}
@@ -984,24 +985,24 @@ func TestMultiKeyChordResolvesAndFlushesOnMismatch(t *testing.T) {
 		t.Fatalf("pendingKeyLabel() = %q, want g", got)
 	}
 
-	if rendered := m.renderFooter(); !strings.Contains(rendered, "keys: g") {
+	if rendered := ansi.Strip(m.renderFooter()); !strings.Contains(rendered, "keys: g") {
 		t.Fatalf("footer = %q, want pending keys display", rendered)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'h', Text: "h"})
 	if !m.showHelp {
 		t.Fatal("completed chord g h did not open help")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if m.showHelp {
 		t.Fatal("esc did not close help")
 	}
 
 	m.input.SetValue("")
 	m.input.SetCursor(0)
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'z', Text: "z"})
 
 	if got, want := m.input.Value(), "gz"; got != want {
 		t.Fatalf("flushed chord query = %q, want %q", got, want)
@@ -1026,7 +1027,7 @@ func TestCtrlDRebindToHalfPageDownDoesNotCancel(t *testing.T) {
 		}
 	}
 
-	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
+	_, cmd := m.handleKey(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	if cmd != nil || m.quitting || m.Canceled() {
 		t.Fatalf(
 			"ctrl+d canceled after rebinding: quitting=%v canceled=%v",
@@ -1199,7 +1200,7 @@ func TestClipboardCopyActionsAndStatus(t *testing.T) {
 		t.Fatalf("clipboard error status = %q", m.statusMsg)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	if m.statusMsg != "" {
 		t.Fatalf("statusMsg after key = %q, want empty", m.statusMsg)
 	}
@@ -1469,11 +1470,7 @@ func TestBracketedPasteBypassesKeymapAndOverlays(t *testing.T) {
 
 	m := NewModel(cfg, nil, ModelOptions{Height: 10})
 
-	_, cmd := m.handleKey(tea.KeyMsg{
-		Type:  tea.KeyRunes,
-		Runes: []rune{'x'},
-		Paste: true,
-	})
+	_, cmd := m.Update(tea.PasteMsg{Content: "x"})
 	if cmd != nil || m.showHelp || m.input.Value() != "x" {
 		t.Fatalf("bracketed paste bypass failed: showHelp=%v value=%q", m.showHelp, m.input.Value())
 	}
@@ -1481,22 +1478,14 @@ func TestBracketedPasteBypassesKeymapAndOverlays(t *testing.T) {
 	m.input.SetValue("")
 	m.input.SetCursor(0)
 
-	_, _ = m.handleKey(tea.KeyMsg{
-		Type:  tea.KeyRunes,
-		Runes: []rune("a\nb\tc"),
-		Paste: true,
-	})
+	_, _ = m.Update(tea.PasteMsg{Content: "a\nb\tc"})
 	if got, want := m.input.Value(), "a b c"; got != want {
 		t.Fatalf("sanitized paste = %q, want %q", got, want)
 	}
 
 	m.showHelp = true
 
-	_, _ = m.handleKey(tea.KeyMsg{
-		Type:  tea.KeyRunes,
-		Runes: []rune{'q'},
-		Paste: true,
-	})
+	_, _ = m.Update(tea.PasteMsg{Content: "q"})
 	if !m.showHelp || m.input.Value() != "a b c" {
 		t.Fatal("paste while help is open must be ignored")
 	}

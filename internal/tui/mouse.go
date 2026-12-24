@@ -3,8 +3,8 @@ package tui
 import (
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/zigai/zgod/internal/keymap"
 )
@@ -25,76 +25,78 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	m.statusMsg = ""
 	m.ensureKeymap()
 
-	ev := tea.MouseEvent(msg)
-
 	if m.showPreview || m.showHelp {
-		cmd := m.handleOverlayMouse(ev)
+		cmd := m.handleOverlayMouse(msg)
 
 		return m, cmd
 	}
 
-	if ev.IsWheel() {
-		m.handleMouseWheel(ev)
+	switch msg := msg.(type) {
+	case tea.MouseWheelMsg:
+		m.handleMouseWheel(msg.Mouse())
 
 		return m, nil
-	}
-
-	if ev.Action == tea.MouseActionMotion {
-		m.handleMouseHover(ev)
+	case tea.MouseMotionMsg:
+		m.handleMouseHover(msg.Mouse())
 
 		return m, nil
-	}
+	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
 
-	if ev.Action != tea.MouseActionPress || ev.Button != tea.MouseButtonLeft {
+		return m.handleMouseLeftPress(msg.Mouse())
+	default:
 		return m, nil
 	}
-
-	return m.handleMouseLeftPress(ev)
 }
 
-func (m *Model) handleOverlayMouse(ev tea.MouseEvent) tea.Cmd {
-	if ev.Button == tea.MouseButtonWheelUp {
-		if m.showPreview {
-			return m.dispatch(keymap.ActionPreviewScrollUp)
+func (m *Model) handleOverlayMouse(msg tea.MouseMsg) tea.Cmd {
+	switch msg := msg.(type) {
+	case tea.MouseWheelMsg:
+		if msg.Button == tea.MouseWheelUp {
+			if m.showPreview {
+				return m.dispatch(keymap.ActionPreviewScrollUp)
+			}
+
+			return m.dispatch(keymap.ActionHelpScrollUp)
 		}
 
-		return m.dispatch(keymap.ActionHelpScrollUp)
-	}
+		if msg.Button == tea.MouseWheelDown {
+			if m.showPreview {
+				return m.dispatch(keymap.ActionPreviewScrollDown)
+			}
 
-	if ev.Button == tea.MouseButtonWheelDown {
-		if m.showPreview {
-			return m.dispatch(keymap.ActionPreviewScrollDown)
+			return m.dispatch(keymap.ActionHelpScrollDown)
 		}
+	case tea.MouseClickMsg:
+		if msg.Button == tea.MouseLeft {
+			if m.showPreview {
+				return m.dispatch(keymap.ActionPreviewClose)
+			}
 
-		return m.dispatch(keymap.ActionHelpScrollDown)
-	}
-
-	if ev.Action == tea.MouseActionPress && ev.Button == tea.MouseButtonLeft {
-		if m.showPreview {
-			return m.dispatch(keymap.ActionPreviewClose)
+			return m.dispatch(keymap.ActionHelpClose)
 		}
-
-		return m.dispatch(keymap.ActionHelpClose)
 	}
 
 	return nil
 }
 
-func (m *Model) handleMouseWheel(ev tea.MouseEvent) {
+func (m *Model) handleMouseWheel(ev tea.Mouse) {
 	if _, _, ok := m.mouseBodyPosition(ev); !ok {
 		return
 	}
 
-	if ev.Button == tea.MouseButtonWheelUp {
+	if ev.Button == tea.MouseWheelUp {
 		m.dispatch(keymap.ActionSearchMoveUp)
 	}
 
-	if ev.Button == tea.MouseButtonWheelDown {
+	if ev.Button == tea.MouseWheelDown {
 		m.dispatch(keymap.ActionSearchMoveDown)
 	}
 }
 
-func (m *Model) handleMouseHover(ev tea.MouseEvent) {
+func (m *Model) handleMouseHover(ev tea.Mouse) {
 	bodyX, bodyY, ok := m.mouseBodyPosition(ev)
 	if !ok {
 		m.setHoveredFooterAction(keymap.ActionNone)
@@ -113,7 +115,7 @@ func (m *Model) handleMouseHover(ev tea.MouseEvent) {
 	}
 }
 
-func (m *Model) handleMouseLeftPress(ev tea.MouseEvent) (tea.Model, tea.Cmd) {
+func (m *Model) handleMouseLeftPress(ev tea.Mouse) (tea.Model, tea.Cmd) {
 	bodyX, bodyY, ok := m.mouseBodyPosition(ev)
 	if !ok {
 		return m, nil
@@ -157,7 +159,7 @@ func (m *Model) moveCursor(delta int) {
 	m.cursor = min(max(m.cursor+delta, 0), len(m.displayEntries)-1)
 }
 
-func (m *Model) mouseBodyPosition(ev tea.MouseEvent) (int, int, bool) {
+func (m *Model) mouseBodyPosition(ev tea.Mouse) (int, int, bool) {
 	layout := m.panelLayout()
 	viewY := ev.Y - layout.originY
 	bodyY := viewY - layout.bodyOriginY
@@ -241,7 +243,7 @@ func (m *Model) mouseInputBounds() (mouseInputBounds, bool) {
 		return mouseInputBounds{x: promptWidth, y: 0, width: max(width, 0)}, width > 0
 	}
 
-	width := min(m.input.Width, max(m.width-promptWidth, 0))
+	width := min(m.input.Width(), max(m.width-promptWidth, 0))
 
 	return mouseInputBounds{x: promptWidth, y: 1, width: width}, width > 0
 }

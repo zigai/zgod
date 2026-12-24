@@ -1,15 +1,14 @@
 package tui
 
 import (
-	"io"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/zigai/zgod/internal/config"
 	"github.com/zigai/zgod/internal/db"
@@ -737,7 +736,7 @@ func TestHelpViewFitsTerminalWithFooterVisible(t *testing.T) {
 		_, _ = m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
 		m.showHelp = true
 
-		view := m.View()
+		view := ansi.Strip(m.View().Content)
 		if got := len(strings.Split(view, "\n")); got > size.height {
 			t.Fatalf(
 				"help view at %dx%d has %d lines, want <= %d\n%s",
@@ -781,7 +780,7 @@ func TestPreviewPopupFits80x24WithFooterVisible(t *testing.T) {
 		m.showPreview = true
 		m.previewCommand = strings.Repeat("echo "+strings.Repeat("x", 64)+"\n", repeat)
 
-		view := m.View()
+		view := ansi.Strip(m.View().Content)
 		if got := len(strings.Split(view, "\n")); got > 24 {
 			t.Fatalf(
 				"preview popup (%d lines cmd) at 80x24 has %d lines, want <= 24\n%s",
@@ -818,10 +817,8 @@ func TestExpandedMultilineLaterLineMatchDoesNotDuplicateFirstLine(t *testing.T) 
 	m.loadingHistory = false
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
-	renderer := lipgloss.NewRenderer(io.Discard)
-	renderer.SetColorProfile(termenv.TrueColor)
-	m.styles.Match = renderer.NewStyle().Foreground(lipgloss.Color("196"))
-	m.styles.MatchFullLine = renderer.NewStyle().Foreground(lipgloss.Color("196"))
+	m.styles.Match = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	m.styles.MatchFullLine = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 
 	m.displayEntries = []history.ScoredEntry{{
 		Entry: db.HistoryEntry{Command: "echo hello\nZZMARKER second line"},
@@ -889,7 +886,7 @@ func TestHelpOverlayDynamicRegistryScrollingAndFilters(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.showHelp = true
 
-	view := m.View()
+	view := m.View().Content
 	for _, needle := range []string{
 		"Keybindings (all)",
 		"search.move_down",
@@ -903,64 +900,64 @@ func TestHelpOverlayDynamicRegistryScrollingAndFilters(t *testing.T) {
 		t.Fatal("help content did not overflow 80x24 viewport")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyDown})
 	if got, want := m.helpScroll, 1; got != want {
 		t.Fatalf("helpScroll after down = %d, want %d", got, want)
 	}
 
-	if scrolled := m.View(); scrolled == view {
+	if scrolled := m.View().Content; scrolled == view {
 		t.Fatal("help view did not change after scrolling")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	if m.helpScroll <= 1 {
 		t.Fatalf("helpScroll after pgdown = %d, want > 1", m.helpScroll)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'G', Text: "G"})
 	if got, want := m.helpScroll, m.helpMaxScroll(); got != want {
 		t.Fatalf("helpScroll after G = %d, want %d", got, want)
 	}
 
-	if !strings.Contains(m.View(), "1-16 /") && !strings.Contains(m.View(), "/ ") {
-		t.Fatalf("scrolled help view missing scroll indicator:\n%s", m.View())
+	if !strings.Contains(m.View().Content, "1-16 /") && !strings.Contains(m.View().Content, "/ ") {
+		t.Fatalf("scrolled help view missing scroll indicator:\n%s", m.View().Content)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'g', Text: "g"})
 	if m.helpScroll != 0 {
 		t.Fatalf("helpScroll after chord = %d, want 0", m.helpScroll)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'u', Text: "u"})
 	if !m.helpShowUnbound {
 		t.Fatal("u did not enable unbound actions")
 	}
 
-	unboundView := m.View()
+	unboundView := m.View().Content
 	if !strings.Contains(unboundView, "+unbound") || !strings.Contains(unboundView, "(unbound)") ||
 		!strings.Contains(unboundView, "global.quit") {
 		t.Fatalf("unbound help view missing expected content:\n%s", unboundView)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'u', Text: "u"})
 	if m.helpShowUnbound {
 		t.Fatal("second u did not hide unbound actions")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyTab})
 	if m.helpScopeFilter != keymap.ScopeSearch {
 		t.Fatalf("helpScopeFilter after tab = %q, want search", m.helpScopeFilter)
 	}
 
-	scopedView := m.View()
+	scopedView := m.View().Content
 	if !strings.Contains(scopedView, "Keybindings (search)") ||
 		strings.Contains(scopedView, "[global]") {
 		t.Fatalf("scoped help view incorrect:\n%s", scopedView)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyTab})
 	if m.helpScopeFilter != keymap.ScopeGlobal {
 		t.Fatalf("helpScopeFilter after second tab = %q, want global", m.helpScopeFilter)
 	}
@@ -971,8 +968,8 @@ func TestHelpOverlayDynamicRegistryScrollingAndFilters(t *testing.T) {
 		t.Fatal("toggle_action_names did not hide action names")
 	}
 
-	if strings.Contains(m.View(), "global.interrupt") {
-		t.Fatalf("action names remained visible after toggle:\n%s", m.View())
+	if strings.Contains(m.View().Content, "global.interrupt") {
+		t.Fatalf("action names remained visible after toggle:\n%s", m.View().Content)
 	}
 
 	m.dispatch(keymap.ActionHelpToggleActionNames)
@@ -998,22 +995,22 @@ func TestPreviewPopupScrollingWrapAndStatus(t *testing.T) {
 		t.Fatal("preview content did not overflow 80x24 viewport")
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyDown})
 	if got, want := m.previewScroll, 1; got != want {
 		t.Fatalf("previewScroll after down = %d, want %d", got, want)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	if m.previewScroll <= 1 {
 		t.Fatalf("previewScroll after pgdown = %d, want > 1", m.previewScroll)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyEnd})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnd})
 	if got, want := m.previewScroll, m.previewMaxScroll(); got != want {
 		t.Fatalf("previewScroll after end = %d, want %d", got, want)
 	}
 
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyHome})
 	if m.previewScroll != 0 {
 		t.Fatalf("previewScroll after home = %d, want 0", m.previewScroll)
 	}
@@ -1028,14 +1025,14 @@ func TestPreviewPopupScrollingWrapAndStatus(t *testing.T) {
 		t.Fatalf("toggle wrap nowrap=%v scrollX=%d", m.previewNoWrap, m.previewScrollX)
 	}
 
-	noWrapBefore := m.View()
+	noWrapBefore := m.View().Content
 	m.dispatch(keymap.ActionPreviewScrollRight)
 
 	if got, want := m.previewScrollX, 4; got != want {
 		t.Fatalf("previewScrollX after right = %d, want %d", got, want)
 	}
 
-	if noWrapAfter := m.View(); noWrapAfter == noWrapBefore {
+	if noWrapAfter := m.View().Content; noWrapAfter == noWrapBefore {
 		t.Fatal("horizontal scroll did not change rendered preview")
 	}
 
@@ -1058,8 +1055,8 @@ func TestPreviewPopupScrollingWrapAndStatus(t *testing.T) {
 	}
 
 	m.statusMsg = "Copied command"
-	if !strings.Contains(m.View(), "Copied command") {
-		t.Fatalf("preview footer missing status:\n%s", m.View())
+	if !strings.Contains(m.View().Content, "Copied command") {
+		t.Fatalf("preview footer missing status:\n%s", m.View().Content)
 	}
 }
 
@@ -1092,22 +1089,16 @@ func TestDefaultThemeRendersBase16ANSIOnly(t *testing.T) {
 		Match: match.Match{MatchedRanges: []match.Range{{Start: 0, End: 3}}},
 	}}
 
-	previous := lipgloss.DefaultRenderer()
-	renderer := lipgloss.NewRenderer(io.Discard, termenv.WithProfile(termenv.ANSI))
-	lipgloss.SetDefaultRenderer(renderer)
-
-	t.Cleanup(func() { lipgloss.SetDefaultRenderer(previous) })
-
 	m.styles = NewStyles(cfg.Theme)
 
 	views := make([]string, 0, 3)
-	views = append(views, m.View())
+	views = append(views, m.View().Content)
 	m.showHelp = true
-	views = append(views, m.View())
+	views = append(views, m.View().Content)
 	m.showHelp = false
 	m.showPreview = true
 	m.previewCommand = "echo preview"
-	views = append(views, m.View())
+	views = append(views, m.View().Content)
 
 	rendered := strings.Join(views, "\n")
 
@@ -1129,12 +1120,12 @@ func TestReservedTopRowsKeepsPanelAndOverlaysBelowPrompt(t *testing.T) {
 	m.loadingHistory = false
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 15})
 
-	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+	if got := len(strings.Split(m.View().Content, "\n")); got > 14 {
 		t.Fatalf("panel View() height = %d, want <= 14", got)
 	}
 
 	m.showHelp = true
-	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+	if got := len(strings.Split(m.View().Content, "\n")); got > 14 {
 		t.Fatalf("help View() height = %d, want <= 14", got)
 	}
 
@@ -1142,7 +1133,7 @@ func TestReservedTopRowsKeepsPanelAndOverlaysBelowPrompt(t *testing.T) {
 	m.showPreview = true
 
 	m.previewCommand = strings.Repeat("echo line\n", 30)
-	if got := len(strings.Split(m.View(), "\n")); got > 14 {
+	if got := len(strings.Split(m.View().Content, "\n")); got > 14 {
 		t.Fatalf("preview View() height = %d, want <= 14", got)
 	}
 }

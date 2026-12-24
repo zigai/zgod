@@ -3,7 +3,7 @@ package keymap
 import (
 	"slices"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 type MatchStatus uint8
@@ -17,14 +17,14 @@ const (
 type ResolveResult struct {
 	Status  MatchStatus
 	Action  Action
-	Flushed []tea.KeyMsg
+	Flushed []tea.KeyPressMsg
 }
 
 type Resolver struct {
 	km          *Keymap
 	scopes      []Scope
 	pending     Sequence
-	pendingMsgs []tea.KeyMsg
+	pendingMsgs []tea.KeyPressMsg
 }
 
 func NewResolver(km *Keymap) *Resolver {
@@ -40,7 +40,7 @@ func NewResolver(km *Keymap) *Resolver {
 // pending sequence fails to match, its buffered messages are returned in
 // Flushed while the new message is resolved from a clean state in the same
 // call.
-func (r *Resolver) Step(scopes []Scope, msg tea.KeyMsg) ResolveResult {
+func (r *Resolver) Step(scopes []Scope, msg tea.KeyPressMsg) ResolveResult {
 	r.syncScopes(scopes)
 
 	stroke, ok := FromBubbleTeaKey(msg)
@@ -91,8 +91,8 @@ func (r *Resolver) Reset() {
 func (r *Resolver) stepFresh(
 	scopes []Scope,
 	stroke KeyStroke,
-	msg tea.KeyMsg,
-	flushed []tea.KeyMsg,
+	msg tea.KeyPressMsg,
+	flushed []tea.KeyPressMsg,
 ) ResolveResult {
 	status, action := r.match(scopes, Sequence{stroke})
 	if status == MatchExact {
@@ -101,7 +101,7 @@ func (r *Resolver) stepFresh(
 
 	if status == MatchPending {
 		r.pending = Sequence{stroke}
-		r.pendingMsgs = []tea.KeyMsg{msg}
+		r.pendingMsgs = []tea.KeyPressMsg{msg}
 
 		return ResolveResult{Status: MatchPending, Action: ActionNone, Flushed: flushed}
 	}

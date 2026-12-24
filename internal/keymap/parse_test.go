@@ -5,23 +5,27 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
-func runeKey(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}, Alt: false, Paste: false}
+func runeKey(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
 }
 
-func altRuneKey(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}, Alt: true, Paste: false}
+func altRuneKey(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Mod: tea.ModAlt}
 }
 
-func specialKey(keyType tea.KeyType) tea.KeyMsg {
-	return tea.KeyMsg{Type: keyType, Runes: nil, Alt: false, Paste: false}
+func specialKey(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code}
 }
 
-func altSpecialKey(keyType tea.KeyType) tea.KeyMsg {
-	return tea.KeyMsg{Type: keyType, Runes: nil, Alt: true, Paste: false}
+func modSpecialKey(code rune, mod tea.KeyMod) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code, Mod: mod}
+}
+
+func altSpecialKey(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code, Mod: tea.ModAlt}
 }
 
 func TestParseKeyStrokeAcceptsCanonicalForms(t *testing.T) {
@@ -246,63 +250,97 @@ func TestFromBubbleTeaKey(t *testing.T) {
 
 	tests := []struct {
 		name string
-		msg  tea.KeyMsg
+		msg  tea.KeyPressMsg
 		want KeyStroke
 		ok   bool
 	}{
 		{name: "rune", msg: runeKey('a'), want: "a", ok: true},
 		{name: "shifted rune", msg: runeKey('A'), want: "A", ok: true},
+		{
+			name: "kitty shifted punctuation",
+			msg:  tea.KeyPressMsg{Code: '/', Text: "?", Mod: tea.ModShift},
+			want: "?",
+			ok:   true,
+		},
 		{name: "alt rune", msg: altRuneKey('a'), want: "alt+a", ok: true},
 		{name: "alt upper rune", msg: altRuneKey('G'), want: "alt+G", ok: true},
+		{
+			name: "alt text rune",
+			msg:  tea.KeyPressMsg{Code: 'a', Text: "a", Mod: tea.ModAlt},
+			want: "alt+a",
+			ok:   true,
+		},
 		{name: "space", msg: specialKey(tea.KeySpace), want: "space", ok: true},
+		{
+			name: "space with text",
+			msg:  tea.KeyPressMsg{Code: tea.KeySpace, Text: " "},
+			want: "space",
+			ok:   true,
+		},
 		{name: "alt space", msg: altSpecialKey(tea.KeySpace), want: "alt+space", ok: true},
 		{name: "enter", msg: specialKey(tea.KeyEnter), want: "enter", ok: true},
 		{name: "esc", msg: specialKey(tea.KeyEsc), want: "esc", ok: true},
 		{name: "tab", msg: specialKey(tea.KeyTab), want: "tab", ok: true},
-		{name: "shift tab", msg: specialKey(tea.KeyShiftTab), want: "shift+tab", ok: true},
+		{
+			name: "shift tab",
+			msg:  modSpecialKey(tea.KeyTab, tea.ModShift),
+			want: "shift+tab",
+			ok:   true,
+		},
+		{
+			name: "alt shift tab",
+			msg:  modSpecialKey(tea.KeyTab, tea.ModAlt|tea.ModShift),
+			want: "alt+shift+tab",
+			ok:   true,
+		},
 		{name: "backspace", msg: specialKey(tea.KeyBackspace), want: "backspace", ok: true},
 		{name: "delete", msg: specialKey(tea.KeyDelete), want: "delete", ok: true},
 		{name: "insert", msg: specialKey(tea.KeyInsert), want: "insert", ok: true},
 		{name: "up", msg: specialKey(tea.KeyUp), want: "up", ok: true},
 		{name: "alt up", msg: altSpecialKey(tea.KeyUp), want: "alt+up", ok: true},
-		{name: "ctrl c", msg: specialKey(tea.KeyCtrlC), want: "ctrl+c", ok: true},
-		{name: "alt ctrl a", msg: altSpecialKey(tea.KeyCtrlA), want: "alt+ctrl+a", ok: true},
-		{name: "ctrl up", msg: specialKey(tea.KeyCtrlUp), want: "ctrl+up", ok: true},
+		{name: "ctrl c", msg: modSpecialKey('c', tea.ModCtrl), want: "ctrl+c", ok: true},
+		{
+			name: "alt ctrl a",
+			msg:  modSpecialKey('a', tea.ModAlt|tea.ModCtrl),
+			want: "alt+ctrl+a",
+			ok:   true,
+		},
+		{name: "ctrl up", msg: modSpecialKey(tea.KeyUp, tea.ModCtrl), want: "ctrl+up", ok: true},
 		{
 			name: "ctrl shift up",
-			msg:  specialKey(tea.KeyCtrlShiftUp),
+			msg:  modSpecialKey(tea.KeyUp, tea.ModCtrl|tea.ModShift),
 			want: "ctrl+shift+up",
+			ok:   true,
+		},
+		{
+			name: "alt ctrl shift up",
+			msg:  modSpecialKey(tea.KeyUp, tea.ModAlt|tea.ModCtrl|tea.ModShift),
+			want: "alt+ctrl+shift+up",
 			ok:   true,
 		},
 		{name: "f1", msg: specialKey(tea.KeyF1), want: "f1", ok: true},
 		{name: "f20", msg: specialKey(tea.KeyF20), want: "f20", ok: true},
 		{
-			name: "paste single rune",
-			msg:  tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}, Alt: false, Paste: true},
-			want: "",
-			ok:   false,
-		},
-		{
-			name: "paste alt rune",
-			msg:  tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}, Alt: true, Paste: true},
-			want: "",
-			ok:   false,
-		},
-		{
 			name: "multi rune ime",
-			msg:  tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a', 'b'}, Alt: false, Paste: false},
+			msg:  tea.KeyPressMsg{Code: 'a', Text: "ab"},
 			want: "",
 			ok:   false,
 		},
 		{
-			name: "empty runes",
-			msg:  tea.KeyMsg{Type: tea.KeyRunes, Runes: nil, Alt: false, Paste: false},
+			name: "empty key",
+			msg:  tea.KeyPressMsg{},
 			want: "",
 			ok:   false,
 		},
 		{
-			name: "unknown key type",
-			msg:  tea.KeyMsg{Type: tea.KeyType(9999), Runes: nil, Alt: false, Paste: false},
+			name: "meta modifier",
+			msg:  modSpecialKey('a', tea.ModMeta),
+			want: "",
+			ok:   false,
+		},
+		{
+			name: "unsupported media key",
+			msg:  specialKey(tea.KeyMediaPlay),
 			want: "",
 			ok:   false,
 		},
@@ -330,7 +368,7 @@ func TestIsPrintableText(t *testing.T) {
 
 	tests := []struct {
 		name string
-		msg  tea.KeyMsg
+		msg  tea.KeyPressMsg
 		want bool
 	}{
 		{name: "rune", msg: runeKey('a'), want: true},
@@ -338,7 +376,8 @@ func TestIsPrintableText(t *testing.T) {
 		{name: "alt rune", msg: altRuneKey('a'), want: false},
 		{name: "alt space", msg: altSpecialKey(tea.KeySpace), want: false},
 		{name: "enter", msg: specialKey(tea.KeyEnter), want: false},
-		{name: "ctrl c", msg: specialKey(tea.KeyCtrlC), want: false},
+		{name: "ctrl c", msg: modSpecialKey('c', tea.ModCtrl), want: false},
+		{name: "multi rune ime", msg: tea.KeyPressMsg{Code: 'a', Text: "ab"}, want: true},
 	}
 
 	for _, tt := range tests {
