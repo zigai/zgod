@@ -5,22 +5,18 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"reflect"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
+	"github.com/zigai/naja"
 	"github.com/zigai/strata"
 )
 
 const (
 	exitInterrupted  = 130
 	pflagHelpRequest = "pflag: help requested"
-	minHelpWidth     = 40
 )
 
 var (
@@ -29,7 +25,6 @@ var (
 	dirty                 = ""
 	errUsage              = errors.New("invalid usage")
 	errSubcommandRequired = errors.New("subcommand required")
-	templateFuncsOnce     sync.Once
 )
 
 type exitError struct {
@@ -38,10 +33,6 @@ type exitError struct {
 
 func (e exitError) Error() string {
 	return fmt.Sprintf("exit status %d", e.code)
-}
-
-type flagUsagesWriter interface {
-	FlagUsagesWrapped(width int) string
 }
 
 type jsonErrorEnvelope struct {
@@ -60,7 +51,6 @@ func Execute() {
 
 func execute(args []string, input io.Reader, output io.Writer, diagnostics io.Writer) int {
 	root := newRootCommand()
-	root.Annotations = map[string]string{"helpWidth": strconv.Itoa(terminalWidth(output))}
 	root.SetArgs(args)
 	root.SetIn(input)
 	root.SetOut(output)
@@ -252,8 +242,6 @@ func isStderrColorTTY(cmd *cobra.Command) bool {
 }
 
 func newRootCommand() *cobra.Command {
-	registerTemplateFuncs()
-
 	root := &cobra.Command{
 		Use:   "zgod",
 		Short: "Local shell history search tool",
@@ -295,12 +283,30 @@ func newRootCommand() *cobra.Command {
 	registerRecordCommand(root)
 	root.InitDefaultCompletionCmd()
 	registerDoctorCommand(root)
-	root.InitDefaultHelpCmd()
-	root.SetUsageTemplate(usageTemplate)
-	root.SetHelpTemplate(helpTemplate)
+
+	var doctorCmd *cobra.Command
+
+	for _, sub := range root.Commands() {
+		if sub.Name() == "doctor" {
+			doctorCmd = sub
+			break
+		}
+	}
+
+	naja.OrderBuiltins(root, doctorCmd)
 	prepareCommand(root)
+	naja.Apply(root)
+	reapplyFlagErrorFunc(root)
 
 	return root
+}
+
+func reapplyFlagErrorFunc(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(handleFlagError)
+
+	for _, child := range cmd.Commands() {
+		reapplyFlagErrorFunc(child)
+	}
 }
 
 func prepareCommand(cmd *cobra.Command) {
@@ -322,10 +328,6 @@ func prepareCommand(cmd *cobra.Command) {
 			return errSubcommandRequired
 		}
 	}
-
-	cmd.Short = capitalizeFirst(cmd.Short)
-	capitalizeFlagUsages(cmd.LocalFlags())
-	capitalizeFlagUsages(cmd.PersistentFlags())
 
 	validate := cmd.Args
 	if validate == nil {
@@ -362,147 +364,6 @@ func wrapUsage(err error) error {
 
 	return fmt.Errorf("%w: %w", errUsage, err)
 }
-
-func capitalizeFirst(value string) string {
-	for index := range len(value) {
-		ch := value[index]
-		if ch >= 'a' && ch <= 'z' {
-			return value[:index] + strings.ToUpper(value[index:index+1]) + value[index+1:]
-		}
-
-		if ch >= 'A' && ch <= 'Z' {
-			return value
-		}
-	}
-
-	return value
-}
-
-func capitalizeFlagUsages(flags any) {
-	visit := reflect.ValueOf(flags).MethodByName("VisitAll")
-	if !visit.IsValid() {
-		return
-	}
-
-	callback := reflect.MakeFunc(
-		visit.Type().In(0),
-		func(args []reflect.Value) []reflect.Value {
-			if len(args) == 1 && args[0].IsValid() && !args[0].IsNil() {
-				usage := args[0].Elem().FieldByName("Usage")
-				if usage.IsValid() && usage.CanSet() {
-					usage.SetString(capitalizeFirst(usage.String()))
-				}
-			}
-
-			return nil
-		},
-	)
-	visit.Call([]reflect.Value{callback})
-}
-
-func flagUsagesWrapped(flags flagUsagesWriter, cmd *cobra.Command) string {
-	return strings.TrimRight(
-		flags.FlagUsagesWrapped(max(commandHelpWidth(cmd)-1, minHelpWidth)),
-		"\n",
-	)
-}
-
-func commandHelpWidth(cmd *cobra.Command) int {
-	if cmd != nil {
-		if raw := cmd.Root().Annotations["helpWidth"]; raw != "" {
-			if width, err := strconv.Atoi(raw); err == nil && width > 0 {
-				return width
-			}
-		}
-
-		return terminalWidth(cmd.OutOrStdout())
-	}
-
-	return 80
-}
-
-func wrapText(text string, cmd *cobra.Command) string {
-	width := max(commandHelpWidth(cmd)-1, minHelpWidth)
-	lines := make([]string, 0, strings.Count(text, "\n")+1)
-
-	for line := range strings.SplitSeq(text, "\n") {
-		lines = append(lines, wrapTextLine(line, width)...)
-	}
-
-	return strings.Join(lines, "\n")
-}
-
-func wrapTextLine(line string, width int) []string {
-	if utf8.RuneCountInString(line) <= width {
-		return []string{line}
-	}
-
-	trimmed := strings.TrimLeft(line, " \t")
-	indent := line[:len(line)-len(trimmed)]
-
-	words := strings.Fields(trimmed)
-	if len(words) == 0 {
-		return []string{line}
-	}
-
-	lines := make([]string, 0, len(words))
-	current := indent + words[0]
-
-	for _, word := range words[1:] {
-		candidate := current + " " + word
-		if utf8.RuneCountInString(candidate) <= width {
-			current = candidate
-			continue
-		}
-
-		lines = append(lines, current)
-		current = indent + word
-	}
-
-	return append(lines, current)
-}
-
-func registerTemplateFuncs() {
-	templateFuncsOnce.Do(func() {
-		cobra.AddTemplateFunc("flagUsagesWrapped", flagUsagesWrapped)
-		cobra.AddTemplateFunc("wrapText", wrapText)
-	})
-}
-
-const helpTemplate = `{{$cmd := .}}{{with (or .Long .Short)}}{{wrapText . $cmd | trimTrailingWhitespaces}}
-
-{{end}}{{if or .Runnable .HasSubCommands}}{{.UsageString}}{{end}}`
-
-const usageTemplate = `Usage:{{if .Runnable}}
-  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
-  {{.CommandPath}} [command]{{end}}{{if gt (len .Aliases) 0}}
-
-Aliases:
-  {{.NameAndAliases}}{{end}}{{if .HasExample}}
-
-Examples:
-{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
-
-Available Commands:{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
-  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
-
-{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
-  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
-
-Additional Commands:{{range $cmds}}{{if (and (eq .GroupID "") (or .IsAvailableCommand (eq .Name "help")))}}
-  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
-
-Flags:
-{{flagUsagesWrapped .LocalFlags . | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
-
-Global Flags:
-{{flagUsagesWrapped .InheritedFlags . | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
-
-Additional help topics:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
-  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
-
-Use "{{.CommandPath}} [command] --help" for more information about a command.{{end}}
-`
 
 func flagBool(cmd *cobra.Command, name string) bool {
 	value, _ := cmd.Flags().GetBool(name)
